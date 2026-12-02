@@ -34,6 +34,7 @@ final class GlanceAppDelegate: NSObject, NSApplicationDelegate {
 private final class LaunchGate {
     var didSetup = false
     var didScheduleWarmup = false
+    var interactionArbiter: InteractionArbiter?
 }
 
 // Glance 入口。T1 范围:菜单栏图标 + 设置占位 + 退出。
@@ -53,8 +54,10 @@ struct GlanceApp: App {
             let pt = PanelMetrics.thumbSize(real: w.bounds.size, aspect: aspect)
             return CGSize(width: pt.width * PanelScreen.scale, height: pt.height * PanelScreen.scale)
         }
-        // 预拍要知道"面板在不在台上"(2026-09-22 掉帧病例:15 窗预拍与入场抢 GPU ⇒ 652ms 长帧 ✗)
-        PanelStageProbe.isVisible = { [weak panelController] in panelController?.isVisible ?? false }
+        // 预拍要知道"面板或 Dock 托盘在不在台上"(避免重型预拍与前台预览抢 GPU)
+        PanelStageProbe.isVisible = { [weak panelController, weak dockController] in
+            (panelController?.isVisible ?? false) || (dockController?.isTrayVisible ?? false)
+        }
         _ = stdoutIsLineBuffered
         mirrorStdoutToLogFileIfTracing()   // trace 时把 stdout 落到 ~/Library/Logs/Glance/trace.log
         // ★ 重型开关**开机自报**(2026-09-21 第二次"量具改变被测物"后加的)：
@@ -323,6 +326,9 @@ struct GlanceApp: App {
         ThumbnailRefresher.shared.start()
         // 僵尸查看器自动退出:预览 / QuickTime / 文本编辑关光全部窗口并切走后自动安静退出
         ZombieAppReaper.shared.start()
+        // 关闭最后可见窗口后自动把焦点还给上一个有窗应用（解决微信等 0 窗霸焦问题）
+        // 活跃态门禁由 InteractionArbiter 统一接管（见下方 arbiter.wireAll()）
+        FocusReturnOnWindowClose.shared.start()
         // ★ ⌘` 接管:App 层把「Trigger 的钩子」与「App 层的循环器」接起来 ✓
         //   (Trigger 不许反向依赖 App 层 ⇒ 只能在 App 层装配,见 SameAppScreenCycler 头注 ✓)
         hotkeys.onSameAppScreenCycle = { forward in
@@ -404,77 +410,25 @@ struct GlanceApp: App {
             hotkeys?.isPinnedSession ?? false
         }
         panelController.onOpenCheatSheet = { showCheatSheet() }
-        // 独立程序坞装配（ADR-0018）：与 PanelController 通过 App 层双向互斥
-        dockController.onWillOpen = { [weak panelController] in
-            if panelController?.isVisible == true {
-                panelController?.handle(.cancel)
-            }
-        }
-        dockController.onDidDismiss = { [weak dockEdgeSensor] in
-            dockEdgeSensor?.notifyDockClosedExternally()
-        }
-        dockController.onAlwaysOnDisplayStateChanged = { [weak dockEdgeSensor] ignoredDisplayID in
-            dockEdgeSensor?.ignoredDisplayID = ignoredDisplayID
-            // ★ 审查 P2：进入全屏避让 / 关闭常驻时，传感器需被通知一次「那只 Dock 已经关了」。
-            //   否则它的状态机停在 `.open(displayID:)` 且 50ms 轮询定时器不退：
-            //   · 回全屏空间后不会再重新触发 `.edgeEntered`（回到 .open 被去重）⇒ 该屏常驻条带点不出来；
-            //   · 空转的轮询每秒跑 20 次，白烧 CPU。
-            if ignoredDisplayID == nil {
-                dockEdgeSensor?.notifyDockClosedExternally()
-            }
-        }
-        dockEdgeSensor.onOpenDock = { [weak dockController, weak dockEdgeSensor] displayID in
-            guard let dockController else { return }
-            if dockController.isAlwaysOnActive {
-                if dockController.isHiddenForFullscreen && dockController.alwaysOnDisplayID == displayID {
-                    dockController.open(on: displayID)
-                    if dockController.isVisible {
-                        dockEdgeSensor?.notifyDockOpened(displayID: displayID)
-                    }
-                } else {
-                    dockController.moveAlwaysOn(to: displayID)
-                    // ★ 状态机复位(审查修复):常驻条带已经"开着"(只是换了一块屏)⇒
-                    //   上面那条 `isVisible` 分支回不去 ⇒ 传感器会一直停在自己的 `.open(displayID:)` 里,
-                    //   50ms 轮询空转不退;而且它自认为"还开着" ⇒ 换屏后**无法立刻响应再切回另一块屏** ✗
-                    //   ⇒ 换屏落地后把「那只 Dock 已经关了」通知给它:状态回 idle,
-                    //     下一块屏的贴边立刻能重新进入 3.0s 跨屏停边(见 DockEdgeSensor.effectiveDwellDuration)✓
-                    if dockController.isShowingPersistentStrip {
-                        dockEdgeSensor?.notifyDockClosedExternally()
-                    }
-                }
-                return
-            }
-            dockController.open(on: displayID)
-            if dockController.isVisible {
-                dockEdgeSensor?.notifyDockOpened(displayID: displayID)
-            }
-        }
-        dockEdgeSensor.onCloseDock = { [weak dockController] in
-            guard let dockController else { return }
-            // 仅在自动隐藏或全屏临时唤起态由边缘传感器驱动收起；常驻可见态由近场门控自管收托盘
-            if !dockController.isAlwaysOnActive || dockController.isHiddenForFullscreen {
-                dockController.dismiss(reason: "鼠标移出程序坞交互区")
-            }
-        }
-        dockEdgeSensor.onEdgePrewarm = { [weak dockController] displayID in
-            dockController?.prewarm(on: displayID)
-        }
-        dockEdgeSensor.isSuppressed = { [weak panelController, weak hotkeys] in
-            (panelController?.isVisible ?? false) || hotkeys?.state == .navigating
-        }
-        dockEdgeSensor.isPointerInsideDockSurface = { [weak dockController] point in
-            dockController?.isPointInInteractiveRegion(point) ?? false
-        }
+        // 独立程序坞与切换器面板、边缘传感器、焦点归还的跨子系统互斥统一交由 InteractionArbiter 仲裁（ADR-0018）
+        let arbiter = InteractionArbiter(
+            hotkeys: hotkeys,
+            panelController: panelController,
+            dockController: dockController,
+            dockEdgeSensor: dockEdgeSensor
+        )
+        launchGate.interactionArbiter = arbiter
+        arbiter.wireAll()
         if permissions.allGranted { hotkeys.start(); scheduleWarmup() }
         syncDockSubsystem(permissionsGranted: permissions.allGranted)
     }
 
-    /// 切换器（⌘Tab / ⌘` / 三指 / 四指）唤起时与程序坞的互斥策略：
-    /// 自动隐藏或全屏临时浮出态下收起整条程序坞；正常常驻态下仅收起预览托盘、保留常驻条带。
+    /// 切换器（⌘Tab / ⌘` / 三指 / 四指）唤起时与程序坞的互斥策略，委托给 `InteractionArbiter`。
     private func yieldDockForSwitcher(reason: String) {
-        // ★ 审查 P2：用**运行态**判据而非设置值。常驻模式关掉（或本次会话未激活常驻）时
-        //   `Keys.currentDockDisplayMode` 仍可能是 `.alwaysOn`（用户改了设置但本次没激活，
-        //   或激活失败），那样会误走“只收托盘”分支 ⇒ 整条 Dock 霸占屏幕不收 ✗
+        if let arbiter = launchGate.interactionArbiter {
+            arbiter.yieldDockForSwitcher(reason: reason)
+            return
+        }
         let effectiveMode: DockDisplayMode = dockController.isAlwaysOnActive
             ? Keys.currentDockDisplayMode
             : .autoHide
@@ -514,6 +468,7 @@ struct GlanceApp: App {
         }
         if shouldRun {
             NativeDockTakeover.apply(enabled: true)
+            dockController.setAttentionMonitoringEnabled(Keys.isDockAttentionEnabled)
             if Keys.isDockAlwaysOn {
                 if dockController.isAlwaysOnActive {
                     dockController.reloadAlwaysOnLayoutIfNeeded()
@@ -533,6 +488,7 @@ struct GlanceApp: App {
         } else {
             dockEdgeSensor.stop()
             dockEdgeSensor.ignoredDisplayID = nil
+            dockController.setAttentionMonitoringEnabled(false)
             if dockController.isAlwaysOnActive {
                 dockController.setAlwaysOnMode(false)
             } else if dockController.isVisible {

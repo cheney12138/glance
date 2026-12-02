@@ -92,6 +92,7 @@ struct DockStripView: View {
                     : (controller.position == .right ? drop : 0)
                 let dropY: CGFloat = controller.position == .bottom ? drop : 0
 
+                let bundleID = slot.group.bundleID
                 DockRunningIconCell(
                     group: slot.group,
                     position: controller.position,
@@ -101,7 +102,9 @@ struct DockStripView: View {
                     // ★★ 2026-11-25 根因 C:后台图标落账的"令牌"。
                     //   本格子是纯值参数子视图 ⇒ 不递这个会变的值,SwiftUI 就会跳过 `body`,
                     //   真 logo 落了账也画不上屏,只能等 hover / 重开程序坞才变出来 ✗
-                    iconRevision: controller.iconRevision
+                    iconRevision: controller.iconRevision,
+                    attention: bundleID.flatMap { controller.attentionByBundleID[$0] },
+                    badgeLabel: bundleID.flatMap { controller.badgesByBundleID[$0] }
                 )
                 // 占位随 `progress` 伸缩：玻璃壳同时长缩，两边的总宽始终对得上 ✓
                 .frame(
@@ -318,22 +321,71 @@ private struct DockRunningIconCell: View {
     /// **图标版本号**(2026-11-25 根因 C):本身不被读,只用来保证"后台图标落账"以后
     /// 这个纯值参数子视图真的重算一次 `body`(否则会死死卡着占位白纸 ✓)
     let iconRevision: Int
+    let attention: DockAppAttention?
+    let badgeLabel: String?
 
     /// 与启动环 `PanelView` 对齐的计数点脉冲（选中瞬间弹到 1.35 再回弹）与发牌动效（窗数变更逐个弹出）
     @State private var pop = false
     @State private var dealing = false
+    /// 提醒轻唤期的有限内探偏移（0 → 6pt → 0 → 4.5pt → 0，总共只轻探 2 下，绝不无限跳动）
+    @State private var attentionNudge: CGFloat = 0
+    /// 提醒轻唤期的单次微光涟漪（可见开关 + 0 → 1 扩开进度）
+    @State private var rippleActive = false
+    @State private var rippleProgress: CGFloat = 0
+    /// 启动中柔和呼吸（直到进程就绪或超时自动恢复）
+    @State private var launchBreathe = false
+    @State private var nudgeGeneration = 0
 
     private func popOnce() {
         pop = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { pop = false }
     }
 
+    private func triggerTwoNudges() {
+        nudgeGeneration &+= 1
+        let gen = nudgeGeneration
+        rippleActive = true
+        rippleProgress = 0
+
+        let springUp = MotionPolicy.animation(.spring(response: 0.20, dampingFraction: 0.56))
+        let springDown = MotionPolicy.animation(.spring(response: 0.24, dampingFraction: 0.72))
+
+        withAnimation(springUp) { attentionNudge = 8.0 }
+        DispatchQueue.main.async {
+            guard nudgeGeneration == gen else { return }
+            withAnimation(.easeOut(duration: 0.76)) { rippleProgress = 1 }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            guard nudgeGeneration == gen else { return }
+            withAnimation(springDown) { attentionNudge = 0 }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.48) {
+            guard nudgeGeneration == gen else { return }
+            withAnimation(springUp) { attentionNudge = 5.0 }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.70) {
+            guard nudgeGeneration == gen else { return }
+            withAnimation(springDown) { attentionNudge = 0 }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.82) {
+            guard nudgeGeneration == gen else { return }
+            rippleActive = false
+            rippleProgress = 0
+        }
+    }
+
     var body: some View {
         let art = IconProvider.art(for: group.pid, bundleID: group.bundleID)
-        let liftX: CGFloat = selected
-            ? (position == .left ? metrics.iconLift : (position == .right ? -metrics.iconLift : 0))
-            : 0
-        let liftY: CGFloat = (selected && position == .bottom) ? -metrics.iconLift : 0
+        let isLaunching = (attention?.kind == .launching)
+        let hasAttentionHold = (attention?.kind == .attention)
+        let tintNS = IconTint.color(for: art.image, key: "dock:\(group.pid):\(group.bundleID ?? "")")
+        let attentionColor = Color(nsColor: tintNS ?? NSColor(srgbRed: 0.50, green: 0.80, blue: 1.0, alpha: 1))
+
+        let baseLift: CGFloat = selected ? metrics.iconLift : 0
+        let totalShift = baseLift + (selected ? 0 : attentionNudge)
+        let liftX: CGFloat = position == .left ? totalShift : (position == .right ? -totalShift : 0)
+        let liftY: CGFloat = position == .bottom ? -totalShift : 0
 
         let dotAlignment: Alignment = {
             switch position {
@@ -344,6 +396,12 @@ private struct DockRunningIconCell: View {
         }()
 
         let drawSide = metrics.icon * art.fill
+        let squircleRadius = metrics.icon * 0.225
+        let dynamicScale: CGFloat = selected
+            ? metrics.iconScale
+            : (isLaunching ? (launchBreathe ? 1.03 : 0.94) : 1.0)
+        let dynamicOpacity: Double = isLaunching ? (launchBreathe ? 1.0 : 0.84) : 1.0
+
         Image(nsImage: art.image)
             .renderingMode(.original)
             .resizable()
@@ -354,23 +412,55 @@ private struct DockRunningIconCell: View {
             // ⚠️ 关键：先收回到 `metrics.icon` 逻辑格框，再挂 `.overlay(alignment: dotAlignment) { windowDots }`，
             // 否则 `drawSide > metrics.icon` 会把计数点锚点推到舌头滑块外缘！
             .frame(width: metrics.icon, height: metrics.icon)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: squircleRadius, style: .continuous)
+                shape
+                    .strokeBorder(attentionColor.opacity(0.78), lineWidth: max(2.0 - 1.2 * rippleProgress, 0.7))
+                    .background(shape.fill(attentionColor.opacity(0.14 * Double(1 - rippleProgress))))
+                    .frame(width: metrics.icon, height: metrics.icon)
+                    .scaleEffect(0.96 + 0.46 * rippleProgress)
+                    .opacity(rippleActive ? Double(1 - rippleProgress) * 0.88 : 0)
+                    .allowsHitTesting(false)
+            }
             .saturation(glow ? (selected ? 1.12 : 0.94) : 1)
             .brightness(glow ? (selected ? 0.04 : -0.02) : 0)
-            .scaleEffect(selected ? metrics.iconScale : 1)
+            .scaleEffect(dynamicScale)
+            .opacity(dynamicOpacity)
             .offset(x: liftX, y: liftY)
             .elevation(.icon, active: selected)
-            .overlay(alignment: dotAlignment) { windowDots }
+            .overlay(alignment: dotAlignment) {
+                windowDots(accentColor: hasAttentionHold ? attentionColor : nil)
+            }
             .contentShape(Rectangle())
             .animation(MotionPolicy.animation(PanelMotion.select), value: selected)
+            .animation(
+                isLaunching ? .easeInOut(duration: 0.75).repeatForever(autoreverses: true) : .default,
+                value: launchBreathe
+            )
+            .onAppear {
+                if isLaunching {
+                    launchBreathe = true
+                } else if attention?.kind == .attention && attention?.phase == .pulsing {
+                    triggerTwoNudges()
+                }
+            }
+            .onChange(of: attention?.pulseToken) { _, _ in
+                if attention?.kind == .attention && attention?.phase == .pulsing {
+                    triggerTwoNudges()
+                }
+            }
+            .onChange(of: isLaunching) { _, launching in
+                launchBreathe = launching
+            }
     }
 
     @ViewBuilder
-    private var windowDots: some View {
+    private func windowDots(accentColor: Color?) -> some View {
         let activeCount = group.windows.filter { !$0.isMinimized }.count
         let minimizedCount = group.windows.count - activeCount
-        if activeCount + minimizedCount > 0 {
+        if activeCount + minimizedCount > 0 || accentColor != nil {
             let items = DockWindowDotsLayout.marks(
-                activeCount: activeCount,
+                activeCount: max(activeCount, (activeCount + minimizedCount == 0 && accentColor != nil) ? 1 : 0),
                 minimizedCount: minimizedCount,
                 available: metrics.icon,
                 metrics: metrics.tally
@@ -390,30 +480,33 @@ private struct DockRunningIconCell: View {
             }()
             let dotOffsetY: CGFloat = position == .bottom ? edgeShift : 0
 
+            let dotFill = accentColor ?? PanelColors.dot
             let marksContent = ForEach(Array(items.entries.enumerated()), id: \.offset) { idx, entry in
                 Group {
                     switch entry.mark {
                     case .dot:
                         if entry.minimized {
                             Circle()
-                                .strokeBorder(PanelColors.dot.opacity(0.75), lineWidth: 1)
+                                .strokeBorder(dotFill.opacity(0.75), lineWidth: 1)
                                 .frame(width: items.sizes.dot, height: items.sizes.dot)
                         } else {
                             Circle()
-                                .fill(PanelColors.dot)
+                                .fill(dotFill)
                                 .frame(width: items.sizes.dot, height: items.sizes.dot)
+                                .shadow(color: accentColor?.opacity(0.70) ?? .clear, radius: accentColor == nil ? 0 : 3)
                         }
                     case .dash:
                         let dashW = isSide ? (metrics.dashHeight * items.sizes.scale) : items.sizes.dashWidth
                         let dashH = isSide ? items.sizes.dashWidth : (metrics.dashHeight * items.sizes.scale)
                         if entry.minimized {
                             Capsule()
-                                .strokeBorder(PanelColors.dot.opacity(0.75), lineWidth: 1)
+                                .strokeBorder(dotFill.opacity(0.75), lineWidth: 1)
                                 .frame(width: dashW, height: dashH)
                         } else {
                             Capsule()
-                                .fill(PanelColors.dot)
+                                .fill(dotFill)
                                 .frame(width: dashW, height: dashH)
+                                .shadow(color: accentColor?.opacity(0.70) ?? .clear, radius: accentColor == nil ? 0 : 3)
                         }
                     }
                 }

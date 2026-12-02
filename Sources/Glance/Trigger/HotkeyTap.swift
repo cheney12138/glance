@@ -417,10 +417,35 @@ final class HotkeyTapCenter {
     /// 最近一次 `navTap` 处理掉触发键续按的时间戳（双保险去重，防 Secure Input 解除临界拍双跳）
     private var lastNavRepeatAt: CFAbsoluteTime = 0
 
+    /// 实时查询触发修饰键此刻是否仍处于物理按住态(会话合成态 ∪ 硬件 HID 态)。
+    /// Carbon `RegisterEventHotKey` 与 `CGEventTap`(`flagsChanged`)分属两条独立事件通道:
+    /// 超快点按(4ms 内松开 ⌘)时,`flagsChanged(down=false)` 会先于 `kEventHotKeyPressed` 到达主循环。
+    private func isTriggerModifierCurrentlyHeld() -> Bool {
+        let config = appliedTrigger ?? TriggerConfig.load()
+        guard !config.modifierMask.isEmpty else { return false }
+        if CGEventSource.flagsState(.combinedSessionState).contains(config.modifierMask) {
+            return true
+        }
+        return CGEventSource.flagsState(.hidSystemState).contains(config.modifierMask)
+    }
+
     /// Carbon 热键事件回调(主线程,由主 runLoop 的事件分发器投递)
     fileprivate func handleHotKey(_ id: UInt32, pressed: Bool) {
-        // 释放不参与语义:确认由"修饰键释放"决定(hold 语义)
-        guard pressed, let hotKey = HotKeyId(rawValue: id) else { return }
+        guard let hotKey = HotKeyId(rawValue: id) else { return }
+        if !pressed {
+            guard hotKey != .moveWindow else { return }
+            if HotkeySessionRule.shouldReconcileConfirmWhileNavigating(
+                isNavigating: state == .navigating,
+                modifierCurrentlyHeld: isTriggerModifierCurrentlyHeld(),
+                pinOnRelease: pinPanel,
+                pinnedSession: pinnedSession
+            ) {
+                glog("[热键] Carbon 热键释放对账:修饰键已松开 ⇒ 立即确认收场")
+                setState(.idle)
+                emit(.confirm)
+            }
+            return
+        }
         trace("hotkey \(hotKey) pressed state=\(state)")
         // ★ 送窗键(ADR-0016)与面板/会话状态**完全无关** ⇒ 在动状态机之前分派掉 ✓
         //   (它不该把 state 设成 navigating,也不该因为"正在导航"而被丢掉 ✗)
@@ -449,19 +474,41 @@ final class HotkeyTapCenter {
                 glog("[热键] Carbon 续按兜底 → \(hotKey == .reverse ? "prev" : "next")(secure=\(secure) navDisabled=\(navDisabled))")
                 emit(hotKey == .reverse ? .prev : .next)
             }
+            if HotkeySessionRule.shouldReconcileConfirmWhileNavigating(
+                isNavigating: state == .navigating,
+                modifierCurrentlyHeld: isTriggerModifierCurrentlyHeld(),
+                pinOnRelease: pinPanel,
+                pinnedSession: pinnedSession
+            ) {
+                glog("[热键] 续按到达时修饰键已松开 ⇒ 立即确认收场")
+                setState(.idle)
+                emit(.confirm)
+            }
             return
         }
-        // ★ 热键开面板会**大声报一行**(手势那条另有日志);两条互斥出现 ⇒ 一眼知道是谁按的 ✓
-        //   (Carbon 回调只给 id,给不出"物理上是哪颗键"—— 但注册的和弦启动时已报 ✓)
-        glog("[热键] \(hotKey == .reverse ? "反向" : "正向") 触发键开面板 — 进之前的状态=\(state)")
-        setState(.navigating)
         // 方向要传下去:「唤起即切换」开着时,正向落"上一个 App"、反向落"最后一个"
         let forward = hotKey != .reverse
-        // ★ 2026-09-22 用户裁定:**放弃"轻点不弹面板"那条**(试过两版阈值,延迟都影响使用 ✗)——
-        //   原生 macOS 就是"按下即弹" ✓,我们照它 ✓。**切换逻辑的正确性**另有保障:
-        //   落点会跳过当前 App(`LandingRule.landingIndex(count:from:reverse:)` ✓)、
-        //   顺序按"这块屏的最近用过"排(`ScreenRecency` ✓)✓
-        emit(forward ? .begin : .beginReverse)
+        let modifierHeld = isTriggerModifierCurrentlyHeld()
+        pinnedSession = false
+        switch HotkeySessionRule.decideOnHotKeyOpen(
+            modifierCurrentlyHeld: modifierHeld,
+            pinOnRelease: pinPanel
+        ) {
+        case .immediateFastSwitch:
+            // ★ 2026-12-02 病例(`trace.log` 6132259ms→6132263ms→6132266ms 铁证):
+            //   超快点按 ⌘Tab(4ms 内松开 ⌘)时,`flagsTap` 先送达 `flagsChanged(down=false)` 把状态从
+            //   `armed` 复位回 `idle`,3ms 后 Carbon `kEventHotKeyPressed` 才进主循环。
+            //   此时物理 ⌘ 早已抬起、后续再无释放事件到达;直接保持 `.idle` 并连发 `begin` + `confirm` 静默快切 ✓
+            glog("[热键] \(forward ? "正向" : "反向") 触发键到达时修饰键已松开 — 即刻快切兑现(进之前的状态=\(state))")
+            setState(.idle)
+            emit(forward ? .begin : .beginReverse)
+            emit(.confirm)
+        case .enterNavigating:
+            // ★ 热键开面板会**大声报一行**(手势那条另有日志);两条互斥出现 ⇒ 一眼知道是谁按的 ✓
+            glog("[热键] \(forward ? "正向" : "反向") 触发键开面板 — 进之前的状态=\(state)")
+            setState(.navigating)
+            emit(forward ? .begin : .beginReverse)
+        }
     }
 
     // MARK: - 事件 tap
@@ -479,8 +526,6 @@ final class HotkeyTapCenter {
         ) else { return nil }
         let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        // 存下 source(reviewer H2:teardown 只 invalidate port 不摘 source ⇒ 每次拆装泄一个)
-        tapSources.append(source!)
         // navTap 是唯一有吞键权的那个:**创建后立刻禁用**,只在导航态打开
         CGEvent.tapEnable(tap: tap, enable: options == .listenOnly)
         // 存下 source(2026-11-05 reviewer H2:teardown 只 invalidate port 不摘 source
@@ -840,6 +885,16 @@ final class HotkeyTapCenter {
             print("[T13] 只读 tap 已重新启用(权限在,常态超时重开)")
         }
         updateNavTap()
+        if HotkeySessionRule.shouldReconcileConfirmWhileNavigating(
+            isNavigating: state == .navigating,
+            modifierCurrentlyHeld: isTriggerModifierCurrentlyHeld(),
+            pinOnRelease: pinPanel,
+            pinnedSession: pinnedSession
+        ) {
+            glog("[T13] tap 重开对账:导航中触发修饰键已松开 ⇒ 补发确认收场")
+            setState(.idle)
+            emit(.confirm)
+        }
     }
 
     // MARK: - 配置热更新

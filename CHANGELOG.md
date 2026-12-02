@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+### Added
+- **前台关窗焦点自动归还（`FocusReturnOnWindowClose` + `FrontmostAXHub`）**：新增设置项「关窗后自动归还焦点」（`switch.autoReturnFocus`，默认开启）；当前台应用（如微信、访达等常驻无窗应用）关闭或隐藏最后一扇可见实窗时，自动将键盘焦点归还给当前语境屏最近使用过的有窗应用，并缓存前台已验证实窗集合，使日常鼠标点击保持 0 跨进程 AX IPC。
+- **程序坞应用启动与后台新消息提醒微动效（`DockAttentionMonitor` + `DockAttentionState`）**：新增设置项「应用启动与消息提醒动效」（`dock.attentionEnabled`，默认开启）；通过 `LSASN` Dock 角标读取与严格绑定 `_AXUIElementGetWindow` 的后台新窗检测，常驻模式轻探 2 下后静驻染色指示点（无角标外部提醒 120s 自动过期、触发弹窗关闭立即消退），自动隐藏模式边缘探出图标芯片 2.5s 后自动收回。
+- **跨子系统交互仲裁器（`InteractionArbiter`）**：统一收口切换器面板、替代程序坞、边缘传感器与关窗归焦之间的互斥让位逻辑。
+
+### Changed
+- **切换器唤起与预览系统性性能优化**：
+  - **常驻热窗口池与 35ms 微渐入显影**：面板与预览托盘由每局销毁重建改为常驻热 `NSPanel` 复用（退场 `alpha = 0` + `orderOut` + 空闲离屏清缓冲），以 `FirstFrameRevealGate` 配合 35ms 微渐入取代 52ms VSync 硬等 + 130ms 淡入，并将 `SCShareableContent` 补截、`SCStream` 实时流与候选刷新隔离至首帧落定后 `+45ms` 执行；
+  - **枚举前置过滤与多核并发 AX 采集**：黑名单（大小写无关）与系统权限弹窗宿主前置到 AX IPC 之前拦截，`AXWindowList.inspect` 合并为单次遍历并通过 `DispatchQueue.concurrentPerform` 并发查询各进程窗口；
+  - **多显示器独立热名单缓存**：`warmGroupsByDisplay` 按显示器独立保鲜，消除跨屏首次唤起冷启动与超快切换等待。
+- **菜单栏状态图标像素级重绘**：升级为 `20×18pt`（`@1x/@2x/@3x`）模板图标，外缘与内部三枚圆角方（`7/10/7`）严格吸附整数像素网格，对齐 macOS 原生状态栏 `SF Symbol Medium` 字重并通过 `100% / 56%` 透明度拉开聚焦主次层级。
+
+### Fixed
+- **修复超快 `⌘Tab`（≤5ms 内松开 `⌘`）偶发面板悬停 3 秒不切换的跨通道竞态**：`flagsTap` 早于 Carbon `kEventHotKeyPressed` 3ms 送达松键复位时，通过 `HotkeySessionRule` 实时核验物理/会话修饰键状态，当拍连发 `begin + confirm` 静默快切；同步补齐 `kEventHotKeyReleased` 与 `flagsTap` 超时重开对账，并将 `PanelController` 快切延迟门禁收敛至会话语义（`!isPinnedSession && !pinPanel`）。
+- **修复点击系统权限弹窗时程序坞探头芯片闪出旧应用图标残帧**：`DockPeekChipController` 在 `orderFrontRegardless` 前强制同步 `layoutSubtreeIfNeeded` + `displayIfNeeded` + `CATransaction.flush()`，隐藏时清空旧图标载荷，并在目标应用激活/启动落定时立即收起探头芯片。
+- **修复触控板微小电容底噪阻塞三指轻点抬手结算**：`TapRound` 引入 `ghostContactFloor = 0.08` 过滤微弱残余噪点，避免干净三指轻点因底噪未清零而漏触发或延迟。
+
 ---
 
 ## [v1.3.0] - 2026-11-28

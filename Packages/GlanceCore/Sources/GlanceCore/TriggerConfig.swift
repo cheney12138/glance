@@ -109,3 +109,43 @@ public struct TriggerConfig: Equatable {
         }
     }
 }
+
+/// Carbon 热键(`RegisterEventHotKey`)与 `CGEventTap`(`flagsChanged`)双通道汇流的会话裁决规则。
+///
+/// 病例(2026-12-02 `trace.log` 实证):
+/// 用户超快点按 `⌘Tab`(按下 Tab 到松开 ⌘ 仅 4ms)时,`flagsTap` 的 Mach port 先于 Carbon 事件分发器
+/// 3ms 送达 `flagsChanged(down=false)`,状态机从 `armed` 退回 `idle`;3ms 后 `kEventHotKeyPressed`
+/// 才到达主循环。若盲目进入 `.navigating` 等待下一次修饰键释放,因物理 `⌘` 早已抬起,后续再无释放事件,
+/// 面板将被迫上屏悬停满 3s 闲置超时且不切焦。
+public enum HotkeySessionRule {
+    public enum OpenVerdict: Equatable {
+        /// 触发修饰键仍处于按住态,或开启了「松开保持面板打开」:正常进入 `.navigating` 等后续确认。
+        case enterNavigating
+        /// 触发修饰键在热键回调落地前已物理松开,且未开启钉住:当拍连发 `begin` + `confirm` 静默快切,状态保持 `.idle`。
+        case immediateFastSwitch
+    }
+
+    /// 裁决首次触发键(`kEventHotKeyPressed`,非导航态)到达时的分支。
+    public static func decideOnHotKeyOpen(
+        modifierCurrentlyHeld: Bool,
+        pinOnRelease: Bool
+    ) -> OpenVerdict {
+        if modifierCurrentlyHeld || pinOnRelease {
+            return .enterNavigating
+        }
+        return .immediateFastSwitch
+    }
+
+    /// 已处于 `.navigating` 时(如 `kEventHotKeyReleased` 到达或 `flagsTap` 超时重开对账),
+    /// 若本局属于「按住触发、松开确认」(`!pinOnRelease && !pinnedSession`),但物理触发修饰键已松开,
+    /// 则说明释放事件早于热键或落在 tap 停用窗内,应立即补发确认收场。
+    public static func shouldReconcileConfirmWhileNavigating(
+        isNavigating: Bool,
+        modifierCurrentlyHeld: Bool,
+        pinOnRelease: Bool,
+        pinnedSession: Bool
+    ) -> Bool {
+        guard isNavigating, !pinOnRelease, !pinnedSession else { return false }
+        return !modifierCurrentlyHeld
+    }
+}

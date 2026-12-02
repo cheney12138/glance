@@ -269,7 +269,7 @@ extension PanelController {
                  box: PanelMetrics.thumbSize(real: $0.bounds.size, aspect: $0.aspect))
             }
             if items.isEmpty {
-                LivePreviewPool.shared.stopAll(reason: "环里没有窗口")
+                LivePreviewPool.shared.stopAll(reason: "环里没有窗口", owner: .panel)
             } else {
                 // 选中的那一扇按用户档位,其余 5fps(成本 = 1×档位 + (N-1)×5fps)
             let sel = currentGroup?.windows.indices.contains(winIndex) == true
@@ -280,13 +280,15 @@ extension PanelController {
             //   而这种局只活几百毫秒、用户就是瞄一眼再松手选窗,直播的收益为 0 ✓
             //   Q:为什么不在全局关掉?—— ⌘Tab 那一局时间长、看着像"活窗口",那边保留直播 ✓
             if windowsOnly {
-                LivePreviewPool.shared.stopAll(reason: "窗口局只用静帧")
-            } else {
-                LivePreviewPool.shared.sync(items, selected: sel)
+                LivePreviewPool.shared.stopAll(reason: "窗口局只用静帧", owner: .panel)
+            } else if !initialSummon {
+                // 开局首拍(initialSummon)跳过 SCStream 起流，待 35ms 微渐入完成后由 schedulePostRevealHeavyWork 统一拉起，
+                // 让首帧 100% 独享主线程与 WindowServer 合成带宽；局中换组(!initialSummon)照常即时切流 ✓
+                LivePreviewPool.shared.sync(items, selected: sel, owner: .panel, scale: PanelScreen.scale)
             }
             }
         } else {
-            LivePreviewPool.shared.stopAll(reason: "入口槽选中(启停生活动)")
+            LivePreviewPool.shared.stopAll(reason: "入口槽选中(启停生活动)", owner: .panel)
         }
         __mark("池")
         let __tf = CFAbsoluteTimeGetCurrent()

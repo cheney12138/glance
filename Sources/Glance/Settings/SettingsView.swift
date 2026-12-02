@@ -104,6 +104,7 @@ struct SettingsView: View {
     @AppStorage(Keys.panelPinOnRelease) private var pinPanel = KeyDefaults.pinOnRelease
     @AppStorage(Keys.switchIncludeMinimized) private var includeMinimized = KeyDefaults.includeMinimized
     @AppStorage(Keys.ringAutoQuitZombies) private var autoQuitZombies = KeyDefaults.autoQuitZombies
+    @AppStorage(Keys.switchAutoReturnFocus) private var autoReturnFocus = KeyDefaults.autoReturnFocus
     /// 默认 true = 本 App 自己放行完整动效(macOS 没有 per-app 的 reduce-motion 豁免 API)
     @AppStorage(Keys.motionAlwaysAnimate) private var alwaysAnimate = KeyDefaults.alwaysAnimate
     @AppStorage(Keys.panelSummonPop) private var summonPop = KeyDefaults.summonPop
@@ -151,6 +152,7 @@ struct SettingsView: View {
     @AppStorage(Keys.dockIconSize) private var dockIconSize: Double = KeyDefaults.dockIconSize
     @AppStorage(Keys.dockPreviewScale) private var dockPreviewScale: Double = KeyDefaults.dockPreviewScale
     @AppStorage(Keys.dockCenterTray) private var dockCenterTray = KeyDefaults.dockCenterTray
+    @AppStorage(Keys.dockAttentionEnabled) private var dockAttentionEnabled = KeyDefaults.dockAttentionEnabled
 
     var body: some View {
         VStack(spacing: 0) {
@@ -427,6 +429,10 @@ struct SettingsView: View {
                             desc: "如「预览」「QuickTime」「文本编辑」关光所有窗口并切走后，自动安静退出。") {
                     BeamSwitch(isOn: $autoQuitZombies)
                 }
+                SettingsRow(title: "关闭最后窗口后自动归还焦点",
+                            desc: "如微信等应用关光可见窗口后，自动把焦点交回上一个应用。") {
+                    BeamSwitch(isOn: $autoReturnFocus)
+                }
                 SettingsRow(title: "保持面板打开",
                             desc: "关闭后松开按键即确认,面板随之关闭。",
                             hairline: false) {
@@ -505,6 +511,10 @@ struct SettingsView: View {
                             desc: "开启后预览卡片始终相对程序坞居中；关闭则跟随悬停的图标移动。") {
                     BeamSwitch(isOn: $dockCenterTray)
                 }
+                SettingsRow(title: "应用提醒微动效",
+                            desc: "应用启动或有新消息时，常驻轻探两次后静驻；自动隐藏时单图标探头 2.5 秒自动收回。") {
+                    BeamSwitch(isOn: $dockAttentionEnabled)
+                }
                 SettingsRow(title: "还原系统程序坞",
                             desc: "若系统程序坞未自动恢复，可手动还原为系统设置。",
                             hairline: false) {
@@ -524,6 +534,7 @@ struct SettingsView: View {
             .onChange(of: dockIconSize) { _, _ in onDockConfigChanged?() }
             .onChange(of: dockPreviewScale) { _, _ in onDockConfigChanged?() }
             .onChange(of: dockCenterTray) { _, _ in onDockConfigChanged?() }
+            .onChange(of: dockAttentionEnabled) { _, _ in onDockConfigChanged?() }
             .onChange(of: dockDwellMs) { _, _ in onDockConfigChanged?() }
 
             // **手势操控**(2026-09-19,用户:「这次也做成开关吧」):两枚真开关直读既有

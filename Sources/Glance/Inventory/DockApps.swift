@@ -160,20 +160,36 @@ enum DockAppsProvider {
     ///   (若留在 `@MainActor` 里,后台任务就调不了它 ✗,只能丢回主线程 ⇒ 又把卡顿请回来了 ✗)
     ///   读写口径:`candidates()/storeCandidates()` 只在主线程调 ✓;后台线程只跑
     ///   `computeCandidates()`(纯函数、不碰缓存 ✓)⇒ 没有交叉访问 ✓
+    /// 缓存锁：保护 `candidateCache` / `runningCache` / `observingRunning` 的跨线程并发读写，
+    /// 避免 PanelController / DockController 与后台预热并发读写触发数据竞争。
+    private nonisolated static let cacheLock = NSLock()
     nonisolated(unsafe) private static var candidateCache: [LaunchableApp]?
 
-    nonisolated static func invalidateCandidates() { candidateCache = nil }
+    nonisolated static func invalidateCandidates() {
+        cacheLock.lock()
+        candidateCache = nil
+        cacheLock.unlock()
+    }
 
     /// 取候选(命中就返回;没有就同步算一次 —— 只在开机第一局或名单刚改过时发生 ✓)
     nonisolated static func candidates() -> [LaunchableApp] {
-        if let c = candidateCache { return c }
+        cacheLock.lock()
+        let cached = candidateCache
+        cacheLock.unlock()
+        if let cached { return cached }
         let list = computeCandidates()
+        cacheLock.lock()
         candidateCache = list
+        cacheLock.unlock()
         return list
     }
 
-    /// 后台算好的候选交回来(只许主线程调 ✓)
-    nonisolated static func storeCandidates(_ list: [LaunchableApp]) { candidateCache = list }
+    /// 后台算好的候选交回来
+    nonisolated static func storeCandidates(_ list: [LaunchableApp]) {
+        cacheLock.lock()
+        candidateCache = list
+        cacheLock.unlock()
+    }
 
     /// 真正那份重活的入口:供**后台任务**调用 ✓ ⇒ 它不碰缓存字段本身(无共享可变状态 ✓)
     /// ⚠️ 自 2026-10-09 起**不再包含** "减掉在跑的" —— 那一减改到 `runningSet()`(见下面那段病例)
@@ -228,13 +244,22 @@ enum DockAppsProvider {
 
     /// 取"在跑的"(bundle id ∪ bundle path ⇒ 与候选名单两套 id 都对得上 ✓)
     nonisolated static func runningSet() -> Set<String> {
-        if let c = runningCache { return c }
+        cacheLock.lock()
+        let cached = runningCache
+        cacheLock.unlock()
+        if let cached { return cached }
         let s = computeRunningSet()
+        cacheLock.lock()
         runningCache = s
+        cacheLock.unlock()
         return s
     }
 
-    nonisolated static func storeRunningSet(_ s: Set<String>) { runningCache = s }
+    nonisolated static func storeRunningSet(_ s: Set<String>) {
+        cacheLock.lock()
+        runningCache = s
+        cacheLock.unlock()
+    }
 
     /// 纯函数:自己算一遍(供后台任务调用 ✓)
     nonisolated static func computeRunningSet() -> Set<String> {

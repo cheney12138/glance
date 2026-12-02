@@ -26,10 +26,15 @@ private func _AXUIElementGetWindow(_ element: AXUIElement,
 ///   1. AX 没话说(读不到 AXWindows)→ **不过滤**;
 ///   2. 按上面的规则会把该 App 的窗**全部**剔掉 → **不过滤**(自定义工具包的 App 就靠这条活下来)。
 enum AXWindowList {
-    struct Admission {
+    struct Admission: Sendable {
         let admitted: Set<CGWindowID>
         /// wid → "为什么被剔"(subrole/main/title),写进日志便于复核
         let rejected: [CGWindowID: String]
+    }
+
+    struct Inspection: Sendable {
+        let admission: Admission?
+        let minimizedWIDs: Set<CGWindowID>
     }
 
     /// 枚举路径的 AX 超时(2026-10-27)
@@ -44,8 +49,16 @@ enum AXWindowList {
     static let enumerationTimeout: Float = 0.15
     static var slowCalls: [(pid: pid_t, ms: Double)] = []
 
-    /// nil = AX 没话说,调用方不许过滤
-    static func admission(ofPID pid: pid_t) -> Admission? {
+    /// 单趟跨进程拉取 `kAXWindowsAttribute`，按需同时计算在屏准入(`Admission`)与最小化窗口集合(`minimizedWIDs`)，
+    /// 避免 `includeMinimized` 开启时对同一慢进程重复发起两轮 AX IPC。
+    static func inspect(
+        ofPID pid: pid_t,
+        needAdmission: Bool,
+        needMinimized: Bool
+    ) -> Inspection {
+        guard needAdmission || needMinimized else {
+            return Inspection(admission: nil, minimizedWIDs: [])
+        }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, enumerationTimeout)
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -59,13 +72,23 @@ enum AXWindowList {
         }
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement], !windows.isEmpty else { return nil }
+              let windows = value as? [AXUIElement], !windows.isEmpty else {
+            return Inspection(admission: nil, minimizedWIDs: [])
+        }
 
         var admitted = Set<CGWindowID>()
         var rejected: [CGWindowID: String] = [:]
+        var minimizedWIDs = Set<CGWindowID>()
+
         for window in windows {
             var wid: CGWindowID = 0
             guard _AXUIElementGetWindow(window, &wid) == .success, wid != 0 else { continue }
+
+            if needMinimized, bool(window, kAXMinimizedAttribute) == true {
+                minimizedWIDs.insert(wid)
+            }
+
+            guard needAdmission else { continue }
             // ★ 短路求值(2026-11-20 性能修复):常规窗口(`AXStandardWindow`)占 95%+,
             //   不再无条件拉取 main / title / modal 三次多余跨进程 AX IPC(5 次 → 2 次 IPC,语义完全等价 ✓)。
             let subrole = string(window, kAXSubroleAttribute)
@@ -101,31 +124,79 @@ enum AXWindowList {
                 rejected[wid] = "subrole=\(subrole ?? "-") main=\(isMain) title=\"\(t)\""
             }
         }
-        // 安全阀 1:一个都没认出来 = 这套 AX 读法对该 App 不适用,干脆不过滤
-        guard !admitted.isEmpty else { return nil }
-        // 安全阀 2:全部被判成"不该收"(既没认出来也没剔除记录)也算没话说
-        guard rejected.isEmpty || admitted.count < windows.count else { return nil }
-        return Admission(admitted: admitted, rejected: rejected)
+
+        let admission: Admission?
+        if needAdmission, !admitted.isEmpty, (rejected.isEmpty || admitted.count < windows.count) {
+            admission = Admission(admitted: admitted, rejected: rejected)
+        } else {
+            admission = nil
+        }
+        return Inspection(admission: admission, minimizedWIDs: minimizedWIDs)
+    }
+
+    /// nil = AX 没话说,调用方不许过滤
+    static func admission(ofPID pid: pid_t) -> Admission? {
+        inspect(ofPID: pid, needAdmission: true, needMinimized: false).admission
     }
 
     /// 返回该进程在 AX 侧明确处于「已最小化（`kAXMinimized == true`）」的窗口 id 集合。
     /// 用来从非在屏 CGWindowList 里精准区分「最小化窗」与「其他 Space 的正常窗」，
     /// 绝不把别 Space 的窗误捞进当前屏。沿用 0.15s 枚举超时保护。
     static func minimizedWindowIDs(ofPID pid: pid_t) -> Set<CGWindowID> {
+        inspect(ofPID: pid, needAdmission: false, needMinimized: true).minimizedWIDs
+    }
+
+    struct WindowPresence: Sendable {
+        let ghosts: Set<CGWindowID>
+        let minimized: Set<CGWindowID>
+        /// 是否存在至少一扇非最小化、非空壳的真窗口
+        let hasRealNonMinimizedWindow: Bool
+        /// 是否存在处于系统原生全屏态（`AXFullScreen == true`）的窗口
+        let hasFullscreenWindow: Bool
+    }
+
+    /// 一次性返回某进程在 AX 侧的窗口事实：空壳窗、已最小化窗、是否仍有非最小化真窗及是否处于全屏态。
+    /// 若未授权或 `kAXWindowsAttribute` 查询失败/超时则返回 `nil`（调用方按保守语义处理）。
+    static func windowPresence(ofPID pid: pid_t) -> WindowPresence? {
+        guard AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, enumerationTimeout)
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement], !windows.isEmpty else { return [] }
-        var out = Set<CGWindowID>()
-        for window in windows {
-            guard bool(window, kAXMinimizedAttribute) == true else { continue }
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success else {
+            return nil
+        }
+        let axWindows = (value as? [AXUIElement]) ?? []
+        var ghosts = Set<CGWindowID>()
+        var minimized = Set<CGWindowID>()
+        var hasRealNonMinimizedWindow = false
+        var hasFullscreenWindow = false
+        for window in axWindows {
             var wid: CGWindowID = 0
-            if _AXUIElementGetWindow(window, &wid) == .success, wid != 0 {
-                out.insert(wid)
+            let hasWID = (_AXUIElementGetWindow(window, &wid) == .success && wid != 0)
+            if bool(window, kAXMinimizedAttribute) == true {
+                if hasWID { minimized.insert(wid) }
+                continue
+            }
+            if bool(window, "AXFullScreen") == true {
+                hasFullscreenWindow = true
+                hasRealNonMinimizedWindow = true
+                continue
+            }
+            let subrole = string(window, kAXSubroleAttribute)
+            let isMain = bool(window, kAXMainAttribute) ?? false
+            let title = string(window, kAXTitleAttribute) ?? ""
+            if subrole == kAXUnknownSubrole && !isMain && title.isEmpty {
+                if hasWID { ghosts.insert(wid) }
+            } else {
+                hasRealNonMinimizedWindow = true
             }
         }
-        return out
+        return WindowPresence(
+            ghosts: ghosts,
+            minimized: minimized,
+            hasRealNonMinimizedWindow: hasRealNonMinimizedWindow,
+            hasFullscreenWindow: hasFullscreenWindow
+        )
     }
 
     /// 保守判定某进程是否已彻底“0 实窗”（专用于僵尸查看器自动退出，宁漏杀不误杀）：

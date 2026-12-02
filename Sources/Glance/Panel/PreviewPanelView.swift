@@ -1182,6 +1182,11 @@ private struct WindowThumb<Overlay: View>: View {
 ///
 /// 三条不变量:
 ///   I2 每扇窗**自带一帧**(不共享可变渲染资源 —— 病例 A1:共享 CALayer ⇒ 串台 79 次);
+enum LivePreviewOwner: String, Equatable {
+    case panel
+    case dock
+}
+
 ///   I3 出图规格**首启冻结**(病例 A3/B5:局中重算 ⇒ 画面忽然缩放);
 ///   I7 日志带时间轴(`glog`)。
 /// `@unchecked Sendable` 的理由:它的状态**只在自己的 `queue` 上碰** ✓(回调里跨队列只传值),
@@ -1348,8 +1353,15 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
 
     private let gateLock = NSLock()
     private var acceptingFlag = false
+    private var activeOwner: LivePreviewOwner?
+    private var activeScale: CGFloat = 2
+    private var lastOwner: LivePreviewOwner = .panel
     private func withLock<T>(_ body: () -> T) -> T {
         gateLock.lock(); defer { gateLock.unlock() }; return body()
+    }
+
+    private func isOwnerAllowed(_ owner: LivePreviewOwner) -> Bool {
+        withLock { acceptingFlag && (activeOwner == nil || activeOwner == owner) }
     }
 
     private var isAccepting: Bool {
@@ -1379,14 +1391,28 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
         watchdog = t
     }
 
-    func setAccepting(_ on: Bool) {
+    func setAccepting(_ on: Bool, owner: LivePreviewOwner = .panel, gateDelay: CFTimeInterval = LivePreviewPool.streamGateDelay) {
         startWatchdog()
-        isAccepting = on
+        gateLock.lock()
         if on {
-            gateLock.lock()
-            streamGateOpenAt = CFAbsoluteTimeGetCurrent() + Self.streamGateDelay
-            gateLock.unlock()
+            let ownerChanged = (activeOwner != owner)
+            let wasAccepting = acceptingFlag
+            acceptingFlag = true
+            activeOwner = owner
+            // ★ 2026-12-01 病例（程序坞悬停起流变慢 350–650ms）：
+            //   旧实现每次调用 `setAccepting(true)` 都会无条件把 `streamGateOpenAt` 重置为 `now + 0.2s`，
+            //   导致 Dock 每悬停一个图标都在自身驻留防抖之后再叠一次 200ms 流闸惩罚。
+            //   ⇒ 仅在 `false → true` 切入或租约切换时才立闸；且调用方已自行做过悬停防抖时允许传 `gateDelay: 0` 立即放行 ✓
+            if !wasAccepting || ownerChanged {
+                streamGateOpenAt = gateDelay > 0 ? CFAbsoluteTimeGetCurrent() + gateDelay : 0
+            } else if gateDelay == 0 {
+                streamGateOpenAt = 0
+            }
+        } else if activeOwner == nil || activeOwner == owner {
+            acceptingFlag = false
+            activeOwner = nil
         }
+        gateLock.unlock()
     }
 
     /// 面板开着的头这么久**不起流**(快照照常显示;只挡掉"瞄一眼就走"的那些)
@@ -1407,13 +1433,16 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
     ///   ★★ 2026-10-25 用户录屏实证:面板开了 **5.3 秒**,日志里**一条流都没起** ✗
     ///   根因就是闸的重试回头调 `sync(...)`,而那一刻名单/选中都没变 ⇒ 被短路直接返回 ⇒ 永远起不了流 ✗
     func sync(_ items: [(wid: CGWindowID, aspect: CGFloat, box: CGSize)], selected: CGWindowID?,
-              force: Bool = false) {
+              owner: LivePreviewOwner = .panel, scale: CGFloat? = nil, force: Bool = false) {
         guard Self.enabled else { return }
         let wids = items.map { $0.wid }
         queue.async { [weak self] in
             guard let self else { return }
-            // 面板不在台上 ⇒ **一条都不许起**(见 `isAccepting` 的病例)
-            guard self.isAccepting else { return }
+            // 面板/程序坞不在台上或非当前租约 ⇒ **一条都不许起**(见 `isAccepting` 的病例)
+            guard self.isOwnerAllowed(owner) else { return }
+            let resolvedScale = scale ?? PanelScreen.scale
+            self.activeScale = resolvedScale
+            self.lastOwner = owner
             // 面板刚开:先别起流(见 `streamGateDelay` 的病例);到点了带 `force` 再补一次进来
             let openAt = withLock { self.streamGateOpenAt }
             let now0 = CFAbsoluteTimeGetCurrent()
@@ -1427,8 +1456,8 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
                     self.queue.asyncAfter(deadline: .now() + (openAt - now0) + 0.02) { [weak self] in
                         guard let self else { return }
                         self.gateRetryScheduled = false
-                        guard self.isAccepting else { return }
-                        self.sync(self.lastItems, selected: self.lastSelected, force: true)
+                        guard self.isOwnerAllowed(self.lastOwner) else { return }
+                        self.sync(self.lastItems, selected: self.lastSelected, owner: self.lastOwner, scale: self.activeScale, force: true)
                     }
                 }
                 return
@@ -1552,9 +1581,19 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
     ///   （零帧解码、零主线程投递），把系统级 `SCStream.stopCapture()` XPC 延后到目标窗抬起之后再拆，
     ///   避免在 WindowServer 切焦临界 200ms 内与目标窗争抢合成器（2026-11-27 实测：Dock 停流撞切焦令 Chrome/ELYTerminal
     ///   AX raise 中位翻倍、P90 飙到 530ms 并连带冻住主线程 510–532ms ✓）。
-    func stopAll(reason: String, deferStreamTeardown: TimeInterval = 0) {
-        isAccepting = false        // ★ 当场落闸:**在**任何排队工作之前(见 isAccepting 的病例)
-        gateLock.lock(); epoch += 1; gateLock.unlock()   // ★ 代数 +1:路上那些起流一律作废
+    func stopAll(reason: String, owner: LivePreviewOwner? = nil, deferStreamTeardown: TimeInterval = 0) {
+        gateLock.lock()
+        if let owner, let current = activeOwner, current != owner {
+            gateLock.unlock()
+            if isTraceEnabled {
+                glog("[直播] 忽略跨租约停流(\(reason)) req=\(owner.rawValue) active=\(current.rawValue)")
+            }
+            return
+        }
+        acceptingFlag = false        // ★ 当场落闸:**在**任何排队工作之前(见 isAccepting 的病例)
+        activeOwner = nil
+        epoch += 1                   // ★ 代数 +1:路上那些起流一律作废
+        gateLock.unlock()
         startDebounce?.cancel(); startDebounce = nil
         queue.async { [weak self] in
             guard let self else { return }
@@ -1651,7 +1690,7 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
         //   新建流是系统级重活,所以只放在 starts=true 这一轮(hover 防抖同一道闸 ✓)
         for it in items {
             guard handles[it.wid] != nil, let old = frozenSize[it.wid] else { continue }
-            let scale = PanelScreen.scale
+            let scale = self.activeScale
             let want = CGSize(width: (it.box.width * scale).rounded(),
                               height: (it.box.height * scale).rounded())
             guard abs(old.width - want.width) > 2 || abs(old.height - want.height) > 2 else { continue }
@@ -1735,7 +1774,7 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
             //   ⇒ 把它也圈进池队列:`queue.sync` **只包读写、不包 await** ✓
             let size: CGSize = self.queue.sync {
                 if let f = self.frozenSize[wid] { return f }
-                let scale = PanelScreen.scale
+                let scale = self.activeScale
                 // ★★ 2026-09-24 A 修:「同一把尺子」要连**输入**一起同源 ——
                 //   盒子由调用方按 `record.bounds`(CGWindowList 口径,与卡片盒同一份账 ✓)算好传入;
                 //   不再从 `SCWindow.frame`(SCK 口径)重算 ✗。B5 的另一半:20b3253 只对齐了公式,
@@ -2013,14 +2052,28 @@ private enum CardRulerLog {
 ///   ⇒ 现象:换 app 时"卡里的画面**移了一下/错位**"(用户原话:不是窗框移动,是里面的快照移动了)
 ///   ⇒ 单用内建屏时只有一块屏,main 就是它 ⇒ **不复现** ✓(和用户观察一致)
 enum PanelScreen {
+    private static let scaleLock = NSLock()
+    nonisolated(unsafe) private static var _scale: CGFloat = 2
     /// 由 `PanelController.showPanel` 在每次上屏时写入(归语境屏)
-    static var scale: CGFloat = 2
+    static var scale: CGFloat {
+        get {
+            scaleLock.lock()
+            defer { scaleLock.unlock() }
+            return _scale
+        }
+        set {
+            scaleLock.lock()
+            _scale = newValue
+            scaleLock.unlock()
+        }
+    }
     static func update(_ screen: NSScreen?) {
-        scale = screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let next = screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        scale = next
         let vf = screen?.visibleFrame ?? .zero
         let ff = screen?.frame ?? .zero
         glog(String(format: "[屏] 面板屏=%@ scale=%.1f fps=%d 全屏 %.0fx%.0f 可见区 %.0fx%.0f @%.0f,%.0f",
-                    screen?.localizedName ?? "?", scale,
+                    screen?.localizedName ?? "?", next,
                     screen?.maximumFramesPerSecond ?? 60,
                     ff.width, ff.height, vf.width, vf.height, vf.minX, vf.minY))
     }

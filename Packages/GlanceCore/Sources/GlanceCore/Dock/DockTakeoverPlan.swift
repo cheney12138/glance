@@ -4,10 +4,23 @@ import Foundation
 public struct DockPreferencesSnapshot: Codable, Equatable, Sendable {
     public let autohide: Bool?
     public let autohideDelay: Double?
+    public let launchAnim: Bool?
+    public let noBouncing: Bool?
+    /// 标记快照是否已捕获 `launchanim` / `no-bouncing`（区分 v1.3.0 旧快照与新版完整快照）
+    public let capturedBounceKeys: Bool?
 
-    public init(autohide: Bool?, autohideDelay: Double?) {
+    public init(
+        autohide: Bool?,
+        autohideDelay: Double?,
+        launchAnim: Bool? = nil,
+        noBouncing: Bool? = nil,
+        capturedBounceKeys: Bool? = true
+    ) {
         self.autohide = autohide
         self.autohideDelay = autohideDelay
+        self.launchAnim = launchAnim
+        self.noBouncing = noBouncing
+        self.capturedBounceKeys = capturedBounceKeys
     }
 }
 
@@ -24,13 +37,19 @@ public enum DockTakeoverPlan {
 
     private static let autohideKey = "autohide"
     private static let autohideDelayKey = "autohide-delay"
+    private static let launchAnimKey = "launchanim"
+    private static let noBouncingKey = "no-bouncing"
     private static let delayMatchTolerance: Double = 0.01
 
-    /// 需要接管时应写入的变更清单
+    /// 需要接管时应写入的变更清单：
+    /// - `autohide = true` + `autohide-delay = 1000`：阻止鼠标贴边滑出原生程序坞；
+    /// - `launchanim = false` + `no-bouncing = true`：阻止应用启动或请求关注时图标从屏边探头跳动。
     public static func takeoverMutations() -> [DockPreferenceMutation] {
         [
             .setBool(autohideKey, true),
             .setDouble(autohideDelayKey, hiddenAutohideDelay),
+            .setBool(launchAnimKey, false),
+            .setBool(noBouncingKey, true),
         ]
     }
 
@@ -48,7 +67,24 @@ public enum DockTakeoverPlan {
             .remove(autohideDelayKey)
         }
 
-        return [autohideMutation, delayMutation]
+        // 兼容 v1.3.0 旧快照（只记录了 autohide / autohide-delay，未写过 bounce 键）
+        guard snapshot.capturedBounceKeys == true else {
+            return [autohideMutation, delayMutation]
+        }
+
+        let launchAnimMutation: DockPreferenceMutation = if let launchAnim = snapshot.launchAnim {
+            .setBool(launchAnimKey, launchAnim)
+        } else {
+            .remove(launchAnimKey)
+        }
+
+        let noBouncingMutation: DockPreferenceMutation = if let noBouncing = snapshot.noBouncing {
+            .setBool(noBouncingKey, noBouncing)
+        } else {
+            .remove(noBouncingKey)
+        }
+
+        return [autohideMutation, delayMutation, launchAnimMutation, noBouncingMutation]
     }
 
     /// 判断当前读取到的系统值是否仍是“我们接管态”（防止二次覆盖原值快照！）

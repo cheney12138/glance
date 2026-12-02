@@ -39,16 +39,20 @@ enum DockFullscreenProbe {
     /// 5. `alpha > 0.01` —— 淡出中的窗(切换动画尾巴)不算;
     /// 6. 窗口框**覆盖整块屏**:宽/高 ≥ 屏框 ± 2pt、中心偏差 ≤ 2pt。
     static func isScreenInFullscreen(_ screen: NSScreen) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
-        ) as? [[String: Any]] else { return false }
-
         // 主屏高(Quartz → AppKit 的翻转轴)。用"origin 为 .zero 的那块屏"而不是 `NSScreen.main`:
         // `main` 是"当前接收键盘事件"的屏,鼠标在副屏时会变;AppKit 全局坐标原点却始终锚在 .zero 那块 ✓
         let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
             ?? NSScreen.main?.frame.height
             ?? 0
-        let screenFrame = screen.frame
+        return isScreenInFullscreen(screenFrame: screen.frame, primaryHeight: primaryHeight)
+    }
+
+    /// 纯值重载：允许后台队列在不触碰 `NSScreen.screens` 的情况下执行全屏 Space 判定。
+    nonisolated static func isScreenInFullscreen(screenFrame: CGRect, primaryHeight: CGFloat) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else { return false }
+
         let ownPID = ProcessInfo.processInfo.processIdentifier
 
         for info in list {
@@ -81,7 +85,7 @@ enum DockFullscreenProbe {
     /// 与 `GlanceCore.DockAlwaysOnPolicy.coversScreen` 同口径(2pt 容差 + 中心偏差 ≤ 2pt),
     /// 这里内联一份是为了让探针**零跨模块依赖**:Dock 模块内部两个 worker 并行时,
     /// 谁先落地都不会产生瞬时编译依赖 ✓
-    private static func coversScreen(windowFrame: CGRect, screenFrame: CGRect) -> Bool {
+    private nonisolated static func coversScreen(windowFrame: CGRect, screenFrame: CGRect) -> Bool {
         guard windowFrame.width >= screenFrame.width - tolerance,
               windowFrame.height >= screenFrame.height - tolerance else { return false }
         return abs(windowFrame.midX - screenFrame.midX) <= tolerance

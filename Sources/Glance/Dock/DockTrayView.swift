@@ -89,6 +89,7 @@ struct DockTrayView: View {
                             bundleID: group?.bundleID,
                             image: window.isMinimized ? nil : snapshotter.cache[window.wid],
                             liveBox: LivePreviewPool.shared.box(for: window.wid),
+                            screenScale: controller.screenScale,
                             box: box,
                             metrics: m,
                             selected: index == selIndex,
@@ -137,6 +138,7 @@ struct DockTrayView: View {
                                 bundleID: group?.bundleID,
                                 image: window.isMinimized ? nil : snapshotter.cache[window.wid],
                                 liveBox: LivePreviewPool.shared.box(for: window.wid),
+                                screenScale: controller.screenScale,
                                 box: box,
                                 metrics: m,
                                 selected: index == selIndex,
@@ -175,6 +177,7 @@ struct DockTrayView: View {
                 bundleID: group?.bundleID,
                 image: selectedWindow.isMinimized ? nil : snapshotter.cache[selectedWindow.wid],
                 liveBox: LivePreviewPool.shared.box(for: selectedWindow.wid),
+                screenScale: controller.screenScale,
                 box: selectedBox,
                 metrics: m,
                 selected: true,
@@ -217,6 +220,7 @@ struct DockTrayView: View {
                 bundleID: group?.bundleID,
                 image: selectedWindow.isMinimized ? nil : snapshotter.cache[selectedWindow.wid],
                 liveBox: LivePreviewPool.shared.box(for: selectedWindow.wid),
+                screenScale: controller.screenScale,
                 box: selectedBox,
                 metrics: m,
                 selected: true,
@@ -252,6 +256,7 @@ private struct DockThumbCard: View {
     let bundleID: String?
     let image: NSImage?
     @ObservedObject var liveBox: LiveFrameBox
+    let screenScale: CGFloat
     let box: CGSize
     let metrics: DockMetrics
     let selected: Bool
@@ -291,7 +296,7 @@ private struct DockThumbCard: View {
 
         return ZStack {
             if let liveFrame {
-                Image(decorative: liveFrame, scale: PanelScreen.scale)
+                Image(decorative: liveFrame, scale: screenScale)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFill()

@@ -127,6 +127,9 @@ public enum TapRound {
         ///   失手率 42%,甚至出现连续 4 发正常三指轻点全被拒 ✗)。下调到 0.45 后保留对 `≤0.4` 极轻搭手/掠过的
         ///   拦截,同时让正常三指轻点一触即开;仍可通过 `debug.tapMinContactSize` 现场微调 ✓
         public var minContactSize: Float = 0.45
+        /// 硬件幽灵底噪门：低于该面积的极微弱电容底噪（如 `size == 0` 或离板残影）不视作有效在板触点，
+        /// 防止幽灵触点长期霸占 `seen` 锁死账本（`1.0s 未收口`）或吞掉三指抬手收口帧。
+        public var ghostContactFloor: Float = 0.08
         /// **触点"主轴"上限** —— 太大就不是手指,是**掌心/掌缘**压到了 ✓
         ///
         /// 病例(2026-09-24 用户实报):「只用单个笔记本、不接外接屏的时候,两只手放在键盘上打字,
@@ -322,8 +325,9 @@ public enum TapRound {
             if active, lastFrameAt > 0, now - lastFrameAt > policy.maxFrameGap { sawFrameGap = true }
             lastFrameAt = now
 
-            // ② 本帧触点：只认 state 1–4（5–7 = 离板）
-            let seen = frame.contacts.filter { $0.state >= 1 && $0.state <= 4 }
+            // ② 本帧触点：只认 state 1–4（5–7 = 离板），并滤除低于硬件底噪门（`ghostContactFloor`）的幽灵微触点
+            let noiseFloor = policy.minContactSize > 0 ? policy.ghostContactFloor : 0
+            let seen = frame.contacts.filter { $0.state >= 1 && $0.state <= 4 && $0.size > noiseFloor }
             for c in seen { statesSeen.insert(c.state) }
             let palmTouching = seen.filter { isPalm($0) }.count
             let touching = seen.count - palmTouching

@@ -11,22 +11,6 @@ import GlanceCore
 private func _AXUIElementGetWindow(_ element: AXUIElement,
                                    _ wid: UnsafeMutablePointer<CGWindowID>) -> AXError
 
-/// AXObserver 回调(C 函数指针)。AXObserver 的 source 只挂在**主 run loop** 上,
-/// 所以回调必定在主线程 —— self 通过 `Unmanaged` 的 refcon 取回(observer 的生命周期完全
-/// 由本类的 `update`/`disable`/`deinit` 控制,`takeUnretainedValue` 不会悬垂)✓
-private func dockWindowReserveAXCallback(
-    _ observer: AXObserver,
-    _ element: AXUIElement,
-    _ notification: CFString,
-    _ refcon: UnsafeMutableRawPointer?
-) {
-    guard let refcon, Thread.isMainThread else { return }
-    let guardObject = Unmanaged<DockWindowReserveGuard>.fromOpaque(refcon).takeUnretainedValue()
-    MainActor.assumeIsolated {
-        guardObject.handleAXEvent()
-    }
-}
-
 /// 单屏常驻模式下的**事件驱动窗口边界避让**(ADR-0018 方案 A / 方案 1A)。
 ///
 /// 要解决的问题:常驻条带停在屏边,用户把窗口「铺满 / Zoom / 双击标题栏 / 左右分屏」时,
@@ -64,44 +48,53 @@ final class DockWindowReserveGuard {
         let sourceFrame: CGRect
         let targetFrame: CGRect
         let appliedAt: CFAbsoluteTime
-        /// 同一目标的连续尝试次数（App 不认时用来自行降频，见 `enforceFrontmostWindowIfNeeded`）
+        /// 同一目标的连续尝试次数（App 不认时用来自行降频，见 `runEnforceOnAXQueue`）
         var attempts: Int
     }
+
+    /// 串行后台队列独占的冷却状态盒（只在 `axQueue` 上读写，零主线程竞争）。
+    private final class CooldownStore: @unchecked Sendable {
+        var records: [String: CooldownRecord] = [:]
+    }
+
+    /// 跨进程 AX 读写统一放进串行后台队列，杜绝前台 Electron/IDEA 卡 AX 时冻住主线程。
+    private nonisolated static let axQueue = DispatchQueue(label: "glance.dockReserve.ax", qos: .userInitiated)
 
     // MARK: 常量
 
     /// 事件合并窗口:80ms 内的连续 AX 通知只跑一次判定(拖动/缩放时通知是连发的)✓
     private static let debounceInterval: Double = 0.08
     /// 同一扇窗在这么近的时间内又「弹回原样」⇒ 它抗拒 resize,放弃 ✗
-    private static let refusedRepeatWindow: CFAbsoluteTime = 0.8
+    private nonisolated static let refusedRepeatWindow: CFAbsoluteTime = 0.8
     /// 同一扇窗在这么近的时间内已经到了目标位置 ⇒ 我们自己写出来，不用再看 ✓
-    private static let settledWindow: CFAbsoluteTime = 0.4
+    private nonisolated static let settledWindow: CFAbsoluteTime = 0.4
     /// 同一个目标在这么近的时间内重复不成立 ⇒ 这扇窗不认，别再拉扯
-    private static let repeatAttemptWindow: CFAbsoluteTime = 1.5
+    private nonisolated static let repeatAttemptWindow: CFAbsoluteTime = 1.5
     /// 冷却记录保留时长(超过就该被清掉,表不会无限长)
-    private static let cooldownLifetime: CFAbsoluteTime = 5
+    private nonisolated static let cooldownLifetime: CFAbsoluteTime = 5
     /// 几何比较容差(AX 取整带来的 1pt 级差异不算变化)
-    private static let frameTolerance: CGFloat = 2
-    /// 写属性的 AX 消息超时 —— 抓一个卡死的 App 不能把主线程拖住 ✗（0.12s 足够正常 App 响应，且把最坏串行读耗时压在一半以内）
-    private static let axMessagingTimeout: Float = 0.12
-    /// AXObserver 要监听的 4 个窗口通知 ✓
-    private static let notifications: [CFString] = [
-        kAXWindowResizedNotification as CFString,
-        kAXWindowMovedNotification as CFString,
-        kAXFocusedWindowChangedNotification as CFString,
-        kAXWindowCreatedNotification as CFString,
+    private nonisolated static let frameTolerance: CGFloat = 2
+    /// 写属性的 AX 消息超时 —— 抓一个卡死的 App 也不会卡死后台队列
+    private nonisolated static let axMessagingTimeout: Float = 0.12
+    /// 订阅的 4 个窗口通知（由共享 `FrontmostAXHub` 统一托管单 AXObserver）✓
+    private static let observedNotifications: Set<String> = [
+        kAXWindowResizedNotification as String,
+        kAXWindowMovedNotification as String,
+        kAXFocusedWindowChangedNotification as String,
+        kAXWindowCreatedNotification as String,
     ]
 
     // MARK: 状态
 
     private var target: Target?
-    private var workspaceObserver: NSObjectProtocol?
-    private var axObserver: AXObserver?
-    private var observedPID: pid_t?
+    private var hubToken: FrontmostAXHub.SubscriptionToken?
     private var debounceWork: DispatchWorkItem?
     private var mouseUpMonitor: Any?
-    /// 窗口身份键 → 冷却记录(键 = `w<CGWindowID>`,兜底 `h<pid>-<CFHash>`)
-    private var cooldowns: [String: CooldownRecord] = [:]
+    /// `axQueue` 串行独占的窗口冷却表（键 = `w<CGWindowID>`, 兜底 `h<pid>-<CFHash>`）
+    private nonisolated let cooldownStore = CooldownStore()
+    /// 最新生效的 enforce 代号（保护后台排队中的旧任务在 disable/新事件后立刻跳过）
+    private nonisolated let enforceGenLock = NSLock()
+    private nonisolated(unsafe) var latestEnforceGen: UInt64 = 0
 
     // MARK: - 生命周期(由 DockController 驱动)
 
@@ -113,34 +106,34 @@ final class DockWindowReserveGuard {
         }
         if target == newTarget { return }
         target = newTarget
-        installWorkspaceObserverIfNeeded()
-        attachObserverForFrontmostApp()
+        installHubSubscriptionIfNeeded()
         // 开局先看一眼当前前台那一扇窗(此刻可能就已经铺满了)✓
         scheduleEnforce(delay: Self.debounceInterval)
     }
 
-    /// 完整卸载:AXObserver / workspace observer / 一次性 mouseUp 监听 / 防抖任务 / 冷却表 ✓
+    /// 完整卸载:FrontmostAXHub 订阅 / 一次性 mouseUp 监听 / 防抖任务 / 冷却表 ✓
     func disable() {
         debounceWork?.cancel()
         debounceWork = nil
-        detachAXObserver()
-        if let workspaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
-            self.workspaceObserver = nil
+        _ = bumpEnforceGeneration()
+        if let token = hubToken {
+            FrontmostAXHub.shared.unsubscribe(token)
+            hubToken = nil
         }
         removeMouseUpMonitor()
-        cooldowns.removeAll()
+        let store = cooldownStore
+        Self.axQueue.async {
+            store.records.removeAll()
+        }
         target = nil
     }
 
     deinit {
-        // 显式清理:主 run loop 持有 source 本身,不摘就一直躺在 RunLoop 上 ✗
         if let debounceWork { debounceWork.cancel() }
-        if let axObserver {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(axObserver), .commonModes)
-        }
-        if let workspaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+        if let token = hubToken {
+            Task { @MainActor in
+                FrontmostAXHub.shared.unsubscribe(token)
+            }
         }
         if let mouseUpMonitor {
             NSEvent.removeMonitor(mouseUpMonitor)
@@ -149,29 +142,32 @@ final class DockWindowReserveGuard {
 
     // MARK: - 事件接线
 
-    /// 前台 App 变了:换那个 App 的 AXObserver(同一时刻系统里最多只挂 1 个)✓
-    private func installWorkspaceObserverIfNeeded() {
-        guard workspaceObserver == nil else { return }
-        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self, Thread.isMainThread else { return }
-            MainActor.assumeIsolated {
+    /// 订阅共享 `FrontmostAXHub`（前台 App 切换 + 4 个窗口通知统一由中心复用单 AXObserver）✓
+    private func installHubSubscriptionIfNeeded() {
+        guard hubToken == nil else { return }
+        hubToken = FrontmostAXHub.shared.subscribe(
+            appNotifications: Self.observedNotifications,
+            trackFocusedWindowDestruction: false
+        ) { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .frontmostAppChanged:
                 self.handleFrontmostAppChanged()
+            case .appNotification:
+                self.handleAXEvent()
+            case .focusedWindowDestroyed:
+                break
             }
         }
     }
 
     private func handleFrontmostAppChanged() {
         guard target != nil else { return }
-        attachObserverForFrontmostApp()
         scheduleEnforce(delay: Self.debounceInterval)
     }
 
     /// AX 通知进门(主线程):合并到一次 80ms 防抖 ✓
-    fileprivate func handleAXEvent() {
+    private func handleAXEvent() {
         scheduleEnforce(delay: Self.debounceInterval)
     }
 
@@ -187,48 +183,19 @@ final class DockWindowReserveGuard {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    // MARK: - AXObserver 装配
-
-    @discardableResult
-    private func attachObserverForFrontmostApp() -> pid_t? {
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-            detachAXObserver()
-            return nil
-        }
-        attachAXObserver(for: front.processIdentifier)
-        return front.processIdentifier
+    private nonisolated func bumpEnforceGeneration() -> UInt64 {
+        enforceGenLock.lock()
+        latestEnforceGen &+= 1
+        let gen = latestEnforceGen
+        enforceGenLock.unlock()
+        return gen
     }
 
-    private func attachAXObserver(for pid: pid_t) {
-        guard pid != ProcessInfo.processInfo.processIdentifier else {
-            detachAXObserver()
-            return
-        }
-        if observedPID == pid, axObserver != nil { return }
-        detachAXObserver()
-
-        var observer: AXObserver?
-        guard AXObserverCreate(pid, dockWindowReserveAXCallback, &observer) == .success,
-              let observer else { return }
-
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, Self.axMessagingTimeout)
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        for name in Self.notifications {
-            AXObserverAddNotification(observer, app, name, refcon)
-        }
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-        axObserver = observer
-        observedPID = pid
-    }
-
-    private func detachAXObserver() {
-        if let axObserver {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(axObserver), .commonModes)
-        }
-        axObserver = nil
-        observedPID = nil
+    private nonisolated func isCurrentEnforceGeneration(_ gen: UInt64) -> Bool {
+        enforceGenLock.lock()
+        let ok = (latestEnforceGen == gen)
+        enforceGenLock.unlock()
+        return ok
     }
 
     // MARK: - 拖拽保护
@@ -271,28 +238,67 @@ final class DockWindowReserveGuard {
         guard pid != ProcessInfo.processInfo.processIdentifier else { return }
         guard let screen = Self.screen(for: target.displayID) else { return }
 
+        let ownerName = front.localizedName ?? "?"
+        let screenFrame = screen.frame
+        let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? NSScreen.main?.frame.height
+            ?? 0
+        let gen = bumpEnforceGeneration()
+        let store = cooldownStore
+
+        Self.axQueue.async { [weak self] in
+            guard let self, self.isCurrentEnforceGeneration(gen) else { return }
+            let detectedFullscreen = Self.runEnforceOnAXQueue(
+                pid: pid,
+                ownerName: ownerName,
+                target: target,
+                screenFrame: screenFrame,
+                primaryHeight: primaryHeight,
+                cooldownStore: store,
+                isStillCurrent: { self.isCurrentEnforceGeneration(gen) }
+            )
+            if detectedFullscreen {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.target == target else { return }
+                    self.onFullscreenDetected?()
+                }
+            }
+        }
+    }
+
+    /// 全部跨进程 AX 读写 + 全屏 Space 探针 + 冷却表判定都在 `axQueue` 串行执行，主线程零阻塞。
+    /// 返回 `true` 表示检测到全屏窗口，调用方需回到主线程触发 `onFullscreenDetected`。
+    private nonisolated static func runEnforceOnAXQueue(
+        pid: pid_t,
+        ownerName: String,
+        target: Target,
+        screenFrame: CGRect,
+        primaryHeight: CGFloat,
+        cooldownStore: CooldownStore,
+        isStillCurrent: () -> Bool
+    ) -> Bool {
+        guard isStillCurrent() else { return false }
+
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, Self.axMessagingTimeout)
-        guard let window = focusedWindow(ofApp: app) else { return }
+        AXUIElementSetMessagingTimeout(app, axMessagingTimeout)
+        guard let window = focusedWindow(ofApp: app) else { return false }
 
         // 只处理标准窗:弹窗 / sheet / 面板 / 无标准标题栏的浮层一律跳过 ✓
         var subroleRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &subroleRef) == .success,
               let subrole = subroleRef as? String,
-              subrole == kAXStandardWindowSubrole else { return }
+              subrole == kAXStandardWindowSubrole else { return false }
 
         // 全屏免疫 ①:这扇窗自己声明是全屏窗
         if boolAttribute(window, "AXFullScreen") == true {
-            onFullscreenDetected?()
-            return
+            return true
         }
         // 全屏免疫 ②:这块屏当前被某个全屏窗占着(Space 级)⇒ 该整条让位
-        if DockFullscreenProbe.isScreenInFullscreen(screen) {
-            onFullscreenDetected?()
-            return
+        if DockFullscreenProbe.isScreenInFullscreen(screenFrame: screenFrame, primaryHeight: primaryHeight) {
+            return true
         }
 
-        guard let windowFrame = readFrame(window) else { return }
+        guard isStillCurrent(), let windowFrame = readFrame(window) else { return false }
 
         // 全屏免疫 ③ + 铺满判定:纯函数在核里,返回 nil = 不动,0 AX 写 ✓
         guard let desiredFrame = DockAlwaysOnPolicy.clampedFrameIfNeeded(
@@ -301,46 +307,47 @@ final class DockWindowReserveGuard {
             visibleFrame: target.visibleFrameQuartz,
             position: target.position,
             reservedThickness: target.reservedThickness
-        ) else { return }
+        ) else { return false }
 
         // 防打架:同一扇窗反复弹回原样 ⇒ 它抗拒 resize(或有硬最小尺寸)⇒ 放弃 ✗
         let key = windowKey(window, pid: pid)
         let now = CFAbsoluteTimeGetCurrent()
-        pruneCooldowns(now: now)
+        pruneCooldowns(&cooldownStore.records, now: now)
         var attempts = 1
-        if let record = cooldowns[key] {
+        if let record = cooldownStore.records[key] {
             let elapsed = now - record.appliedAt
-            if elapsed <= Self.refusedRepeatWindow,
+            if elapsed <= refusedRepeatWindow,
                nearlyEqual(windowFrame, record.sourceFrame) {
                 if isTraceEnabled {
-                    glog("[Dock避让] 跳过:\(front.localizedName ?? "?") 抗拒 resize,不反复拉扯")
+                    glog("[Dock避让] 跳过:\(ownerName) 抗拒 resize,不反复拉扯")
                 }
-                return
+                return false
             }
-            if elapsed <= Self.settledWindow,
+            if elapsed <= settledWindow,
                nearlyEqual(windowFrame, record.targetFrame) {
-                return
+                return false
             }
             // 同一个目标已经连续 2 次不认（Electron 网格重排 / 硬约束）：
             // 无条件停手并把 appliedAt 刷新为 now（让 5s 生命期从最后一次拒绝起算 ⇒
             // 一直在弹就一直不碰；静下来 5s 后自然过期恢复）✓
             let sameTarget = nearlyEqual(desiredFrame, record.targetFrame)
             if sameTarget, record.attempts >= 2 {
-                cooldowns[key] = CooldownRecord(
+                cooldownStore.records[key] = CooldownRecord(
                     sourceFrame: record.sourceFrame,
                     targetFrame: record.targetFrame,
                     appliedAt: now,
                     attempts: record.attempts
                 )
                 if isTraceEnabled {
-                    glog("[Dock避让] 跳过:\(front.localizedName ?? "?") 连续两次不认目标位置,冷却续期")
+                    glog("[Dock避让] 跳过:\(ownerName) 连续两次不认目标位置,冷却续期")
                 }
-                return
+                return false
             }
-            attempts = (sameTarget && elapsed <= Self.repeatAttemptWindow) ? record.attempts + 1 : 1
+            attempts = (sameTarget && elapsed <= repeatAttemptWindow) ? record.attempts + 1 : 1
         }
 
-        cooldowns[key] = CooldownRecord(
+        guard isStillCurrent() else { return false }
+        cooldownStore.records[key] = CooldownRecord(
             sourceFrame: windowFrame,
             targetFrame: desiredFrame,
             appliedAt: now,
@@ -350,13 +357,14 @@ final class DockWindowReserveGuard {
             window: window,
             from: windowFrame,
             to: desiredFrame,
-            ownerName: front.localizedName ?? "?"
+            ownerName: ownerName
         )
+        return false
     }
 
     /// 干净单次写入:**位置 → 尺寸 → 再钉一次位置**(尺寸变化会把窗口拉回,尤其 `.left` 那侧)✓
-    private func apply(window: AXUIElement, from current: CGRect, to desired: CGRect, ownerName: String) {
-        AXUIElementSetMessagingTimeout(window, Self.axMessagingTimeout)
+    private nonisolated static func apply(window: AXUIElement, from current: CGRect, to desired: CGRect, ownerName: String) {
+        AXUIElementSetMessagingTimeout(window, axMessagingTimeout)
         let originChanged = abs(current.minX - desired.minX) > 1 || abs(current.minY - desired.minY) > 1
         let sizeChanged = abs(current.width - desired.width) > 1 || abs(current.height - desired.height) > 1
 
@@ -382,14 +390,14 @@ final class DockWindowReserveGuard {
 
     // MARK: - AX 读写小工具
 
-    private func focusedWindow(ofApp app: AXUIElement) -> AXUIElement? {
+    private nonisolated static func focusedWindow(ofApp app: AXUIElement) -> AXUIElement? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &ref) == .success,
               let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
         return (ref as! AXUIElement)
     }
 
-    private func readFrame(_ element: AXUIElement) -> CGRect? {
+    private nonisolated static func readFrame(_ element: AXUIElement) -> CGRect? {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
@@ -405,20 +413,20 @@ final class DockWindowReserveGuard {
         return CGRect(origin: origin, size: size)
     }
 
-    private func boolAttribute(_ element: AXUIElement, _ name: String) -> Bool? {
+    private nonisolated static func boolAttribute(_ element: AXUIElement, _ name: String) -> Bool? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &ref) == .success,
               let ref else { return nil }
         return (ref as? NSNumber)?.boolValue
     }
 
-    private func setPosition(_ element: AXUIElement, _ origin: CGPoint) -> Bool {
+    private nonisolated static func setPosition(_ element: AXUIElement, _ origin: CGPoint) -> Bool {
         var origin = origin
         guard let value = AXValueCreate(.cgPoint, &origin) else { return false }
         return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success
     }
 
-    private func setSize(_ element: AXUIElement, _ size: CGSize) -> Bool {
+    private nonisolated static func setSize(_ element: AXUIElement, _ size: CGSize) -> Bool {
         var size = size
         guard let value = AXValueCreate(.cgSize, &size) else { return false }
         return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value) == .success
@@ -427,7 +435,7 @@ final class DockWindowReserveGuard {
     // MARK: - 小型几何/身份工具
 
     /// 窗口身份键:优先 CGWindowID(最便宜),取不到再退到 `CFHash` ✓
-    private func windowKey(_ window: AXUIElement, pid: pid_t) -> String {
+    private nonisolated static func windowKey(_ window: AXUIElement, pid: pid_t) -> String {
         var wid: CGWindowID = 0
         if _AXUIElementGetWindow(window, &wid) == .success, wid != 0 {
             return "w\(wid)"
@@ -436,16 +444,16 @@ final class DockWindowReserveGuard {
     }
 
     /// 四边差都在容差内 = 两个 frame 实际上是同一个 ✓
-    private func nearlyEqual(_ a: CGRect, _ b: CGRect) -> Bool {
-        abs(a.minX - b.minX) <= Self.frameTolerance
-            && abs(a.minY - b.minY) <= Self.frameTolerance
-            && abs(a.width - b.width) <= Self.frameTolerance
-            && abs(a.height - b.height) <= Self.frameTolerance
+    private nonisolated static func nearlyEqual(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) <= frameTolerance
+            && abs(a.minY - b.minY) <= frameTolerance
+            && abs(a.width - b.width) <= frameTolerance
+            && abs(a.height - b.height) <= frameTolerance
     }
 
-    private func pruneCooldowns(now: CFAbsoluteTime) {
-        guard !cooldowns.isEmpty else { return }
-        cooldowns = cooldowns.filter { now - $0.value.appliedAt <= Self.cooldownLifetime }
+    private nonisolated static func pruneCooldowns(_ records: inout [String: CooldownRecord], now: CFAbsoluteTime) {
+        guard !records.isEmpty else { return }
+        records = records.filter { now - $0.value.appliedAt <= cooldownLifetime }
     }
 
     private static func screen(for displayID: CGDirectDisplayID) -> NSScreen? {

@@ -54,6 +54,7 @@
 		AA0000000000000000000110 /* DebugFlags.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000111 /* DebugFlags.swift */; };
 		AA0000000000000000000F05 /* ThumbnailRefresher.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000F06 /* ThumbnailRefresher.swift */; };
 		AA0000000000000000000F07 /* AXWindowList.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000F08 /* AXWindowList.swift */; };
+		AA0000000000000000000F12 /* FrontmostAXHub.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000F13 /* FrontmostAXHub.swift */; };
 		AA0000000000000000000F0A /* AppearancePreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000F0B /* AppearancePreference.swift */; };
 		AA0000000000000000000F0C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000F0D /* Assets.xcassets */; };
 		AA0000000000000000000F10 /* CaptureSessionProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000F11 /* CaptureSessionProbe.swift */; };
@@ -63,6 +64,8 @@
 		AA0000000000000000000D07 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000D08 /* OnboardingView.swift */; };
 		AA0000000000000000000D09 /* SettingsToys.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000D0A /* SettingsToys.swift */; };
 		AA0000000000000000000D0B /* ZombieAppReaper.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000D0C /* ZombieAppReaper.swift */; };
+		AA0000000000000000000D0D /* FocusReturnOnWindowClose.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000D0E /* FocusReturnOnWindowClose.swift */; };
+		AA0000000000000000000D0F /* InteractionArbiter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000D10 /* InteractionArbiter.swift */; };
 		AA000000000000000000D101 /* NativeDockTakeover.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D102 /* NativeDockTakeover.swift */; };
 		AA000000000000000000D103 /* DockEdgeSensor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D104 /* DockEdgeSensor.swift */; };
 		AA000000000000000000D105 /* DockMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D106 /* DockMetrics.swift */; };
@@ -71,6 +74,11 @@
 		AA000000000000000000D10B /* DockTrayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D10C /* DockTrayView.swift */; };
 		AA000000000000000000D10D /* DockFullscreenProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D10E /* DockFullscreenProbe.swift */; };
 		AA000000000000000000D10F /* DockWindowReserveGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D110 /* DockWindowReserveGuard.swift */; };
+		AA000000000000000000D111 /* DockAttentionMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D112 /* DockAttentionMonitor.swift */; };
+		AA000000000000000000D113 /* DockPeekChipView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D114 /* DockPeekChipView.swift */; };
+		AA000000000000000000D115 /* DockController+AlwaysOn.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D116 /* DockController+AlwaysOn.swift */; };
+		AA000000000000000000D117 /* DockController+LayoutAndTray.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D118 /* DockController+LayoutAndTray.swift */; };
+		AA000000000000000000D119 /* DockController+HitTestAndMonitors.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D11A /* DockController+HitTestAndMonitors.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -120,6 +128,7 @@
 		AA0000000000000000000111 /* DebugFlags.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugFlags.swift; sourceTree = "<group>"; };
 		AA0000000000000000000F06 /* ThumbnailRefresher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbnailRefresher.swift; sourceTree = "<group>"; };
 		AA0000000000000000000F08 /* AXWindowList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AXWindowList.swift; sourceTree = "<group>"; };
+		AA0000000000000000000F13 /* FrontmostAXHub.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrontmostAXHub.swift; sourceTree = "<group>"; };
 		AA0000000000000000000F0B /* AppearancePreference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearancePreference.swift; sourceTree = "<group>"; };
 		AA0000000000000000000F0D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA0000000000000000000F11 /* CaptureSessionProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureSessionProbe.swift; sourceTree = "<group>"; };
@@ -129,6 +138,8 @@
 		AA0000000000000000000D08 /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		AA0000000000000000000D0A /* SettingsToys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsToys.swift; sourceTree = "<group>"; };
 		AA0000000000000000000D0C /* ZombieAppReaper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZombieAppReaper.swift; sourceTree = "<group>"; };
+		AA0000000000000000000D0E /* FocusReturnOnWindowClose.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusReturnOnWindowClose.swift; sourceTree = "<group>"; };
+		AA0000000000000000000D10 /* InteractionArbiter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractionArbiter.swift; sourceTree = "<group>"; };
 		AA000000000000000000D102 /* NativeDockTakeover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeDockTakeover.swift; sourceTree = "<group>"; };
 		AA000000000000000000D104 /* DockEdgeSensor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockEdgeSensor.swift; sourceTree = "<group>"; };
 		AA000000000000000000D106 /* DockMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockMetrics.swift; sourceTree = "<group>"; };
@@ -137,6 +148,11 @@
 		AA000000000000000000D10C /* DockTrayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockTrayView.swift; sourceTree = "<group>"; };
 		AA000000000000000000D10E /* DockFullscreenProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockFullscreenProbe.swift; sourceTree = "<group>"; };
 		AA000000000000000000D110 /* DockWindowReserveGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockWindowReserveGuard.swift; sourceTree = "<group>"; };
+		AA000000000000000000D112 /* DockAttentionMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockAttentionMonitor.swift; sourceTree = "<group>"; };
+		AA000000000000000000D114 /* DockPeekChipView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockPeekChipView.swift; sourceTree = "<group>"; };
+		AA000000000000000000D116 /* DockController+AlwaysOn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockController+AlwaysOn.swift"; sourceTree = "<group>"; };
+		AA000000000000000000D118 /* DockController+LayoutAndTray.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockController+LayoutAndTray.swift"; sourceTree = "<group>"; };
+		AA000000000000000000D11A /* DockController+HitTestAndMonitors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockController+HitTestAndMonitors.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -216,6 +232,7 @@
 				5A0000000000000000000027 /* WindowEnumerator.swift */,
 				AA0000000000000000000200 /* ScreenRecency.swift */,
 				AA0000000000000000000F08 /* AXWindowList.swift */,
+				AA0000000000000000000F13 /* FrontmostAXHub.swift */,
 				AA0000000000000000000F06 /* ThumbnailRefresher.swift */,
 				5A0000000000000000000028 /* MruEvidence.swift */,
 				5A00000000000000000000E1 /* DockApps.swift */,
@@ -246,10 +263,15 @@
 			children = (
 				AA000000000000000000D106 /* DockMetrics.swift */,
 				AA000000000000000000D108 /* DockController.swift */,
+				AA000000000000000000D116 /* DockController+AlwaysOn.swift */,
+				AA000000000000000000D118 /* DockController+LayoutAndTray.swift */,
+				AA000000000000000000D11A /* DockController+HitTestAndMonitors.swift */,
 				AA000000000000000000D10A /* DockStripView.swift */,
 				AA000000000000000000D10C /* DockTrayView.swift */,
 				AA000000000000000000D10E /* DockFullscreenProbe.swift */,
 				AA000000000000000000D110 /* DockWindowReserveGuard.swift */,
+				AA000000000000000000D112 /* DockAttentionMonitor.swift */,
+				AA000000000000000000D114 /* DockPeekChipView.swift */,
 			);
 			path = Dock;
 			sourceTree = "<group>";
@@ -288,6 +310,8 @@
 				AA0000000000000000000111 /* DebugFlags.swift */,
 				AA0000000000000000000D04 /* DiagnosticCollector.swift */,
 				AA0000000000000000000D0C /* ZombieAppReaper.swift */,
+				AA0000000000000000000D0E /* FocusReturnOnWindowClose.swift */,
+				AA0000000000000000000D10 /* InteractionArbiter.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -412,6 +436,7 @@
 				AA0000000000000000000F22 /* DoubleOptionTap.swift in Sources */,
 				5A0000000000000000000016 /* WindowEnumerator.swift in Sources */,
 				AA0000000000000000000F07 /* AXWindowList.swift in Sources */,
+				AA0000000000000000000F12 /* FrontmostAXHub.swift in Sources */,
 				AA0000000000000000000F05 /* ThumbnailRefresher.swift in Sources */,
 				5A0000000000000000000017 /* MruEvidence.swift in Sources */,
 				5A00000000000000000000E0 /* DockApps.swift in Sources */,
@@ -440,14 +465,21 @@
 				AA0000000000000000000D07 /* OnboardingView.swift in Sources */,
 				AA0000000000000000000D09 /* SettingsToys.swift in Sources */,
 				AA0000000000000000000D0B /* ZombieAppReaper.swift in Sources */,
+				AA0000000000000000000D0D /* FocusReturnOnWindowClose.swift in Sources */,
+				AA0000000000000000000D0F /* InteractionArbiter.swift in Sources */,
 				AA000000000000000000D101 /* NativeDockTakeover.swift in Sources */,
 				AA000000000000000000D103 /* DockEdgeSensor.swift in Sources */,
 				AA000000000000000000D105 /* DockMetrics.swift in Sources */,
 				AA000000000000000000D107 /* DockController.swift in Sources */,
+				AA000000000000000000D115 /* DockController+AlwaysOn.swift in Sources */,
+				AA000000000000000000D117 /* DockController+LayoutAndTray.swift in Sources */,
+				AA000000000000000000D119 /* DockController+HitTestAndMonitors.swift in Sources */,
 				AA000000000000000000D109 /* DockStripView.swift in Sources */,
 				AA000000000000000000D10B /* DockTrayView.swift in Sources */,
 				AA000000000000000000D10D /* DockFullscreenProbe.swift in Sources */,
 				AA000000000000000000D10F /* DockWindowReserveGuard.swift in Sources */,
+				AA000000000000000000D111 /* DockAttentionMonitor.swift in Sources */,
+				AA000000000000000000D113 /* DockPeekChipView.swift in Sources */,
 				5A00000000000000000000A7 /* PanelTokens.swift in Sources */,
 				5A0000000000000000000C1 /* ImageCache.swift in Sources */,
 				5A0000000000000000000C5 /* IconTint.swift in Sources */,

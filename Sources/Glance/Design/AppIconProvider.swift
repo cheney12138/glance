@@ -57,8 +57,69 @@ enum IconProvider {
     /// 后台解析完成的通知:object = pid。视图层监听并触发一次重画。
     static let iconCacheDidFill = Notification.Name("glance.iconCacheDidFill")
 
-    /// 占位图标:系统通用 App 图标。**永不进缓存** —— 它只是"真图标在路上"的临时画面。
-    private static let placeholder = Art(image: NSWorkspace.shared.icon(for: .application), fill: 1)
+    /// 占位图标:系统通用 App 包图标（固化为位图，杜绝 `.application` 的折角白纸与懒加载 NSISIconImageRep）。
+    /// **永不进缓存** —— 它只是"真图标在路上"的临时画面。
+    private static let placeholder = Art(
+        image: crispImage(from: NSWorkspace.shared.icon(for: .applicationBundle)),
+        fill: 1
+    )
+
+    /// 仅查缓存（pid 主缓存 → bundleID 二级缓存），命中返回真位图 `Art`，未命中返回 `nil`（绝不返回占位白纸）。
+    static func cachedArt(for pid: pid_t?, bundleID: String) -> Art? {
+        if let pid, let e = cache[pid] {
+            if e.bundleID == nil || e.bundleID == bundleID { return e.art }
+        }
+        if let hit = bundleCache[bundleID] {
+            if let pid {
+                cache[pid] = Entry(art: hit, bundleID: bundleID)
+            }
+            return hit
+        }
+        return nil
+    }
+
+    /// 按 `pid / bundleID` 获取已固化为 256×256 `CGImage` 位图的真图标：
+    /// - 缓存命中：主线程 0ms 同步回调；
+    /// - 缓存未命中：后台线程优先从 `.app` 磁盘包路径取真图并固化，落账后回调主线程，杜绝白纸与懒加载重绘闪烁。
+    @MainActor
+    static func resolveArtForBundle(
+        pid: pid_t?,
+        bundleID: String,
+        completion: @escaping @MainActor (Art?) -> Void
+    ) {
+        if let hit = cachedArt(for: pid, bundleID: bundleID) {
+            completion(hit)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let app = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+                ?? NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+            let appURL = app?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+            let raw: NSImage?
+            if let path = appURL?.path {
+                raw = NSWorkspace.shared.icon(forFile: path)
+            } else if let app, app.isFinishedLaunching {
+                raw = app.icon
+            } else {
+                raw = nil
+            }
+            guard let raw else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let crisp = crispImage(from: raw)
+            let art = Art(image: crisp, smallImage: raw, fill: fillRatio(of: crisp))
+            let resolvedPID = pid ?? app?.processIdentifier
+            DispatchQueue.main.async {
+                if let resolvedPID {
+                    store(pid: resolvedPID, bundleID: bundleID, art: art)
+                } else if !bundleID.isEmpty {
+                    bundleCache[bundleID] = art
+                }
+                completion(art)
+            }
+        }
+    }
 
     static func art(for pid: pid_t, bundleID: String? = nil) -> Art {
         // ★★ 2026-10-20 病例(用户:「退出了之后,所有 app 短暂变成空白文件 logo 了」):
@@ -90,8 +151,21 @@ enum IconProvider {
         DispatchQueue.global(qos: .userInitiated).async {
             defer { DispatchQueue.main.async { inflight.remove(pid) } }
             let app = NSRunningApplication(processIdentifier: pid)
+            // ★ 2026-12-01 病例（启动中 App 内探时图标突变成白纸）：
+            //   App 刚拉起尚未 `isFinishedLaunching` 时，`NSRunningApplication.icon` 往往返回系统白纸图标，
+            //   直接覆盖掉 `bundleCache` 里的真图标！优先读磁盘 `.app` 包图标（随时稳定），仅无 bundleURL 且已启动完成时回落 `app.icon`。
+            let resolvedURL = app?.bundleURL
+                ?? (app?.bundleIdentifier ?? bundleID).flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+            let img: NSImage?
+            if let path = resolvedURL?.path {
+                img = NSWorkspace.shared.icon(forFile: path)
+            } else if app?.isFinishedLaunching == false {
+                img = nil
+            } else {
+                img = image(app)
+            }
             // 查不到 / 刚拉起的进程还没有图标 ⇒ **不落缓存**(9-18 病例语义:占位绝不许固化),下次重试 ✓
-            guard let img = image(app) else { return }
+            guard let img else { return }
             let crisp = crispImage(from: img)
             let art = Art(image: crisp, smallImage: img, fill: fillRatio(of: crisp))
             DispatchQueue.main.async {

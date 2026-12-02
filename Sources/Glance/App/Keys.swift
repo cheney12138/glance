@@ -192,6 +192,8 @@ enum Keys {
     static let ringAutoQuitZombies = "ring.autoQuitZombies"
     /// `ring.autoQuitZombieBundles`:可选追加的 0 窗自动退出 bundleID 列表
     static let ringAutoQuitZombieBundles = "ring.autoQuitZombieBundles"
+    /// `switch.autoReturnFocus`:前台应用关光/隐藏最后可见窗口后，自动将焦点归还给上一个有窗应用
+    static let switchAutoReturnFocus = "switch.autoReturnFocus"
 
     // MARK: trigger —— 触发键
 
@@ -226,6 +228,8 @@ enum Keys {
     static let dockPreviewScale = "dock.previewScale"
     /// `dock.centerTray` —— 程序坞窗口预览托盘是否始终居中（默认开；关闭后跟随悬停图标移动）
     static let dockCenterTray = "dock.centerTray"
+    /// `dock.attentionEnabled` —— 程序坞应用启动/新消息提醒微动效（默认开：常驻轻探 2 下后静驻；自动隐藏探头 2.5s 自动收回）
+    static let dockAttentionEnabled = "dock.attentionEnabled"
     /// `dock.nativeSnapshot` —— 接管前备份的原生 `com.apple.dock` 偏好快照（JSON，不暴露在设置页）
     static let dockSavedSnapshot = "dock.nativeSnapshot"
 }
@@ -266,6 +270,10 @@ extension Keys {
 
     static var autoQuitZombies: Bool {
         UserDefaults.standard.object(forKey: ringAutoQuitZombies) as? Bool ?? KeyDefaults.autoQuitZombies
+    }
+
+    static var autoReturnFocus: Bool {
+        UserDefaults.standard.object(forKey: switchAutoReturnFocus) as? Bool ?? KeyDefaults.autoReturnFocus
     }
 
     static let defaultZombieViewerBundleIDs: Set<String> = [
@@ -326,6 +334,11 @@ extension Keys {
     /// 程序坞预览卡片是否始终相对程序坞居中（默认开）
     static var isDockTrayCentered: Bool {
         UserDefaults.standard.object(forKey: dockCenterTray) as? Bool ?? KeyDefaults.dockCenterTray
+    }
+
+    /// 程序坞应用提醒微动效是否开启（默认开）
+    static var isDockAttentionEnabled: Bool {
+        UserDefaults.standard.object(forKey: dockAttentionEnabled) as? Bool ?? KeyDefaults.dockAttentionEnabled
     }
 
     /// 老用户免打扰迁移：若从未写过 `app.onboardingCompleted`，但已存在历史运行配置键，
@@ -400,6 +413,8 @@ enum KeyDefaults {
     static let includeMinimized = false
     /// 关光全部窗口并切走后自动安静退出僵尸查看器（默认开：预览 / QuickTime / 文本编辑）
     static let autoQuitZombies = true
+    /// 前台应用关闭/隐藏最后可见窗口后自动将焦点归还给上一个有窗应用（解决微信等 0 窗霸焦问题）
+    static let autoReturnFocus = true
     /// 双击 ⌥ 把指针(和键盘焦点)送到另一块屏。**开**:多屏用户的高频痛点 ✓(双击误触概率低)
     static let doubleOptionJumps = true
     /// 悬浮触感。**开**:唯一保留的触感,回答"我到底换到下一格了吗" ✓(强度另有一档设置)
@@ -437,4 +452,6 @@ enum KeyDefaults {
     static let dockPreviewScale: Double = 120
     /// 程序坞预览卡片默认始终居中（与 ⌘Tab 一致）
     static let dockCenterTray = true
+    /// 程序坞应用提醒微动效默认开启（替代原生无限弹跳）
+    static let dockAttentionEnabled = true
 }

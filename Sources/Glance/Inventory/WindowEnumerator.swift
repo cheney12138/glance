@@ -113,120 +113,78 @@ enum WindowEnumerator {
             [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
         ) as? [[String: Any]] else { return [] }
 
+        let screensSnapshot = NSScreen.screens
+        let runningApps = NSWorkspace.shared.runningApplications
+        let appByPID = Dictionary(runningApps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
+        // ★ 切换器黑名单与系统权限提示框宿主**前置到 AX 查询之前**过滤（大小写无关匹配 bundleID）：
+        //   病例(2026-12-02 trace 实证):`文枢` 已在 `ring.blacklist`，旧顺序却先串行调 2 遍 AX（各慢 150ms+），
+        //   到函数末尾才丢弃，白白把每次 ⌘Tab 拖慢 150–300ms ✗
+        let hiddenLowercased = Set(DockAppsProvider.ringBlacklist.map { $0.lowercased() })
+
         var candidates: [WindowRecord] = []
+        var allOnScreenWindowedPIDs: Set<pid_t> = []
+        var blacklistedFullscreenDetected = false
+
         for info in infos {
             guard let wid = info[kCGWindowNumber as String] as? CGWindowID,
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t,
                   let layer = info[kCGWindowLayer as String] as? Int, layer == 0, // 只收普通 app 窗
-                  // ★ 自家窗**不再按 pid 一刀切排除**(2026-09-18 用户实报「打开了设置面板,
-                  // 它要有图标,跟别的 app 一样」):设置/权限窗口是普通图层(0)的正常窗口,
-                  // 应与其他 App 的窗一样进环。切换器自家的面板仍被排除 —— 它们是
-                  // popUpMenu 图层(≠0),上面那道 layer 过滤天然挡住,不需要 pid 特判
-                  true,
                   let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict),
                   bounds.width > 1, bounds.height > 1
             else { continue }
 
-            // 幽灵窗廉价启发式(不做 alt-tab 的完整探测器——不做清单;两条规则挡 90%):
-            //   ① alpha ≈ 0 的隐形窗  ② 任一维度 <50pt 的迷你窗
-            // Chrome 等 Electron 系会在 layer 0 挂无标题隐形辅助窗(实机现形:
-            // 一个真窗口冒出第二个空白无标题窗)
             let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-            if alpha <= 0.05 || bounds.width < 50 || bounds.height < 50 {
-                let ownerForLog = info[kCGWindowOwnerName as String] as? String ?? "?"
-                Self.logGhostOnce("\(ownerForLog) alpha=\(alpha) \(Int(bounds.width))x\(Int(bounds.height))")
-                continue
-            }
-
-            let title = (info[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "(无标题)"
             let owner = info[kCGWindowOwnerName as String] as? String ?? "(未知应用)"
-            candidates.append(WindowRecord(wid: wid, pid: pid, ownerName: owner, title: title, bounds: bounds))
-        }
-
-        // **AX 认可过滤**:杀掉"空壳 surface"(病例:Chrome 只有一扇窗却出两张卡片,那张无标题卡
-        // 快照还是一片空白 —— Chromium 挂在 layer 0、alpha 1、尺寸正常的辅助 surface)。
-        // 判据照 AltTab 的 WindowAdmissionResolver:可切换目标必须在 AX 侧也对得上。
-        // 安全阀:AX 没话说(nil)时**不过滤**,否则会把不暴露 AX 的 App 整组清空。
-        // ★ 2026-11-20 性能修复:只在"本屏有候选窗 或 任意屏有铺满全屏尺寸的候选窗"的 pid 上跑 AX,
-        //   其余停在另一块屏上的进程直接跳过(双屏下少跑约一半跨进程 AX IPC,输出完全等价 ✓)。
-        let screensSnapshot = NSScreen.screens
-        var axFiltered: [WindowRecord] = []
-        axFiltered.reserveCapacity(candidates.count)
-        for (pid, group) in Dictionary(grouping: candidates, by: \.pid) {
-            let needsAX = group.contains { r in
-                ownsByContextScreen(r.bounds, contextScreen: screen)
-                    || Self.coversAnyScreen(r.bounds, screens: screensSnapshot)
-            }
-            guard needsAX else { continue }
-            guard let admission = AXWindowList.admission(ofPID: pid) else {
-                axFiltered.append(contentsOf: group)
+            if alpha <= 0.05 || bounds.width < 50 || bounds.height < 50 {
+                Self.logGhostOnce("\(owner) alpha=\(alpha) \(Int(bounds.width))x\(Int(bounds.height))")
                 continue
             }
-            let kept = group.filter { admission.admitted.contains($0.wid) }
-            let dropped = group.filter { !admission.admitted.contains($0.wid) }
-            if !dropped.isEmpty {
-                Self.logGhostOnce("\(group.first?.ownerName ?? "?"):AX 不认 \(dropped.count)/\(group.count) 扇 — "
-                      + dropped.map { "#\($0.wid)\"\($0.title)\"(\(admission.rejected[$0.wid] ?? "?"))" }
-                                .joined(separator: ", "))
-            }
-            axFiltered.append(contentsOf: kept)
-        }
 
-        // 归属过滤:只留本屏窗
-        let records = axFiltered.filter { ownsByContextScreen($0.bounds, contextScreen: screen) }
-        // ★ **全屏探测**(2026-09-19,用户划线):存在一扇铺满某块屏的 layer 0 可见窗
-        //   = 有显示器处于全屏。全屏会把别的桌面整体盖住 —— 此刻"看不见"的窗可能是
-        //   被全屏挡住的(不许灌环,用户铁律:A 屏的 App 出现在 B 屏绝对不可以),
-        //   也可能是用户关掉的(应该立即入环)—— CGWindowList 分不出这两者,
-        //   所以用**全屏状态**当判据切换无窗判定面(见下方 allWindowedPIDs)
-        var fullscreenActive = false
-        for r in axFiltered where Self.coversAnyScreen(r.bounds, screens: screensSnapshot) {
-            fullscreenActive = true
-            break
-        }
-        // 一次拉取运行中进程表并按 pid 建索引,替代下方每扇窗重复调两次 `NSRunningApplication(processIdentifier:)` ✓
-        let runningApps = NSWorkspace.shared.runningApplications
-        let appByPID = Dictionary(runningApps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
-        var byPID: [pid_t: AppGroup] = [:]
-        for r in records {
-            // **系统权限弹窗过滤**(2026-09-15 用户报:"要权限的时候那个系统弹窗也被识别到,没有 app 图标,
-            // 是一个齿轮状空白")。这类窗口(辅助功能/屏幕录制提示)由**后台进程**渲染:它们没有 Dock 图标,
-            // 判据就是 `activationPolicy == .prohibited` —— 用它而不是 bundle id 名单:
-            // 名单会随系统版本漂(不同的 macOS 用 tccd / UserNotificationCenter / CoreServicesUIAgent …),
-            // 而"有没有常规激活策略"是系统自己维护的事实 ✓。
-            // 注意**不要**顺手动 `.accessory`(菜单栏型 App)—— 它们可以有正当的窗口(例如我们自己的设置窗,若将来放出来)。
-            let app = appByPID[r.pid]
+            allOnScreenWindowedPIDs.insert(pid)
+
+            let app = appByPID[pid]
             let bundleID = app?.bundleIdentifier ?? ""
             let byPolicy = app?.activationPolicy == .prohibited
             let byBundle = Self.promptHostBundleIDs.contains(bundleID)
-            let byName = Self.promptHostNames.contains(r.ownerName)
+            let byName = Self.promptHostNames.contains(owner)
             if byPolicy || byBundle || byName {
                 let why = byPolicy ? "无 Dock 图标的后台进程(activationPolicy=prohibited)"
                     : byBundle ? "系统提示框宿主(点名 bundle)"
                     : "系统提示框宿主(点名进程名)"
-                // bundle 取不到时把"取不到"写出来,而不是留一个空的方括号 ——
-                // 这正是本次定位到的线索:名单里有它,却因为 bundleIdentifier 为空而匹配不上
                 let idText = bundleID.isEmpty ? "无 bundle id" : bundleID
-                Self.logGhostOnce("\(r.ownerName)[\(idText)]:\(why) —— 不入面板")
+                Self.logGhostOnce("\(owner)[\(idText)]:\(why) —— 不入面板")
                 continue
             }
-            byPID[r.pid, default: AppGroup(pid: r.pid, appName: r.ownerName,
-                                            bundleID: app?.bundleIdentifier,
-                                            windows: [])].windows.append(r)
+
+            if !bundleID.isEmpty, hiddenLowercased.contains(bundleID.lowercased()) {
+                if Self.coversAnyScreen(bounds, screens: screensSnapshot) {
+                    blacklistedFullscreenDetected = true
+                }
+                continue
+            }
+
+            let title = (info[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "(无标题)"
+            candidates.append(WindowRecord(wid: wid, pid: pid, ownerName: owner, title: title, bounds: bounds))
         }
 
-        // ★ 可选最小化窗口兜底（默认关闭，0ms 额外开销）：
-        // 开启后仅收录「归属当前屏 ∧ AX 明确报 kAXMinimized == true」的窗口（排在同 App 可见窗尾部），
-        // 严格排除其他 Space 的正常窗，不破按屏隔离（ADR-0008）。
-        var minimizedPIDsAdded: Set<pid_t> = []
+        let candidatesByPID = Dictionary(grouping: candidates, by: \.pid)
+        var admissionPIDs = Set<pid_t>()
+        for (pid, group) in candidatesByPID {
+            let needsAX = group.contains { r in
+                ownsByContextScreen(r.bounds, contextScreen: screen)
+                    || Self.coversAnyScreen(r.bounds, screens: screensSnapshot)
+            }
+            if needsAX {
+                admissionPIDs.insert(pid)
+            }
+        }
+
+        var offScreenCandidates: [WindowRecord] = []
+        var minimizedPIDs = Set<pid_t>()
         if includeMinimized,
            let allInfos = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             let onScreenWIDs = Set(candidates.map(\.wid))
-            // 注意:有些 App 的最小化窗在 CGWindowList(.optionOnScreenOnly) 里依然出现(动画中或系统缓存),
-            // 因此这里扫描全部 layer 0 候选窗,再用 AX 侧 `kAXMinimized == true` 实锤;
-            // 若某扇窗已在 `byPID` 的在屏列表里但 AX 实锤已最小化,将其从可见列表降为最小化窗 ✓。
-            var offScreenCandidates: [WindowRecord] = []
             for info in allInfos {
                 guard let wid = info[kCGWindowNumber as String] as? CGWindowID,
                       let pid = info[kCGWindowOwnerPID as String] as? pid_t,
@@ -239,13 +197,15 @@ enum WindowEnumerator {
                 if alpha <= 0.05 { continue }
                 let app = appByPID[pid]
                 let bundleID = app?.bundleIdentifier ?? ""
+                let owner = info[kCGWindowOwnerName as String] as? String ?? "(未知应用)"
                 if app?.activationPolicy == .prohibited
                     || Self.promptHostBundleIDs.contains(bundleID)
-                    || Self.promptHostNames.contains(info[kCGWindowOwnerName as String] as? String ?? "") {
+                    || Self.promptHostNames.contains(owner) {
                     continue
                 }
-                // 屏幕归属:优先按 CG 窗框几何归属;若最小化到 Dock 后系统改变了 bounds 导致几何不命中任何屏,
-                // 则回退看该 App 的「最后活跃屏记忆」(lastScreen)是否等于当前语境屏 ✓
+                if !bundleID.isEmpty, hiddenLowercased.contains(bundleID.lowercased()) {
+                    continue
+                }
                 let ownsScreen: Bool
                 if ownsByContextScreen(bounds, contextScreen: screen) {
                     ownsScreen = true
@@ -259,19 +219,72 @@ enum WindowEnumerator {
                 }
                 guard ownsScreen else { continue }
                 let title = (info[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "(无标题)"
-                let owner = info[kCGWindowOwnerName as String] as? String ?? "(未知应用)"
                 offScreenCandidates.append(WindowRecord(wid: wid, pid: pid, ownerName: owner,
                                                         title: title, bounds: bounds, isMinimized: true))
+                minimizedPIDs.insert(pid)
             }
+        }
+
+        // ★★ 并发单趟 AX 检查（合并 admission + minimizedWIDs）：
+        //   每个目标 PID 最多发 1 次 kAXWindowsAttribute，且跨进程并行执行，
+        //   将原本串行叠加的 300–609ms 枚举尾延迟压到单进程上限以内。
+        let inspectionsByPID = Self.parallelInspect(
+            admissionPIDs: admissionPIDs,
+            minimizedPIDs: minimizedPIDs
+        )
+
+        for (pid, group) in candidatesByPID where admissionPIDs.contains(pid) {
+            guard let admission = inspectionsByPID[pid]?.admission else { continue }
+            let dropped = group.filter { !admission.admitted.contains($0.wid) }
+            if !dropped.isEmpty {
+                Self.logGhostOnce("\(group.first?.ownerName ?? "?"):AX 不认 \(dropped.count)/\(group.count) 扇 — "
+                      + dropped.map { "#\($0.wid)\"\($0.title)\"(\(admission.rejected[$0.wid] ?? "?"))" }
+                                .joined(separator: ", "))
+            }
+        }
+
+        // 按 candidates 原始 Z 序过滤，严格保持每个 App 内多窗口的前→后顺序
+        var axFiltered: [WindowRecord] = []
+        axFiltered.reserveCapacity(candidates.count)
+        for r in candidates where admissionPIDs.contains(r.pid) {
+            if let admission = inspectionsByPID[r.pid]?.admission {
+                if admission.admitted.contains(r.wid) {
+                    axFiltered.append(r)
+                }
+            } else {
+                axFiltered.append(r)
+            }
+        }
+
+        // 归属过滤:只留本屏窗
+        let records = axFiltered.filter { ownsByContextScreen($0.bounds, contextScreen: screen) }
+        var fullscreenActive = blacklistedFullscreenDetected
+        if !fullscreenActive {
+            for r in axFiltered where Self.coversAnyScreen(r.bounds, screens: screensSnapshot) {
+                fullscreenActive = true
+                break
+            }
+        }
+
+        var byPID: [pid_t: AppGroup] = [:]
+        for r in records {
+            let app = appByPID[r.pid]
+            byPID[r.pid, default: AppGroup(pid: r.pid, appName: r.ownerName,
+                                            bundleID: app?.bundleIdentifier,
+                                            windows: [])].windows.append(r)
+        }
+
+        var minimizedPIDsAdded: Set<pid_t> = []
+        if includeMinimized, !offScreenCandidates.isEmpty {
             for (pid, group) in Dictionary(grouping: offScreenCandidates, by: \.pid) {
-                let minIDs = AXWindowList.minimizedWindowIDs(ofPID: pid)
+                let minIDs = inspectionsByPID[pid]?.minimizedWIDs ?? []
                 guard !minIDs.isEmpty else { continue }
                 let verified = group.filter { minIDs.contains($0.wid) }
                 guard !verified.isEmpty else { continue }
                 let app = appByPID[pid]
                 if var existing = byPID[pid] {
                     let existingWIDs = Set(existing.windows.map(\.wid))
-                    var visiblePart = existing.windows.filter { !minIDs.contains($0.wid) }
+                    let visiblePart = existing.windows.filter { !minIDs.contains($0.wid) }
                     var minimizedPart = existing.windows
                         .filter { minIDs.contains($0.wid) }
                         .map { WindowRecord(wid: $0.wid, pid: $0.pid, ownerName: $0.ownerName,
@@ -327,7 +340,7 @@ enum WindowEnumerator {
                 }
             }
         } else {
-            allWindowedPIDs = Set(candidates.map(\.pid))
+            allWindowedPIDs = allOnScreenWindowedPIDs
         }
         allWindowedPIDs.formUnion(minimizedPIDsAdded)
         // 不划分显示器分组,任何语境屏都展示;确认 = 激活该 App。
@@ -364,11 +377,10 @@ enum WindowEnumerator {
         // **切换器黑名单**(2026-10-28):名单里的 App 即使在运行、有窗,也不进切换器。
         // 放在枚举**总口**:环/托盘/陈旧名单/⌘` 窗口局全走 `rawGroups` ⇒ 一处过滤,处处生效 ✓
         // (bundleID 取不到时按"不在名单"算 —— 名单存的是 bundle id,对不上就不冤枉人 ✓)
-        let hidden = Set(DockAppsProvider.ringBlacklist)
-        if hidden.isEmpty { return Array(byPID.values) }
+        if hiddenLowercased.isEmpty { return Array(byPID.values) }
         return byPID.values.filter { group in
             guard let bid = group.bundleID else { return true }
-            return !hidden.contains(bid)
+            return !hiddenLowercased.contains(bid.lowercased())
         }
     }
 
@@ -399,28 +411,78 @@ enum WindowEnumerator {
         let screens = NSScreen.screens
         let runningApps = NSWorkspace.shared.runningApplications
         let appByPID = Dictionary(runningApps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
-        let hidden = Set(DockAppsProvider.ringBlacklist)
+        let hiddenLowercased = Set(DockAppsProvider.ringBlacklist.map { $0.lowercased() })
 
-        var result: [WindowRecord] = []
-        result.reserveCapacity(candidates.count)
-        for (pid, group) in Dictionary(grouping: candidates, by: \.pid) {
-            let app = appByPID[pid]
+        var validCandidates: [WindowRecord] = []
+        validCandidates.reserveCapacity(candidates.count)
+        var targetPIDs = Set<pid_t>()
+
+        for r in candidates {
+            let app = appByPID[r.pid]
             let bundleID = app?.bundleIdentifier ?? ""
             if app?.activationPolicy == .prohibited || Self.promptHostBundleIDs.contains(bundleID) { continue }
-            if !bundleID.isEmpty, hidden.contains(bundleID) { continue }
-            let keptByName = group.filter { !Self.promptHostNames.contains($0.ownerName) }
-            guard !keptByName.isEmpty else { continue }
-            let admittedGroup: [WindowRecord]
-            if let admission = AXWindowList.admission(ofPID: pid) {
-                admittedGroup = keptByName.filter { admission.admitted.contains($0.wid) }
-            } else {
-                admittedGroup = keptByName
+            if !bundleID.isEmpty, hiddenLowercased.contains(bundleID.lowercased()) { continue }
+            if Self.promptHostNames.contains(r.ownerName) { continue }
+            validCandidates.append(r)
+            targetPIDs.insert(r.pid)
+        }
+
+        let inspectionsByPID = Self.parallelInspect(admissionPIDs: targetPIDs, minimizedPIDs: [])
+
+        var result: [WindowRecord] = []
+        result.reserveCapacity(validCandidates.count)
+        for r in validCandidates {
+            if let admission = inspectionsByPID[r.pid]?.admission, !admission.admitted.contains(r.wid) {
+                continue
             }
-            for r in admittedGroup where screens.contains(where: { ownsByContextScreen(r.bounds, contextScreen: $0) }) {
+            if screens.contains(where: { ownsByContextScreen(r.bounds, contextScreen: $0) }) {
                 result.append(r)
             }
         }
         return result
+    }
+
+    nonisolated private static func parallelInspect(
+        admissionPIDs: Set<pid_t>,
+        minimizedPIDs: Set<pid_t>
+    ) -> [pid_t: AXWindowList.Inspection] {
+        let allPIDs = Array(admissionPIDs.union(minimizedPIDs))
+        guard !allPIDs.isEmpty else { return [:] }
+        if allPIDs.count == 1 {
+            let pid = allPIDs[0]
+            let item = AXWindowList.inspect(
+                ofPID: pid,
+                needAdmission: admissionPIDs.contains(pid),
+                needMinimized: minimizedPIDs.contains(pid)
+            )
+            return [pid: item]
+        }
+
+        let count = allPIDs.count
+        let buffer = UnsafeMutablePointer<AXWindowList.Inspection?>.allocate(capacity: count)
+        buffer.initialize(repeating: nil, count: count)
+        defer {
+            buffer.deinitialize(count: count)
+            buffer.deallocate()
+        }
+
+        DispatchQueue.concurrentPerform(iterations: count) { idx in
+            let pid = allPIDs[idx]
+            buffer[idx] = AXWindowList.inspect(
+                ofPID: pid,
+                needAdmission: admissionPIDs.contains(pid),
+                needMinimized: minimizedPIDs.contains(pid)
+            )
+        }
+
+        var map: [pid_t: AXWindowList.Inspection] = [:]
+        map.reserveCapacity(count)
+        for idx in 0..<count {
+            if let item = buffer[idx] {
+                map[allPIDs[idx]] = item
+            }
+        }
+        return map
     }
 
     nonisolated private static func coversAnyScreen(_ bounds: CGRect, screens: [NSScreen]) -> Bool {

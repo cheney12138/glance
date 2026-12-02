@@ -658,7 +658,9 @@ extension PanelController {
             setFrameIfNeeded(panel, target)
         }
         updatePreview()
-        lastSessionGroups = groups   // 名单已刷新 ⇒ 陈旧副本跟上(否则下一局先上屏的是更旧的 ✓)
+        if !windowsOnly {
+            storeWarmGroups(groups, for: contextScreen)   // 名单已刷新 ⇒ 全显示器热缓存同步跟上 ✓
+        }
         print("[处决后] \(groups.count) 个 App,选中 [\(appIndex + 1)/\(groups.count)] \(groups[appIndex].appName)")
         trace("[T12] 处决后顺序 [\(groups.map(\.appName).joined(separator: " | "))]")
     }
@@ -704,6 +706,9 @@ extension PanelController {
             dismiss(reason: "确认(启动 \(app.name))")              // ★ 先收面板 ✓(启动要等几百 ms ✗)
             DockAppsProvider.launch(at: app.path)
             return
+        }
+        if !listReady, applyCleanStaleListForImmediateConfirm() {
+            trace("[T6] 确认(名单未到,命中干净陈旧缓存 ⇒ 0ms 即时兑现)")
         }
         guard listReady else {
             // 名单还在后台枚举 ⇒ **记下意图**,等 finishBegin 兑现 ✓
