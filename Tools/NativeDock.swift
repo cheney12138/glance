@@ -16,6 +16,7 @@ private let autohideKey = "autohide" as CFString
 private let autohideDelayKey = "autohide-delay" as CFString
 private let launchAnimKey = "launchanim" as CFString
 private let noBouncingKey = "no-bouncing" as CFString
+private let orientationKey = "orientation" as CFString
 private let snapshotKey = "dock.nativeSnapshot" as CFString
 private let takeoverDelaySeconds: Double = 1000.0
 
@@ -25,6 +26,8 @@ private struct DockSnapshot: Codable {
     let launchAnim: Bool?
     let noBouncing: Bool?
     let capturedBounceKeys: Bool?
+    let orientation: String?
+    let capturedOrientationKey: Bool?
 }
 
 private func readDockAutohide() -> Bool? {
@@ -67,11 +70,16 @@ private func readDockBool(_ key: CFString) -> Bool? {
     return nil
 }
 
+private func readDockString(_ key: CFString) -> String? {
+    CFPreferencesCopyAppValue(key, dockDomain) as? String
+}
+
 private func printStatus() {
     let autohide = readDockAutohide()
     let delay = readDockAutohideDelay()
     let launchAnim = readDockBool(launchAnimKey)
     let noBouncing = readDockBool(noBouncingKey)
+    let orientation = readDockString(orientationKey)
     let (hasRawSnapshot, snapshot) = readSavedSnapshot()
     let looksTakenOver = (autohide == true) && ((delay ?? 0) >= 999.0)
 
@@ -80,9 +88,10 @@ private func printStatus() {
     print("  autohide-delay = \(formatOptional(delay))")
     print("  launchanim     = \(formatOptional(launchAnim))")
     print("  no-bouncing    = \(formatOptional(noBouncing))")
+    print("  orientation    = \(formatOptional(orientation))")
     print("  接管态判定     = \(looksTakenOver ? "疑似已被 Glance 接管隐藏" : "正常")")
     if let snapshot {
-        print("  备份快照       = 存在 (autohide=\(formatOptional(snapshot.autohide)), autohideDelay=\(formatOptional(snapshot.autohideDelay)))")
+        print("  备份快照       = 存在 (autohide=\(formatOptional(snapshot.autohide)), autohideDelay=\(formatOptional(snapshot.autohideDelay)), orientation=\(formatOptional(snapshot.orientation)), capturedOrientationKey=\(formatOptional(snapshot.capturedOrientationKey)))")
     } else if hasRawSnapshot {
         print("  备份快照       = 存在但无法解析")
     } else {
@@ -130,11 +139,21 @@ private func restoreDock() {
                 CFPreferencesSetAppValue(noBouncingKey, nil, dockDomain)
             }
         }
+        if snapshot.capturedOrientationKey == true {
+            if let orientation = snapshot.orientation {
+                CFPreferencesSetAppValue(orientationKey, orientation as CFString, dockDomain)
+            } else {
+                CFPreferencesSetAppValue(orientationKey, nil, dockDomain)
+            }
+        }
         CFPreferencesAppSynchronize(dockDomain)
         CFPreferencesSetAppValue(snapshotKey, nil, appDomain)
         CFPreferencesAppSynchronize(appDomain)
         restartDock()
-        print("已按备份快照精确还原原生 Dock: autohide=\(formatOptional(snapshot.autohide)), autohide-delay=\(formatOptional(snapshot.autohideDelay)), launchanim=\(formatOptional(snapshot.launchAnim)), no-bouncing=\(formatOptional(snapshot.noBouncing))")
+        let orientationSummary = snapshot.capturedOrientationKey == true
+            ? formatOptional(snapshot.orientation)
+            : "<未记录，保持原样>"
+        print("已按备份快照精确还原原生 Dock: autohide=\(formatOptional(snapshot.autohide)), autohide-delay=\(formatOptional(snapshot.autohideDelay)), launchanim=\(formatOptional(snapshot.launchAnim)), no-bouncing=\(formatOptional(snapshot.noBouncing)), orientation=\(orientationSummary)")
     } else {
         if hasRawSnapshot {
             fputs("警告: 发现 dock.nativeSnapshot 但无法解码，改用默认恢复策略。\n", stderr)
@@ -143,9 +162,10 @@ private func restoreDock() {
         CFPreferencesSetAppValue(autohideKey, kCFBooleanFalse, dockDomain)
         CFPreferencesSetAppValue(launchAnimKey, nil, dockDomain)
         CFPreferencesSetAppValue(noBouncingKey, nil, dockDomain)
+        CFPreferencesSetAppValue(orientationKey, nil, dockDomain)
         CFPreferencesAppSynchronize(dockDomain)
         restartDock()
-        print("未找到可用快照，已将原生 Dock 恢复为默认显示状态: autohide=false, autohide-delay/launchanim/no-bouncing=<已删除>")
+        print("未找到可用快照，已将原生 Dock 恢复为默认显示状态: autohide=false, autohide-delay/launchanim/no-bouncing/orientation=<已删除>")
     }
 }
 

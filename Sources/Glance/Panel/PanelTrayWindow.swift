@@ -23,6 +23,7 @@ extension PanelController {
         let hosting = ClickThroughHostingView(rootView: PreviewPanelView(controller: self, snapshotter: Snapshotter.shared))
         hosting.pad = PanelMetrics.shadowPadPop
         hosting.padTop = 0
+        hosting.activeContentSize = { [weak self] in self?.previewContentSize() }
         hosting.autoresizingMask = [.width, .height]
         previewPanel!.contentView = hosting
         previewPanel!.contentMinSize = .zero
@@ -187,7 +188,16 @@ extension PanelController {
         // 删窗重排的那 ~0.34 秒:**窗框完全冻结**(返回上一帧的框)。
         //   卡片这时还画在旧位置上,窗一收就会把它们裁掉;而"按新内容重算"还会连带改位置/比例 ✗
         if CFAbsoluteTimeGetCurrent() < trayFrameHoldUntil, let held = heldTrayFrame { return held }
-        let maxContent = previewContentSize()
+        // ★★ 2026-12-03 掉帧根治：托盘最外层玻璃早已撤掉，窗口外围全透明且内容底部居中摆放；
+        //   此前按当前组 `previewContentSize()` 反复 `setFrame` 改窗宽/高，每次换组都在主线程同步重分配
+        //   backing store 并重排整棵 SwiftUI 树（实测 8–84ms/次，直接打穿 16.6ms 帧预算）。
+        //   常规局恢复整局固定在 `trayMaxContentSize`（至少包住当前组），局中切组零 `setFrame`；
+        //   命中区由 `ClickThroughHostingView.activeContentSize` 精确收缩到当前内容，透明翼区 100% 穿透 ✓
+        let current = previewContentSize()
+        let maxContent: NSSize = windowsOnly
+            ? current
+            : NSSize(width: max(trayMaxContentSize.width, current.width),
+                     height: max(trayMaxContentSize.height, current.height))
         // 居中时按**整块屏幕**算(用户口径「相对整个屏幕」);常规会话仍用可见区 ✓
         let areaForTray = (windowsOnly ? (contextScreen?.frame ?? area) : area)
         let geo = TrayGeometry(maxContentSize: maxContent, panelFrame: panel.frame, screenArea: areaForTray,
@@ -252,6 +262,13 @@ extension PanelController {
         }
         __mark("预热")
         if !entrySelected {
+            // 后台预热当前选中窗的 AXUIElement（去重 + 60s 缓存），让后续 ⌘W 关窗与松手聚焦免做 kAXWindowsAttribute 扫描 ✓
+            if let g = currentGroup, g.windows.indices.contains(winIndex) {
+                let selectedWin = g.windows[winIndex]
+                if !selectedWin.isMinimized {
+                    WindowFocuser.prewarmAXElement(pid: selectedWin.pid, wid: selectedWin.wid)
+                }
+            }
             // ★★ 2026-09-21 修正(S1.2 → S1.3):**只预热"当前这一组"的窗口**,不再预热整个环。
             // 病历(用户实报「卡的,要死,不仅唤起切换不流畅,选中之后打开也会卡半秒」):
             //   预热整个环 ⇒ 一局起 **13 条**捕获会话 ✗ ⇒
@@ -386,18 +403,12 @@ extension PanelController {
             }
         }
         __mark("setFrame")
-        // ★★ 2026-10-26 换组残帧(用户实报的"坏电视色块"):
-        //   换到另一个 App 的那一拍,标记托盘内容重绘与阴影失效,交由正常 CA 提交合入下一帧,
-        //   不在 hover 途中强插同步 `CATransaction.flush()` 抢断视图重排。
+        // ★★ 2026-12-03 掉帧根治：托盘窗本身 `hasShadow = false` 且跨局残帧已由退场销毁 + 全新预建窗 +
+        //   1-VSync 显影门根治；局中换组若每次强插 `invalidateShadow()` + `contentView?.needsDisplay = true`，
+        //   即便窗框纹丝不动（setFrame 0.1ms）也会强迫整窗重绘并稳定打出 30ms+ 长帧。交由 SwiftUI 增量更新即可 ✓
         let thisBundle = currentGroup?.bundleID
         if thisBundle != lastPreviewBundleID {
             lastPreviewBundleID = thisBundle
-            previewPanel.invalidateShadow()
-            previewPanel.contentView?.needsDisplay = true
-            if isTraceEnabled {
-                glog("[残帧] 换组 ⇒ 整窗重绘 bundle=\(thisBundle ?? "-") "
-                     + "窗=\(Int(previewPanel.frame.width))x\(Int(previewPanel.frame.height))")
-            }
         }
         // ★★ 2026-09-21 真凶(分段计时抓到):`orderFrontRegardless()` 在**每次 hover 更新**都被调用 ✗
         //   ⇒ AppKit 窗口排序 4–35ms/次 ✗(日志:[工] 托盘分段 … **orderFront 34.8**)。

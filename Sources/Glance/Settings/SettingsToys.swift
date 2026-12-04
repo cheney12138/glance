@@ -371,11 +371,11 @@ struct KoalaAboutHero: View {
                     .opacity(hovered ? 0.32 : 0.12)
                     .scaleEffect(hovered ? 1.06 : 0.94)
 
-                Image(nsImage: NSApp.applicationIconImage)
+                Image("AboutLogo")
                     .resizable()
-                    .frame(width: 112, height: 112)
-                    .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-                    .shadow(color: .black.opacity(hovered ? 0.22 : 0.16), radius: hovered ? 12 : 8, y: hovered ? 6 : 4)
+                    .interpolation(.high)
+                    .frame(width: 108, height: 108)
+                    .shadow(color: .black.opacity(hovered ? 0.20 : 0.14), radius: hovered ? 12 : 8, y: hovered ? 6 : 4)
                     .scaleEffect(boopScale * (hovered ? 1.04 : 1.0))
                     .rotationEffect(.degrees(boopTilt))
                     .onHover { over in

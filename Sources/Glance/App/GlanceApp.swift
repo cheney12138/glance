@@ -31,10 +31,13 @@ final class GlanceAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+@MainActor
 private final class LaunchGate {
     var didSetup = false
     var didScheduleWarmup = false
     var interactionArbiter: InteractionArbiter?
+    var wakeObservers: [NSObjectProtocol] = []
+    var wakeVerifyWorkItem: DispatchWorkItem?
 }
 
 // Glance 入口。T1 范围:菜单栏图标 + 设置占位 + 退出。
@@ -421,6 +424,27 @@ struct GlanceApp: App {
         arbiter.wireAll()
         if permissions.allGranted { hotkeys.start(); scheduleWarmup() }
         syncDockSubsystem(permissionsGranted: permissions.allGranted)
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        launchGate.wakeObservers = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+        ].map { name in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { [launchGate, permissions] _ in
+                Task { @MainActor in
+                    launchGate.wakeVerifyWorkItem?.cancel()
+                    let item = DispatchWorkItem {
+                        guard Keys.isDockEnabled && permissions.allGranted else { return }
+                        NativeDockTakeover.verifyAndReapplyIfNeeded(glancePosition: Keys.currentDockPosition)
+                    }
+                    launchGate.wakeVerifyWorkItem = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
+                }
+            }
+        }
+        // 冷启动 +4s 空闲后拉起 Sparkle 24h 自动检查器：避开首局预热与冷扫屏，且不受 TCC 门禁影响
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+            UpdateChecker.start()
+        }
     }
 
     /// 切换器（⌘Tab / ⌘` / 三指 / 四指）唤起时与程序坞的互斥策略，委托给 `InteractionArbiter`。
@@ -467,7 +491,7 @@ struct GlanceApp: App {
             return
         }
         if shouldRun {
-            NativeDockTakeover.apply(enabled: true)
+            NativeDockTakeover.apply(enabled: true, glancePosition: Keys.currentDockPosition)
             dockController.setAttentionMonitoringEnabled(Keys.isDockAttentionEnabled)
             if Keys.isDockAlwaysOn {
                 if dockController.isAlwaysOnActive {

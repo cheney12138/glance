@@ -376,8 +376,13 @@ public enum TapRound {
                 live[i0].lastAbs = c.absolute
                 live[i0].lastSeen = now
                 live[i0].isPalm = palm
-                maxSize = max(maxSize, c.size)
-                maxMajorAxis = max(maxMajorAxis, c.majorAxis)
+                // ★ 豁免掌（`major >= 22` 或 `size >= 4.5`）已从 `touching` 与年龄门剔除：
+                //   不把它的面积/主轴混入真手指极值，既保住「搭掌三指点按」，又避免纯搭掌帧（0 指）
+                //   以 120Hz 穿透空轮静默门向主线程刷屏 `触点太大 · 0 指` ✓
+                if !palm {
+                    maxSize = max(maxSize, c.size)
+                    maxMajorAxis = max(maxMajorAxis, c.majorAxis)
+                }
                 // ⑤ 位移：**从这条轨迹的起点算**（id 换号不影响 ✓ —— 这条就是那个拖拽 bug 的解药）
                 let dn = dist(live[i0].baseNorm, c.normalized)
                 let da = dist(live[i0].baseAbs, c.absolute)
@@ -486,8 +491,10 @@ public enum TapRound {
 
             // ★ 太大 = 掌心/掌缘压到触摸板(2026-09-24 用户实报「打字时手心碰到触摸板误触」✓)
             //   与"重量门"是**两个方向**的门:那个挡"太小"(搭着/掠着),这个挡"太大"(不是手指 ✓)
+            //   同重量门:0/1 指本来就不可能构成 3/4 指点按,静默丢弃避免打字擦边向主线程高频派发 glog ✓
             guard policy.maxMajor <= 0 || snap.maxMajorAxis <= policy.maxMajor else {
-                return .rejected(String(format: "触点太大(主轴 %.1f > 上限 %.0f · %d 指 ⇒ 掌心/掌缘,不是手指)",
+                guard snap.fingerCount >= 2 else { return .rejected("") }
+                return .rejected(String(format: "触点太大(主轴 %.1f > 上限 %.1f · %d 指 ⇒ 掌心/掌缘,不是手指)",
                                         snap.maxMajorAxis, policy.maxMajor, snap.fingerCount))
             }
             // ⚠️ 时长下限被挡时**给个理由**(原来是空串 ⇒ 静默丢掉,排查时看不见 ✗)——

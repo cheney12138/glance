@@ -43,6 +43,10 @@ final class DockAttentionMonitor {
     private var lastSpaceChangeAt: CFAbsoluteTime = 0
     private var needsWindowBaselineResync = true
 
+    /// 正在启动中的应用真实 PID 与 `didFinishLaunching` 到达时刻，用于等到首窗出现后再收口 `.launching`。
+    private var launchedPIDByBundleID: [String: pid_t] = [:]
+    private var didFinishLaunchingAtByBundleID: [String: CFAbsoluteTime] = [:]
+
     /// 后台窗口基线（仅在 `pollQueue` 上读写）：`bundleID -> 上一轮可见普通/模态 wid 集合`。
     private nonisolated(unsafe) var knownWindowIDsByBundleID: [String: Set<CGWindowID>] = [:]
     /// 触发后台弹窗提醒的具体窗口 ID（仅在 `pollQueue` 上读写）：弹窗全部关闭后自动收口提醒。
@@ -53,6 +57,11 @@ final class DockAttentionMonitor {
     var badges: [String: String] { [:] }
     var hasQuietHold: Bool { tracker.hasQuietHold }
     var mostRecentQuietHoldBundleID: String? { tracker.mostRecentQuietHoldBundleID }
+    var activePeekCandidateBundleID: String? { tracker.activePeekCandidateBundleID }
+
+    func pid(forLaunchingBundleID bundleID: String) -> pid_t? {
+        launchedPIDByBundleID[bundleID]
+    }
 
     deinit {
         pollTimer?.invalidate()
@@ -93,6 +102,8 @@ final class DockAttentionMonitor {
         }
         appObservers.removeAll()
         lastActiveAtByBundleID.removeAll()
+        launchedPIDByBundleID.removeAll()
+        didFinishLaunchingAtByBundleID.removeAll()
         needsWindowBaselineResync = true
         pollQueue.async { [weak self] in
             self?.knownWindowIDsByBundleID.removeAll()
@@ -106,7 +117,27 @@ final class DockAttentionMonitor {
         }
     }
 
+    /// 用户在 Glance Dock 点击未启动图标时 0ms 同步标记启动中，不等异步 `willLaunchApplicationNotification`。
+    func notifyUserLaunched(bundleID: String) {
+        guard running,
+              !bundleID.isEmpty,
+              !bundleID.hasPrefix("/"),
+              bundleID != Bundle.main.bundleIdentifier else { return }
+        didFinishLaunchingAtByBundleID.removeValue(forKey: bundleID)
+        if tracker.states[bundleID]?.kind == .launching {
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        if tracker.noteLaunching(bundleID: bundleID, now: now) {
+            glog("[Dock提醒] 主动触发启动中动效: \(bundleID)")
+            syncDecayTimer()
+            onStateChanged?(tracker.states, [:], [bundleID])
+        }
+    }
+
     func dismiss(bundleID: String) {
+        launchedPIDByBundleID.removeValue(forKey: bundleID)
+        didFinishLaunchingAtByBundleID.removeValue(forKey: bundleID)
         pollQueue.async { [weak self] in
             self?.attentionTriggerWindowIDsByBundleID.removeValue(forKey: bundleID)
         }
@@ -128,6 +159,10 @@ final class DockAttentionMonitor {
                       app.activationPolicy == .regular,
                       let bid = app.bundleIdentifier,
                       bid != ownBundleID else { return }
+                if AutomatedAppFilter.isAutomatedApp(app) {
+                    glog("[Dock提醒] 忽略自动化/无头应用启动: \(bid) (pid=\(app.processIdentifier))")
+                    return
+                }
                 let launchedPID = app.processIdentifier
                 Task { @MainActor [weak self] in
                     self?.handleWillLaunch(bundleID: bid, launchedPID: launchedPID)
@@ -139,8 +174,15 @@ final class DockAttentionMonitor {
             nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
                 guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                       let bid = app.bundleIdentifier else { return }
+                if AutomatedAppFilter.isAutomatedApp(app) {
+                    Task { @MainActor [weak self] in
+                        self?.dismiss(bundleID: bid)
+                    }
+                    return
+                }
+                let launchedPID = app.processIdentifier
                 Task { @MainActor [weak self] in
-                    self?.handleDidLaunch(bundleID: bid)
+                    self?.handleDidLaunch(bundleID: bid, launchedPID: launchedPID)
                 }
             }
         )
@@ -225,6 +267,15 @@ final class DockAttentionMonitor {
         }
         guard !alreadyRunning else { return }
 
+        if launchedPID > 0 {
+            launchedPIDByBundleID[bundleID] = launchedPID
+        }
+        // 若已由 `notifyUserLaunched` 提前启动动效，绝不覆盖重置 `startedAt`（避免弹跳相位跳变）
+        if tracker.states[bundleID]?.kind == .launching {
+            onStateChanged?(tracker.states, [:], [])
+            return
+        }
+
         let now = CFAbsoluteTimeGetCurrent()
         if tracker.noteLaunching(bundleID: bundleID, now: now) {
             glog("[Dock提醒] 捕获新应用启动中: \(bundleID)")
@@ -233,8 +284,59 @@ final class DockAttentionMonitor {
         }
     }
 
-    private func handleDidLaunch(bundleID: String) {
+    private func handleDidLaunch(bundleID: String, launchedPID: pid_t) {
         guard running else { return }
+        guard tracker.states[bundleID]?.kind == .launching else { return }
+
+        didFinishLaunchingAtByBundleID[bundleID] = CFAbsoluteTimeGetCurrent()
+        if launchedPID > 0 {
+            launchedPIDByBundleID[bundleID] = launchedPID
+        }
+
+        let resolvedPID = launchedPID > 0 ? launchedPID : launchedPIDByBundleID[bundleID]
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID
+            || Self.hasVisibleStandardWindow(forBundleID: bundleID, preferredPID: resolvedPID) {
+            finishLaunching(bundleID: bundleID)
+            return
+        }
+
+        // Electron / IDEA / 微信等进程 `didLaunch` 早于首窗出现数秒：保留 `.launching` 继续跳动并轻量复查
+        for delay in [0.35, 0.85] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.checkLaunchingCompletion(bundleID: bundleID)
+            }
+        }
+    }
+
+    private func checkLaunchingCompletion(bundleID: String) {
+        guard running, tracker.states[bundleID]?.kind == .launching else { return }
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID {
+            finishLaunching(bundleID: bundleID)
+            return
+        }
+        let pid = launchedPIDByBundleID[bundleID]
+            ?? NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .first(where: { !$0.isTerminated })?
+                .processIdentifier
+        if let pid, pid > 0 {
+            launchedPIDByBundleID[bundleID] = pid
+        }
+        if Self.hasVisibleStandardWindow(forBundleID: bundleID, preferredPID: pid) {
+            finishLaunching(bundleID: bundleID)
+            return
+        }
+        if let finishedAt = didFinishLaunchingAtByBundleID[bundleID],
+           CFAbsoluteTimeGetCurrent() - finishedAt >= 3.2,
+           let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+               .first(where: { !$0.isTerminated }),
+           app.isFinishedLaunching {
+            finishLaunching(bundleID: bundleID)
+        }
+    }
+
+    private func finishLaunching(bundleID: String) {
+        launchedPIDByBundleID.removeValue(forKey: bundleID)
+        didFinishLaunchingAtByBundleID.removeValue(forKey: bundleID)
         guard tracker.states[bundleID]?.kind == .launching else { return }
         tracker.noteLaunched(bundleID: bundleID)
         syncDecayTimer()
@@ -244,6 +346,8 @@ final class DockAttentionMonitor {
     private func handleDidActivate(bundleID: String) {
         guard running else { return }
         lastActiveAtByBundleID[bundleID] = CFAbsoluteTimeGetCurrent()
+        launchedPIDByBundleID.removeValue(forKey: bundleID)
+        didFinishLaunchingAtByBundleID.removeValue(forKey: bundleID)
         pollQueue.async { [weak self] in
             self?.attentionTriggerWindowIDsByBundleID.removeValue(forKey: bundleID)
         }
@@ -279,7 +383,33 @@ final class DockAttentionMonitor {
             decayTimer = nil
             return
         }
-        let changed = tracker.tick(now: CFAbsoluteTimeGetCurrent())
+        let now = CFAbsoluteTimeGetCurrent()
+        var changed = false
+
+        let frontBid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        for (bid, item) in tracker.states where item.kind == .launching {
+            let timedOutAfterDidLaunch = didFinishLaunchingAtByBundleID[bid].map { now - $0 >= 3.2 } ?? false
+            let finishedToolApp = timedOutAfterDidLaunch && NSRunningApplication.runningApplications(withBundleIdentifier: bid).contains {
+                !$0.isTerminated && $0.isFinishedLaunching
+            }
+            if bid == frontBid || finishedToolApp {
+                launchedPIDByBundleID.removeValue(forKey: bid)
+                didFinishLaunchingAtByBundleID.removeValue(forKey: bid)
+                tracker.noteLaunched(bundleID: bid)
+                changed = true
+            }
+        }
+
+        if tracker.tick(now: now) {
+            changed = true
+        }
+        // 清理已超时退役的 `.launching` 附带字典
+        for bid in Array(launchedPIDByBundleID.keys) where tracker.states[bid]?.kind != .launching {
+            launchedPIDByBundleID.removeValue(forKey: bid)
+        }
+        for bid in Array(didFinishLaunchingAtByBundleID.keys) where tracker.states[bid]?.kind != .launching {
+            didFinishLaunchingAtByBundleID.removeValue(forKey: bid)
+        }
         syncDecayTimer()
         if changed {
             onStateChanged?(tracker.states, [:], [])
@@ -307,6 +437,7 @@ final class DockAttentionMonitor {
         let activeBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let ownBundleID = Bundle.main.bundleIdentifier
         let recentActiveSnapshot = lastActiveAtByBundleID
+        let launchingBundleIDs = Set(tracker.states.values.filter { $0.kind == .launching }.map(\.bundleID))
         let shouldResyncBaseline = needsWindowBaselineResync || (now - lastSpaceChangeAt < Self.spaceResyncGraceSeconds)
         if needsWindowBaselineResync && (now - lastSpaceChangeAt >= Self.spaceResyncGraceSeconds) {
             needsWindowBaselineResync = false
@@ -318,6 +449,7 @@ final class DockAttentionMonitor {
                 activeBundleID: activeBundleID,
                 ownBundleID: ownBundleID,
                 recentActiveAt: recentActiveSnapshot,
+                launchingBundleIDs: launchingBundleIDs,
                 resyncBaselineOnly: shouldResyncBaseline,
                 now: now
             )
@@ -329,6 +461,22 @@ final class DockAttentionMonitor {
                 let eventNow = CFAbsoluteTimeGetCurrent()
                 var newlyPulsed: [String] = []
 
+                // 0. 启动中的应用一旦切到前台、出现可见常规窗口、或 `didFinishLaunching` 满 3.2s（无窗口菜单栏兜底）即收口
+                for (bid, item) in self.tracker.states where item.kind == .launching {
+                    let timedOutAfterDidLaunch = self.didFinishLaunchingAtByBundleID[bid]
+                        .map { eventNow - $0 >= 3.2 } ?? false
+                    let finishedToolApp = timedOutAfterDidLaunch && NSRunningApplication.runningApplications(withBundleIdentifier: bid).contains {
+                        !$0.isTerminated && $0.isFinishedLaunching
+                    }
+                    if bid == activeBundleID
+                        || result.launchingVisibleBundleIDs.contains(bid)
+                        || finishedToolApp {
+                        self.launchedPIDByBundleID.removeValue(forKey: bid)
+                        self.didFinishLaunchingAtByBundleID.removeValue(forKey: bid)
+                        self.tracker.noteLaunched(bundleID: bid)
+                    }
+                }
+
                 // 1. 触发弹窗已全部关闭的应用自动消退提醒
                 for bid in result.dismissed {
                     if self.tracker.states[bid]?.kind == .attention {
@@ -338,6 +486,12 @@ final class DockAttentionMonitor {
 
                 // 2. 推进静驻超时衰减（复用 1s 轮询，不额外起定时器）
                 _ = self.tracker.tick(now: eventNow)
+                for bid in Array(self.launchedPIDByBundleID.keys) where self.tracker.states[bid]?.kind != .launching {
+                    self.launchedPIDByBundleID.removeValue(forKey: bid)
+                }
+                for bid in Array(self.didFinishLaunchingAtByBundleID.keys) where self.tracker.states[bid]?.kind != .launching {
+                    self.didFinishLaunchingAtByBundleID.removeValue(forKey: bid)
+                }
 
                 // 3. 记录本轮新捕获的真实后台弹窗/介入请求
                 for bid in result.alerted {
@@ -365,14 +519,15 @@ final class DockAttentionMonitor {
         activeBundleID: String?,
         ownBundleID: String?,
         recentActiveAt: [String: CFAbsoluteTime],
+        launchingBundleIDs: Set<String>,
         resyncBaselineOnly: Bool,
         now: CFAbsoluteTime
-    ) -> (alerted: [String], dismissed: [String]) {
+    ) -> (alerted: [String], dismissed: [String], launchingVisibleBundleIDs: Set<String>) {
         guard let allInfos = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
         ) as? [[String: Any]] else {
-            return ([], [])
+            return ([], [], [])
         }
 
         let runningApps = NSWorkspace.shared.runningApplications
@@ -381,6 +536,7 @@ final class DockAttentionMonitor {
         for app in runningApps {
             guard app.activationPolicy == .regular,
                   !app.isTerminated,
+                  !AutomatedAppFilter.isAutomatedApp(app),
                   let bid = app.bundleIdentifier,
                   bid != ownBundleID else { continue }
             appByPID[app.processIdentifier] = app
@@ -393,6 +549,7 @@ final class DockAttentionMonitor {
             let bounds: CGRect
         }
         var currentByBundle: [String: (pid: pid_t, app: NSRunningApplication, windows: [WindowEntry])] = [:]
+        var launchingVisibleBundleIDs = Set<String>()
 
         for info in allInfos {
             guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
@@ -402,11 +559,15 @@ final class DockAttentionMonitor {
                   let layer = info[kCGWindowLayer as String] as? Int,
                   (layer == 0 || layer == 8),
                   let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
-                  bounds.width >= 150, bounds.height >= 70 else { continue }
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else { continue }
             let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
             if alpha <= 0.05 { continue }
 
+            if layer == 0, launchingBundleIDs.contains(bid), bounds.width >= 120, bounds.height >= 60 {
+                launchingVisibleBundleIDs.insert(bid)
+            }
+
+            guard bounds.width >= 150, bounds.height >= 70 else { continue }
             var entry = currentByBundle[bid] ?? (pid: pid, app: app, windows: [])
             entry.windows.append(WindowEntry(wid: wid, layer: layer, bounds: bounds))
             currentByBundle[bid] = entry
@@ -420,7 +581,7 @@ final class DockAttentionMonitor {
         if !windowBaselinePrimed || resyncBaselineOnly {
             knownWindowIDsByBundleID = nextKnown
             windowBaselinePrimed = true
-            return ([], [])
+            return ([], [], launchingVisibleBundleIDs)
         }
 
         // 已触发提醒但对应弹窗已全部关闭的应用，直接自动消除
@@ -467,7 +628,42 @@ final class DockAttentionMonitor {
         }
 
         knownWindowIDsByBundleID = nextKnown
-        return (alerted.sorted(), dismissed.sorted())
+        return (alerted.sorted(), dismissed.sorted(), launchingVisibleBundleIDs)
+    }
+
+    private nonisolated static func hasVisibleStandardWindow(forBundleID bundleID: String, preferredPID: pid_t?) -> Bool {
+        let targetPIDs: Set<pid_t>
+        if let preferredPID, preferredPID > 0 {
+            targetPIDs = [preferredPID]
+        } else {
+            targetPIDs = Set(
+                NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                    .filter { !$0.isTerminated }
+                    .map(\.processIdentifier)
+            )
+        }
+        guard !targetPIDs.isEmpty,
+              let allInfos = CGWindowListCopyWindowInfo(
+                  [.optionOnScreenOnly, .excludeDesktopElements],
+                  kCGNullWindowID
+              ) as? [[String: Any]] else {
+            return false
+        }
+        for info in allInfos {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  targetPIDs.contains(pid),
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= 120,
+                  bounds.height >= 60 else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            if alpha > 0.05 {
+                return true
+            }
+        }
+        return false
     }
 
     /// 严格只校验本次新出现的 `newWindowIDs` 对应的 AX 窗口（绝不扫旧窗、绝不把自定义标题栏无 CloseButton 当弹窗）。

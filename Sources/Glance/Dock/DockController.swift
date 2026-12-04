@@ -81,10 +81,13 @@ final class DockController: ObservableObject {
     @Published private(set) var attentionByBundleID: [String: DockAppAttention] = [:]
     /// 系统原生 Dock AX 树采集到的当前角标文案（key = bundleID，如 `"3"` / `"!"`）。
     @Published private(set) var badgesByBundleID: [String: String] = [:]
+    /// 探头归位接力期间暂时隐藏条带内对应图标，防止 0.20s 过渡期内出现双影。
+    @Published var handoffHiddenBundleID: String? = nil
 
-    private let attentionMonitor = DockAttentionMonitor()
+    let attentionMonitor = DockAttentionMonitor()
     let peekChipController = DockPeekChipController()
     private var attentionMonitoringEnabled = false
+    private var pendingHandoffBundleID: String? = nil
 
     /// 供 App 层统一判断是否正处于 Dock / 托盘 / 探头交互态（避免关闭窗口焦点归还中途抢焦）。
     var isInteractionActive: Bool {
@@ -167,6 +170,9 @@ final class DockController: ObservableObject {
     var activeDisplayID: CGDirectDisplayID?
     var currentStripContentRect: CGRect?
     var currentTrayContentRect: CGRect?
+    /// 侧边 `.rail` 多窗叠卡预先算好的展开内容区：托盘 `NSPanel` 一次性按该高度预分配，
+    /// 展开叠卡时零 `setFrame` / 零 backing-store 重建，仅把命中区从收起态扩到此矩形 ✓
+    var expandedSideTrayContentRect: CGRect?
 
     // MARK: - 常驻条带增删动效（App 加入/退出时的弹簧伸缩）
 
@@ -200,6 +206,14 @@ final class DockController: ObservableObject {
     var cacheEpoch: Int = 0
     private var recentlyPrunedPIDs: [pid_t: CFAbsoluteTime] = [:]
     private var debouncedRefreshWork: DispatchWorkItem?
+    var autoHideRefreshWork: DispatchWorkItem?
+    var autoHideRefreshInFlight: Bool = false
+    var autoHideNeedsCandidatesRefresh: Bool = false
+    /// 可见态轻量 `CGWindowList` 窗口签名巡检（零 AX / 零 XPC，~0.2ms）：
+    /// 捕获 `.accessory`（如灵动岛/菜单栏应用）或后台常规应用不触发 `didLaunch`/`didActivate` 就直接弹出/关闭窗口的场景。
+    var windowWatchTimer: Timer?
+    var windowWatchInFlight: Bool = false
+    var lastObservedLayer0WIDs: Set<CGWindowID>?
     var openFallbackWork: DispatchWorkItem?
     /// 悬停扫过多个 Dock 图标时的 120ms 驻留防抖：未驻留前 0ms 展示已有缓存帧/快照，
     /// 驻留满 120ms 才起重量级 SCStream 实时流与 Snapshotter 补拍，避免扫 4 个图标就轰出 5 条流 + 12 张截屏拖慢切焦 ✓
@@ -251,10 +265,12 @@ final class DockController: ObservableObject {
         trayAnimTimer?.invalidate()
         clickGateTimer?.invalidate()
         hoverPollTimer?.invalidate()
+        windowWatchTimer?.invalidate()
         // 增删动效的两个在途任务也要显式取消：它们各自持有一份 self 弱引用 + 捕获的代次，
         // 不取消就得在队列里白躺到 0.36s（与上面 4 枚定时器同一条纪律）✓
         stripMorphStartWork?.cancel()
         stripMorphFinishWork?.cancel()
+        autoHideRefreshWork?.cancel()
         // 4 枚点击/Esc 监听同理：不移除就永久挂着闭包（P3 deinit 泄漏）✗
         if let monitor = outsideGlobalClickMonitor { NSEvent.removeMonitor(monitor) }
         if let monitor = outsideLocalClickMonitor { NSEvent.removeMonitor(monitor) }
@@ -324,34 +340,70 @@ final class DockController: ObservableObject {
             self.attentionByBundleID = states
             self.badgesByBundleID = badges
 
-            // 自动隐藏态且主条带未展开时，由屏边单图标毛玻璃探头轻唤 2.5 秒后自动收回
-            if self.attentionMonitoringEnabled,
-               !self.isShowingPersistentStrip,
-               !self.isVisible,
-               let latestBid = newlyPulsed.last,
+            if self.isVisible && !self.isShowingPersistentStrip {
+                // 自动隐藏态 Dock 正展开在屏上：同步占位槽位与未启动列表
+                self.syncVisibleAutoHideLaunchingGroups()
+                return
+            }
+
+            if self.isShowingPersistentStrip {
+                // 常驻模式：即时同步启动中占位并刷新常驻条带
+                self.syncAlwaysOnLaunchingPlaceholdersImmediately()
+                self.refreshAlwaysOnGroupsSoon(includeCandidates: false)
+                return
+            }
+
+            // 自动隐藏态且主条带未展开时，由屏边单图标毛玻璃探头按真实槽位滑出并弹跳
+            guard self.attentionMonitoringEnabled else { return }
+            let position = Keys.currentDockPosition
+
+            if let latestBid = newlyPulsed.last,
                let item = states[latestBid],
                let screen = CursorScreenAnchor.cursorScreen ?? NSScreen.main {
+                let slotRect = self.slotIconRect(forBundleID: latestBid, on: screen, position: position)
                 self.peekChipController.showPeek(
                     bundleID: latestBid,
                     kind: item.kind,
+                    startedAt: item.startedAt,
                     badgeLabel: item.badgeLabel ?? badges[latestBid],
-                    position: Keys.currentDockPosition,
+                    slotIconRect: slotRect,
+                    position: position,
                     screen: screen
                 )
-            } else {
-                // 当前正在展示（或待展示）的探头应用已就绪/已切到前台并清零状态时，立即收回探头
-                if let currentPeekBid = self.peekChipController.currentPeekBundleID,
-                   states[currentPeekBid] == nil {
-                    self.peekChipController.hidePeek(animated: true)
-                }
-                self.syncEdgeBeacon()
+                return
             }
+
+            // 若当前没有探头在展示，但仍有正在启动中的应用（如另一条提醒刚结束），立即补出探头
+            if !self.peekChipController.isPeekVisible,
+               let candidateBid = self.attentionMonitor.activePeekCandidateBundleID,
+               let item = states[candidateBid],
+               item.kind == .launching,
+               let screen = CursorScreenAnchor.cursorScreen ?? NSScreen.main {
+                let slotRect = self.slotIconRect(forBundleID: candidateBid, on: screen, position: position)
+                self.peekChipController.showPeek(
+                    bundleID: candidateBid,
+                    kind: item.kind,
+                    startedAt: item.startedAt,
+                    badgeLabel: item.badgeLabel ?? badges[candidateBid],
+                    slotIconRect: slotRect,
+                    position: position,
+                    screen: screen
+                )
+                return
+            }
+
+            // 当前正在展示（或待展示）的探头应用已就绪/已切到前台并清零状态时，立即收回探头
+            if let currentPeekBid = self.peekChipController.currentPeekBundleID,
+               states[currentPeekBid] == nil {
+                self.peekChipController.hidePeek(animated: true)
+            }
+            self.syncEdgeBeacon()
         }
 
         peekChipController.onActivateApp = { [weak self] bundleID, pid in
             guard let self else { return }
             self.attentionMonitor.dismiss(bundleID: bundleID)
-            if let pid, NSRunningApplication(processIdentifier: pid) != nil {
+            if let pid, pid > 0, NSRunningApplication(processIdentifier: pid) != nil {
                 WindowFocuser.activateApp(pid: pid)
             } else if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
                 WindowFocuser.activateApp(pid: app.processIdentifier)
@@ -362,11 +414,11 @@ final class DockController: ObservableObject {
 
         peekChipController.onDismissAttention = { [weak self] bundleID in
             self?.attentionMonitor.dismiss(bundleID: bundleID)
-            self?.syncEdgeBeacon()
+            self?.resumePeekOrBeaconIfNeeded()
         }
 
         peekChipController.onPeekDidHide = { [weak self] in
-            self?.syncEdgeBeacon()
+            self?.resumePeekOrBeaconIfNeeded()
         }
     }
 
@@ -376,12 +428,587 @@ final class DockController: ObservableObject {
             && !isVisible
             && attentionMonitor.hasQuietHold
         let screen = CursorScreenAnchor.cursorScreen ?? NSScreen.main
+        let accentBid = attentionMonitor.mostRecentQuietHoldBundleID
+        let position = Keys.currentDockPosition
+        let slotRect: CGRect? = if shouldShow, let screen, let accentBid {
+            slotIconRect(forBundleID: accentBid, on: screen, position: position)
+        } else {
+            nil
+        }
         peekChipController.syncBeacon(
             shouldShow: shouldShow,
-            accentBundleID: attentionMonitor.mostRecentQuietHoldBundleID,
-            position: Keys.currentDockPosition,
+            accentBundleID: accentBid,
+            slotIconRect: slotRect,
+            position: position,
             screen: screen
         )
+    }
+
+    func resumePeekOrBeaconIfNeeded() {
+        guard attentionMonitoringEnabled,
+              !isShowingPersistentStrip,
+              !isVisible else {
+            syncEdgeBeacon()
+            return
+        }
+        if let candidateBid = attentionMonitor.activePeekCandidateBundleID,
+           let item = attentionByBundleID[candidateBid],
+           let screen = CursorScreenAnchor.cursorScreen ?? NSScreen.main {
+            if peekChipController.currentPeekBundleID != candidateBid || !peekChipController.isPeekVisible {
+                let position = Keys.currentDockPosition
+                let slotRect = slotIconRect(forBundleID: candidateBid, on: screen, position: position)
+                peekChipController.showPeek(
+                    bundleID: candidateBid,
+                    kind: item.kind,
+                    startedAt: item.startedAt,
+                    badgeLabel: item.badgeLabel ?? badgesByBundleID[candidateBid],
+                    slotIconRect: slotRect,
+                    position: position,
+                    screen: screen
+                )
+            }
+            return
+        }
+        syncEdgeBeacon()
+    }
+
+    // MARK: - 启动占位槽位与精确槽位矩形
+
+    static func syntheticLaunchingPID(for bundleID: String) -> pid_t {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in bundleID.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        let mag = Int32(hash % 1_999_000) + 1_000
+        return -mag
+    }
+
+    func launchingBundleIDsInOrder() -> [String] {
+        let blacklist = Set(DockAppsProvider.ringBlacklist.map { $0.lowercased() })
+        return attentionByBundleID.values
+            .filter { item in
+                item.kind == .launching && !blacklist.contains(item.bundleID.lowercased())
+            }
+            .sorted { lhs, rhs in
+                if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
+                return lhs.pulseToken < rhs.pulseToken
+            }
+            .map(\.bundleID)
+    }
+
+    func effectiveRunningSet(base running: Set<String> = DockAppsProvider.runningSet()) -> Set<String> {
+        running.union(launchingBundleIDsInOrder())
+    }
+
+    func appendingLaunchingPlaceholders(to baseGroups: [AppGroup]) -> [AppGroup] {
+        let launchingBids = launchingBundleIDsInOrder()
+        guard !launchingBids.isEmpty else { return baseGroups }
+
+        var result = baseGroups
+        var existingBundleIDs = Set(baseGroups.compactMap { $0.bundleID?.lowercased() })
+        for bid in launchingBids {
+            let lower = bid.lowercased()
+            guard !existingBundleIDs.contains(lower) else { continue }
+            existingBundleIDs.insert(lower)
+
+            let runningApp = attentionMonitor.pid(forLaunchingBundleID: bid)
+                .flatMap { NSRunningApplication(processIdentifier: $0) }
+                ?? NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                    .first(where: { !$0.isTerminated })
+
+            let resolvedPID: pid_t
+            if let runningApp, !runningApp.isTerminated, runningApp.processIdentifier > 0 {
+                resolvedPID = runningApp.processIdentifier
+            } else if let trackedPID = attentionMonitor.pid(forLaunchingBundleID: bid), trackedPID > 0 {
+                resolvedPID = trackedPID
+            } else {
+                resolvedPID = Self.syntheticLaunchingPID(for: bid)
+            }
+
+            let appName = runningApp?.localizedName
+                ?? Self.appDisplayName(forBundleID: bid)
+                ?? bid
+            result.append(AppGroup(pid: resolvedPID, appName: appName, bundleID: bid, windows: []))
+            IconProvider.resolveArtForBundle(pid: resolvedPID > 0 ? resolvedPID : nil, bundleID: bid) { _ in }
+        }
+        return result
+    }
+
+    func slotIconRect(forBundleID bundleID: String, on screen: NSScreen, position: DockPosition) -> CGRect? {
+        let targetGroups: [AppGroup]
+        let hasToggle: Bool
+        if isVisible && activeScreen === screen && !showingLaunchSegment {
+            targetGroups = groups
+            hasToggle = showsTailToggleButton
+        } else {
+            let did = Self.displayID(of: screen)
+            let cached = did.flatMap { freshGroupsByDisplay[$0]?.groups } ?? []
+            let alive = filterAliveGroups(cached)
+            let withLaunching = appendingLaunchingPlaceholders(to: alive)
+            if isAlwaysOnActive, let did {
+                targetGroups = stableOrderedPreview(fresh: withLaunching, displayID: did)
+            } else {
+                targetGroups = withLaunching
+            }
+            hasToggle = !DockAppsProvider.launchables(excluding: effectiveRunningSet()).isEmpty
+        }
+
+        let lower = bundleID.lowercased()
+        let index: Int
+        let itemCount: Int
+        if let found = targetGroups.firstIndex(where: { $0.bundleID?.lowercased() == lower }) {
+            index = found
+            itemCount = targetGroups.count
+        } else {
+            index = targetGroups.count
+            itemCount = targetGroups.count + 1
+        }
+
+        let fittedMetrics = DockMetrics.fitted(
+            visibleSize: screen.visibleFrame.size,
+            position: position,
+            itemCount: itemCount,
+            hasToggle: hasToggle,
+            trayWindows: [],
+            layout: WindowLayout.current,
+            sideStackExpanded: false
+        )
+        let contentSize = fittedMetrics.stripContentSize(
+            itemCount: itemCount,
+            position: position,
+            hasToggle: hasToggle
+        )
+        let stripRect = DockLayoutGeometry.stripContentRect(
+            contentSize: contentSize,
+            position: position,
+            screenFrame: screen.frame,
+            visibleFrame: screen.visibleFrame
+        )
+        return DockLayoutGeometry.slotIconRect(
+            at: index,
+            itemCount: itemCount,
+            stripContentRect: stripRect,
+            iconSize: fittedMetrics.icon,
+            rowPadX: fittedMetrics.rowPadX,
+            rowPadY: fittedMetrics.rowPadY,
+            pitch: fittedMetrics.pitch,
+            position: position
+        )
+    }
+
+    private func stableOrderedPreview(fresh: [AppGroup], displayID: CGDirectDisplayID) -> [AppGroup] {
+        guard let existingPIDs = alwaysOnStableOrderByDisplay[displayID], !existingPIDs.isEmpty else {
+            return fresh
+        }
+        let orderedPIDs = DockAlwaysOnPolicy.mergeStableOrder(
+            existingIDs: existingPIDs,
+            freshIDs: fresh.map(\.pid)
+        )
+        var byPID: [pid_t: AppGroup] = [:]
+        for g in fresh where byPID[g.pid] == nil { byPID[g.pid] = g }
+        return orderedPIDs.compactMap { byPID[$0] }
+    }
+
+    /// 读取当前所有屏幕上 `layer == 0` 的可见候选窗口 ID 集合（纯 WindowServer 查询，零 AX/零 XPC，~0.2ms）。
+    nonisolated static func captureOnScreenLayer0WIDs() -> Set<CGWindowID> {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        guard let infos = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return []
+        }
+        var wids = Set<CGWindowID>()
+        wids.reserveCapacity(infos.count)
+        for info in infos {
+            guard let wid = info[kCGWindowNumber as String] as? CGWindowID,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  pid != ownPID,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= 50, bounds.height >= 50 else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            if alpha <= 0.05 { continue }
+            wids.insert(wid)
+        }
+        return wids
+    }
+
+    func startWindowWatch(interval: TimeInterval) {
+        windowWatchTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pollOnScreenWindowSignature()
+            }
+        }
+        timer.tolerance = interval * 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        windowWatchTimer = timer
+    }
+
+    func stopWindowWatch() {
+        windowWatchTimer?.invalidate()
+        windowWatchTimer = nil
+        windowWatchInFlight = false
+        lastObservedLayer0WIDs = nil
+    }
+
+    private func pollOnScreenWindowSignature() {
+        guard isVisible, !isExitingStrip, !windowWatchInFlight else { return }
+        windowWatchInFlight = true
+        let expectedBaseline = lastObservedLayer0WIDs
+        Task.detached(priority: .utility) {
+            let currentWIDs = Self.captureOnScreenLayer0WIDs()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.windowWatchInFlight = false
+                guard self.isVisible, !self.isExitingStrip else { return }
+                guard let baseline = expectedBaseline ?? self.lastObservedLayer0WIDs else {
+                    self.lastObservedLayer0WIDs = currentWIDs
+                    return
+                }
+                guard currentWIDs != baseline else { return }
+                self.lastObservedLayer0WIDs = currentWIDs
+                if self.isShowingPersistentStrip {
+                    self.refreshAlwaysOnGroupsSoon(includeCandidates: false)
+                } else {
+                    self.refreshVisibleAutoHideGroupsSoon(includeCandidates: false)
+                }
+            }
+        }
+    }
+
+    /// 自动隐藏态展开期间（悬停或持续展示）：轻防抖（0.12s）后台刷新当前屏窗口与运行集合，
+    /// 保证在程序坞上不移走期间新启动的 App 也能实时枚举并平滑入列。
+    func refreshVisibleAutoHideGroupsSoon(includeCandidates: Bool = false) {
+        guard isVisible, !isShowingPersistentStrip else { return }
+        if includeCandidates { autoHideNeedsCandidatesRefresh = true }
+        autoHideRefreshWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.startVisibleAutoHideRefresh()
+        }
+        autoHideRefreshWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    private func startVisibleAutoHideRefresh(includeCandidates: Bool = false) {
+        autoHideRefreshWork = nil
+        guard isVisible, !isShowingPersistentStrip,
+              let displayID = activeDisplayID,
+              let screen = Self.screen(for: displayID) ?? activeScreen else {
+            return
+        }
+        let needsCandidates = includeCandidates || autoHideNeedsCandidatesRefresh
+        autoHideNeedsCandidatesRefresh = false
+        guard !autoHideRefreshInFlight else {
+            if needsCandidates { autoHideNeedsCandidatesRefresh = true }
+            refreshVisibleAutoHideGroupsSoon(includeCandidates: needsCandidates)
+            return
+        }
+
+        autoHideRefreshInFlight = true
+        let gen = openGeneration
+        let epochAtStart = cacheEpoch
+        let startedAt = CFAbsoluteTimeGetCurrent()
+
+        Task.detached(priority: .userInitiated) {
+            let sigWIDs = Self.captureOnScreenLayer0WIDs()
+            let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
+            let candidates = needsCandidates ? DockAppsProvider.computeCandidates() : nil
+            let running = DockAppsProvider.computeRunningSet()
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.autoHideRefreshInFlight = false
+                guard self.isVisible,
+                      !self.isShowingPersistentStrip,
+                      self.openGeneration == gen,
+                      self.activeDisplayID == displayID else {
+                    return
+                }
+                self.lastObservedLayer0WIDs = sigWIDs
+
+                let targetScreen = Self.screen(for: displayID) ?? self.activeScreen ?? screen
+                var ordered = WindowEnumerator.orderByMRU(raw, on: targetScreen)
+                ordered = self.filterAliveGroups(ordered, prunedSince: startedAt)
+
+                IconProvider.prewarmMissing(for: ordered.map { (pid: $0.pid, bundleID: $0.bundleID) })
+                if let candidates { DockAppsProvider.storeCandidates(candidates) }
+                DockAppsProvider.storeRunningSet(running)
+                if epochAtStart == self.cacheEpoch {
+                    self.freshGroupsByDisplay[displayID] = CachedGroups(
+                        groups: ordered,
+                        updatedAt: CFAbsoluteTimeGetCurrent(),
+                        isFresh: true
+                    )
+                }
+
+                let newLaunchables = DockAppsProvider.launchables(excluding: self.effectiveRunningSet(base: running))
+                self.applyVisibleAutoHideGroups(ordered, launchables: newLaunchables, on: targetScreen)
+            }
+        }
+    }
+
+    private func applyVisibleAutoHideGroups(
+        _ ordered: [AppGroup],
+        launchables newLaunchables: [DockAppsProvider.LaunchableApp],
+        on screen: NSScreen
+    ) {
+        guard isVisible, !isShowingPersistentStrip, !isExitingStrip else { return }
+        let resolvedGroups = appendingLaunchingPlaceholders(to: ordered)
+
+        let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
+        let hoveredBundleNow: String? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil }
+
+        guard hasRevealedInSession, !groups.isEmpty else {
+            transitionVisibleStripGroups(to: resolvedGroups, launchables: newLaunchables)
+            reconcileHoverAfterGroupsChange(
+                previousHoveredPID: hoveredPIDNow,
+                previousHoveredBundleID: hoveredBundleNow,
+                on: screen
+            )
+            return
+        }
+
+        var freshByPID: [pid_t: AppGroup] = [:]
+        var freshByLowerBundleID: [String: AppGroup] = [:]
+        freshByPID.reserveCapacity(resolvedGroups.count)
+        for group in resolvedGroups {
+            if freshByPID[group.pid] == nil {
+                freshByPID[group.pid] = group
+            }
+            if let bid = group.bundleID?.lowercased(), freshByLowerBundleID[bid] == nil {
+                freshByLowerBundleID[bid] = group
+            }
+        }
+
+        let launchingSet = Set(launchingBundleIDsInOrder().map { $0.lowercased() })
+        var updated: [AppGroup] = []
+        updated.reserveCapacity(max(groups.count, resolvedGroups.count))
+        var upgradedPlaceholder = false
+        var windowsChanged = false
+        var hoveredWindowsChanged = false
+
+        // 悬停期间冻结现有图标顺序：原地更新窗口 / 升级负占位 PID，剔除已退出或离屏且不在启动中的项，新增项追加到尾部
+        for (idx, existing) in groups.enumerated() {
+            if let fresh = freshByPID[existing.pid] {
+                if fresh.windows.count != existing.windows.count
+                    || fresh.windows.map(\.wid) != existing.windows.map(\.wid) {
+                    windowsChanged = true
+                    if idx == hoveredAppIndex { hoveredWindowsChanged = true }
+                }
+                updated.append(fresh)
+            } else if existing.pid < 0,
+                      let bid = existing.bundleID?.lowercased(),
+                      let fresh = freshByLowerBundleID[bid],
+                      fresh.pid > 0 {
+                if fresh.windows.count != existing.windows.count
+                    || fresh.windows.map(\.wid) != existing.windows.map(\.wid) {
+                    windowsChanged = true
+                    if idx == hoveredAppIndex { hoveredWindowsChanged = true }
+                }
+                updated.append(fresh)
+                upgradedPlaceholder = true
+            } else if existing.pid > 0,
+                      let bid = existing.bundleID?.lowercased(),
+                      launchingSet.contains(bid),
+                      NSRunningApplication(processIdentifier: existing.pid)?.isTerminated == false {
+                updated.append(existing)
+            }
+        }
+
+        let updatedPIDs = Set(updated.map(\.pid))
+        let updatedBundleIDs = Set(updated.compactMap { $0.bundleID?.lowercased() })
+        for fresh in resolvedGroups where !updatedPIDs.contains(fresh.pid) {
+            if let bid = fresh.bundleID?.lowercased(), updatedBundleIDs.contains(bid) {
+                continue
+            }
+            updated.append(fresh)
+        }
+
+        let pidListChanged = updated.map(\.pid) != groups.map(\.pid)
+        let launchablesChanged = newLaunchables.map(\.id) != launchables.map(\.id)
+        guard pidListChanged || upgradedPlaceholder || windowsChanged || launchablesChanged else {
+            return
+        }
+
+        if pidListChanged || upgradedPlaceholder {
+            transitionVisibleStripGroups(to: updated, launchables: newLaunchables)
+            reconcileHoverAfterGroupsChange(
+                previousHoveredPID: hoveredPIDNow,
+                previousHoveredBundleID: hoveredBundleNow,
+                on: screen
+            )
+            return
+        }
+
+        let oldHasToggle = showsTailToggleButton
+        groups = updated
+        launchables = newLaunchables
+        if windowsChanged {
+            refreshRunningSlotGroups()
+        }
+        if hoveredWindowsChanged,
+           trayPanel?.isVisible == true,
+           let idx = hoveredAppIndex,
+           groups.indices.contains(idx) {
+            if groups[idx].windows.isEmpty {
+                hideTray()
+            } else {
+                updateTray(for: idx, on: screen)
+            }
+        }
+        if oldHasToggle != showsTailToggleButton || showingLaunchSegment {
+            layoutAndShowStrip(on: screen)
+        }
+    }
+
+    func reconcileHoverAfterGroupsChange(
+        previousHoveredPID: pid_t?,
+        previousHoveredBundleID: String?,
+        on screen: NSScreen?
+    ) {
+        if let previousHoveredPID {
+            if let newIndex = groups.firstIndex(where: { $0.pid == previousHoveredPID })
+                ?? previousHoveredBundleID.flatMap({ bid in
+                    groups.firstIndex(where: { $0.bundleID?.lowercased() == bid })
+                }) {
+                hoveredAppIndex = newIndex
+                let windowCount = groups[newIndex].windows.count
+                selectedWindowIndex = min(selectedWindowIndex, max(0, windowCount - 1))
+                if trayPanel?.isVisible == true, let screen {
+                    if windowCount > 0 {
+                        updateTray(for: newIndex, on: screen)
+                    } else {
+                        hideTray()
+                    }
+                }
+            } else {
+                hoveredAppIndex = nil
+                selectedWindowIndex = 0
+                isSideChipStackExpanded = false
+                hideTray()
+            }
+        } else if hoveredAppIndex != nil {
+            hoveredAppIndex = nil
+            selectedWindowIndex = 0
+            isSideChipStackExpanded = false
+            hideTray()
+        }
+    }
+
+    private func syncVisibleAutoHideLaunchingGroups() {
+        guard isVisible, !isShowingPersistentStrip else { return }
+        let oldHasToggle = showsTailToggleButton
+        let newLaunchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+        guard !showingLaunchSegment else {
+            launchables = newLaunchables
+            if oldHasToggle != showsTailToggleButton,
+               let screen = activeScreen ?? activeDisplayID.flatMap(Self.screen(for:)) {
+                layoutAndShowStrip(on: screen)
+            }
+            return
+        }
+
+        let launchingSet = Set(launchingBundleIDsInOrder().map { $0.lowercased() })
+        let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
+        let hoveredBundleNow: String? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil }
+
+        var needsWindowRefresh = false
+        var kept: [AppGroup] = []
+        kept.reserveCapacity(groups.count)
+        for g in groups {
+            if g.pid < 0 {
+                if let bid = g.bundleID {
+                    if launchingSet.contains(bid.lowercased()) {
+                        if let app = attentionMonitor.pid(forLaunchingBundleID: bid)
+                            .flatMap({ NSRunningApplication(processIdentifier: $0) })
+                            ?? NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                                .first(where: { !$0.isTerminated }),
+                           !app.isTerminated, app.processIdentifier > 0 {
+                            kept.append(AppGroup(pid: app.processIdentifier, appName: g.appName, bundleID: bid, windows: g.windows))
+                        } else {
+                            kept.append(g)
+                        }
+                    } else if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                        .first(where: { !$0.isTerminated && $0.processIdentifier > 0 && $0.activationPolicy == .regular }) {
+                        // 刚退出 .launching 且仍在运行，等待窗口枚举拉齐真实窗口
+                        kept.append(AppGroup(
+                            pid: app.processIdentifier,
+                            appName: app.localizedName ?? g.appName,
+                            bundleID: bid,
+                            windows: g.windows
+                        ))
+                        needsWindowRefresh = true
+                    }
+                }
+                continue
+            }
+            let isStillLaunching = g.bundleID.map { launchingSet.contains($0.lowercased()) } ?? false
+            if let app = NSRunningApplication(processIdentifier: g.pid), !app.isTerminated {
+                if !g.windows.isEmpty || isStillLaunching {
+                    kept.append(g)
+                } else if app.activationPolicy == .regular {
+                    // 刚启动结束（isStillLaunching 刚变 false）但尚未枚举出窗口的存活常规 App：先保留并触发实时枚举
+                    kept.append(g)
+                    needsWindowRefresh = true
+                }
+            }
+        }
+
+        if needsWindowRefresh {
+            refreshVisibleAutoHideGroupsSoon(includeCandidates: true)
+        }
+
+        let updated = appendingLaunchingPlaceholders(to: kept)
+        guard updated.map(\.pid) != groups.map(\.pid) else {
+            launchables = newLaunchables
+            if oldHasToggle != showsTailToggleButton,
+               let screen = activeScreen ?? activeDisplayID.flatMap(Self.screen(for:)) {
+                layoutAndShowStrip(on: screen)
+            }
+            return
+        }
+
+        transitionVisibleStripGroups(to: updated, launchables: newLaunchables)
+        reconcileHoverAfterGroupsChange(
+            previousHoveredPID: hoveredPIDNow,
+            previousHoveredBundleID: hoveredBundleNow,
+            on: activeScreen ?? activeDisplayID.flatMap(Self.screen(for:))
+        )
+    }
+
+    private func performPeekHandoffIfNeeded(on screen: NSScreen) {
+        let bid = pendingHandoffBundleID
+        pendingHandoffBundleID = nil
+        guard let bid,
+              !showingLaunchSegment,
+              let slotRect = slotIconRect(forBundleID: bid, on: screen, position: position) else {
+            if peekChipController.isPeekVisible || peekChipController.currentPeekBundleID != nil {
+                peekChipController.hidePeek(animated: false)
+            }
+            handoffHiddenBundleID = nil
+            return
+        }
+        handoffHiddenBundleID = bid
+        let gen = openGeneration
+        peekChipController.handoffIntoDockSlot(
+            targetIconRect: slotRect,
+            inStripHopAmplitude: metrics.icon * 0.18,
+            duration: 0.20
+        ) { [weak self] in
+            guard let self else { return }
+            if self.openGeneration == gen, self.handoffHiddenBundleID == bid {
+                self.handoffHiddenBundleID = nil
+            }
+        }
+    }
+
+    private static func appDisplayName(forBundleID bundleID: String) -> String? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
     }
 
     func prewarm(on displayID: CGDirectDisplayID) {
@@ -404,6 +1031,7 @@ final class DockController: ObservableObject {
         prewarmStartedAtByDisplay[displayID] = now
 
         Task.detached(priority: .userInitiated) {
+            let sigWIDs = Self.captureOnScreenLayer0WIDs()
             let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
             let candidates = DockAppsProvider.computeCandidates()
             let running = DockAppsProvider.computeRunningSet()
@@ -415,6 +1043,9 @@ final class DockController: ObservableObject {
                 self.prewarmEpochByDisplay.removeValue(forKey: displayID)
                 guard let currentScreen = Self.screen(for: displayID) else {
                     return
+                }
+                if self.isVisible, self.activeDisplayID == displayID {
+                    self.lastObservedLayer0WIDs = sigWIDs
                 }
                 let ordered = WindowEnumerator.orderByMRU(raw, on: currentScreen)
                 // ★★ 2026-11-27:无论 epoch 变没变都先**洗掉死进程**再落地 ——
@@ -470,7 +1101,13 @@ final class DockController: ObservableObject {
         }
 
         onWillOpen?()
-        peekChipController.hideAll()
+        let handingOffBid: String? = peekChipController.isPeekVisible ? peekChipController.currentPeekBundleID : nil
+        pendingHandoffBundleID = handingOffBid
+        handoffHiddenBundleID = nil
+        peekChipController.hideBeacon(animated: false)
+        if handingOffBid == nil {
+            peekChipController.hideAll()
+        }
 
         // 若正在播退场动画，立刻中断并准备原地滑回（无缝可打断）
         let resumingFromExit = isExitingStrip && (stripPanel?.isVisible == true)
@@ -478,6 +1115,9 @@ final class DockController: ObservableObject {
         stopTrayAnimation()
         openFallbackWork?.cancel()
         openFallbackWork = nil
+        autoHideRefreshWork?.cancel()
+        autoHideRefreshWork = nil
+        autoHideNeedsCandidatesRefresh = false
 
         if isVisible || (trayPanel?.isVisible == true) {
             hideTray()
@@ -505,10 +1145,11 @@ final class DockController: ObservableObject {
         LivePreviewPool.shared.setAccepting(true, owner: .dock, gateDelay: 0)
         screenScale = screen.backingScaleFactor
 
-        launchables = DockAppsProvider.launchables(excluding: DockAppsProvider.runningSet())
+        launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
 
         installMonitors()
         startHoverPolling()
+        startWindowWatch(interval: 0.45)
 
         let now = CFAbsoluteTimeGetCurrent()
         // ★★ 2026-11-27:缓存**干净**（没被标脏，剪枝过的名单依旧有效）就 0ms 直出，
@@ -518,26 +1159,51 @@ final class DockController: ObservableObject {
             let alive = filterAliveGroups(cached.groups)
             // 干净的缓存就算这次全员被洗掉（例如刚全部退出）也直出，别把用户押在枚举上 ✓
             if !alive.isEmpty || cached.isFresh {
+                let withLaunching = appendingLaunchingPlaceholders(to: alive)
                 groups = isAlwaysOnActive
-                    ? mergeAlwaysOnStableOrder(fresh: alive, displayID: displayID)
-                    : alive
+                    ? mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: displayID)
+                    : withLaunching
                 layoutAndShowStrip(on: screen)
+                performPeekHandoffIfNeeded(on: screen)
                 pollHover()
             }
-            // 干净但久未续鲜：补一趟**不改顺序**的轻量复核（只剔幽灵 + 同步窗口数）✓
-            // 已有同 epoch 在途预热时让它去干，不重复枚举 ✓
-            if now - cached.updatedAt > 0.4,
-               !prewarmInFlightDisplays.contains(displayID) {
+            // 干净但久未续鲜：补一趟**不改顺序**的轻量复核（只剔幽灵 + 同步窗口数 + 补新开窗）✓
+            // 即使距上次续鲜 ≤0.4s，也做一次 ~0.2ms 的 `CGWindowList` 签名快检，兜住 `.accessory` 等
+            // 不发 `didLaunch`/`didActivate` 却刚刚开窗的应用（如灵动岛设置窗）✓
+            if !prewarmInFlightDisplays.contains(displayID) {
                 let startedAt = now
+                let epochAtStart = cacheEpoch
+                let needsFullRecheck = (now - cached.updatedAt > 0.4)
+                let cachedOnScreenWIDs = Set(alive.flatMap { $0.windows.filter { !$0.isMinimized }.map(\.wid) })
                 Task.detached(priority: .utility) {
+                    let sigWIDs = Self.captureOnScreenLayer0WIDs()
+                    let missingNewWindow = !sigWIDs.subtracting(cachedOnScreenWIDs).isEmpty
+                    guard needsFullRecheck || missingNewWindow else {
+                        await MainActor.run { [weak self] in
+                            guard let self, self.isVisible, self.openGeneration == gen else { return }
+                            self.lastObservedLayer0WIDs = sigWIDs
+                        }
+                        return
+                    }
                     let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
                     let running = DockAppsProvider.computeRunningSet()
 
                     await MainActor.run { [weak self] in
                         guard let self else { return }
+                        if self.isVisible, self.openGeneration == gen {
+                            self.lastObservedLayer0WIDs = sigWIDs
+                        }
                         let targetScreen = Self.screen(for: displayID) ?? screen
                         let ordered = WindowEnumerator.orderByMRU(raw, on: targetScreen)
+                        IconProvider.prewarmMissing(for: ordered.map { (pid: $0.pid, bundleID: $0.bundleID) })
                         DockAppsProvider.storeRunningSet(running)
+                        if epochAtStart == self.cacheEpoch {
+                            self.freshGroupsByDisplay[displayID] = CachedGroups(
+                                groups: self.filterAliveGroups(ordered, prunedSince: startedAt),
+                                updatedAt: CFAbsoluteTimeGetCurrent(),
+                                isFresh: true
+                            )
+                        }
                         self.handleOpenEnumerationResult(
                             ordered: ordered,
                             running: running,
@@ -562,10 +1228,12 @@ final class DockController: ObservableObject {
             }
             // ★★ 2026-11-27:兜底也是「上屏」的路径，一样要洗掉已退出的进程（通知还在队列里）✗
             let aliveFallback = self.filterAliveGroups(self.freshGroupsByDisplay[displayID]?.groups ?? [])
+            let withLaunching = self.appendingLaunchingPlaceholders(to: aliveFallback)
             self.groups = self.isAlwaysOnActive
-                ? self.mergeAlwaysOnStableOrder(fresh: aliveFallback, displayID: displayID)
-                : aliveFallback
+                ? self.mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: displayID)
+                : withLaunching
             self.layoutAndShowStrip(on: currentScreen)
+            self.performPeekHandoffIfNeeded(on: currentScreen)
             self.pollHover()
         }
         openFallbackWork = fallbackWork
@@ -585,12 +1253,16 @@ final class DockController: ObservableObject {
         }
 
         Task.detached(priority: .userInitiated) {
+            let sigWIDs = Self.captureOnScreenLayer0WIDs()
             let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
             let candidates = DockAppsProvider.computeCandidates()
             let running = DockAppsProvider.computeRunningSet()
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                if self.isVisible, self.openGeneration == gen {
+                    self.lastObservedLayer0WIDs = sigWIDs
+                }
                 let targetScreen = Self.screen(for: displayID) ?? self.activeScreen ?? screen
                 let ordered = WindowEnumerator.orderByMRU(raw, on: targetScreen)
                 // ★★ 2026-11-25:新冒出来的 App(刚启动 / 刚从无窗变有窗)先派后台预热图标 ——
@@ -642,15 +1314,17 @@ final class DockController: ObservableObject {
         openFallbackWork = nil
 
         let cleaned = filterAliveGroups(ordered, prunedSince: startedAt)
+        let withLaunching = appendingLaunchingPlaceholders(to: cleaned)
         let resolvedGroups = isAlwaysOnActive
-            ? mergeAlwaysOnStableOrder(fresh: cleaned, displayID: displayID)
-            : cleaned
+            ? mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: displayID)
+            : withLaunching
 
         // a) 首屏还没上屏 ⇒ 直接按本轮枚举落名单（这是唯一允许「整块换」的时刻）✓
         guard hasRevealedInSession else {
             groups = resolvedGroups
-            launchables = DockAppsProvider.launchables(excluding: running)
+            launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet(base: running))
             layoutAndShowStrip(on: currentScreen)
+            performPeekHandoffIfNeeded(on: currentScreen)
             pollHover()
             return
         }
@@ -658,56 +1332,89 @@ final class DockController: ObservableObject {
         // b) 已上屏但当前是空名单（兜底吐了个空）⇒ 整块补上，同样不许空屏
         guard !groups.isEmpty || resolvedGroups.isEmpty else {
             groups = resolvedGroups
-            launchables = DockAppsProvider.launchables(excluding: running)
+            launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet(base: running))
             layoutAndShowStrip(on: currentScreen)
+            performPeekHandoffIfNeeded(on: currentScreen)
             pollHover()
             return
         }
 
-        // c) 已上屏：**冻结已有顺序**，只按 PID 剔幽灵 / 原地换新事实（鼠标底下重排 = 跳）✓
+        // c) 已上屏：**冻结已有顺序**，只按 PID 剔幽灵 / 原地升级启动占位 / 补末尾新增项 / 原地换新事实 ✓
         var freshByPID: [pid_t: AppGroup] = [:]
+        var freshByLowerBundleID: [String: AppGroup] = [:]
         freshByPID.reserveCapacity(resolvedGroups.count)
-        for group in resolvedGroups where freshByPID[group.pid] == nil {
-            freshByPID[group.pid] = group
+        for group in resolvedGroups {
+            if freshByPID[group.pid] == nil {
+                freshByPID[group.pid] = group
+            }
+            if let bid = group.bundleID?.lowercased(), freshByLowerBundleID[bid] == nil {
+                freshByLowerBundleID[bid] = group
+            }
         }
         var updated: [AppGroup] = []
-        updated.reserveCapacity(groups.count)
+        updated.reserveCapacity(max(groups.count, resolvedGroups.count))
         var removedPIDs: [pid_t] = []
+        var upgradedPlaceholder = false
         var windowsChanged = false
         for existing in groups {
-            guard let fresh = freshByPID[existing.pid] else {
+            if let fresh = freshByPID[existing.pid] {
+                if fresh.windows.count != existing.windows.count { windowsChanged = true }
+                updated.append(fresh)
+            } else if existing.pid < 0,
+                      let bid = existing.bundleID?.lowercased(),
+                      let fresh = freshByLowerBundleID[bid],
+                      fresh.pid > 0 {
+                // 负占位 PID 升级为真实正 PID：原地继承槽位，不删不跳
+                if fresh.windows.count != existing.windows.count { windowsChanged = true }
+                updated.append(fresh)
+                upgradedPlaceholder = true
+            } else {
                 removedPIDs.append(existing.pid)
+            }
+        }
+
+        let updatedPIDs = Set(updated.map(\.pid))
+        let updatedBundleIDs = Set(updated.compactMap { $0.bundleID?.lowercased() })
+        var addedAny = false
+        for fresh in resolvedGroups where !updatedPIDs.contains(fresh.pid) {
+            if let bid = fresh.bundleID?.lowercased(), updatedBundleIDs.contains(bid) {
                 continue
             }
-            if fresh.windows.count != existing.windows.count { windowsChanged = true }
             updated.append(fresh)
+            addedAny = true
         }
-        guard !removedPIDs.isEmpty || windowsChanged else { return }
+
+        guard !removedPIDs.isEmpty || addedAny || upgradedPlaceholder || windowsChanged else { return }
 
         let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
-        groups = updated
-        launchables = DockAppsProvider.launchables(excluding: running)
+        let hoveredBundleNow: String? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil }
+        let newLaunchables = DockAppsProvider.launchables(excluding: effectiveRunningSet(base: running))
 
-        if !removedPIDs.isEmpty {
-            // 与 `prunePIDFromVisibleAutoHideGroups` 同一口径修 hover / 托盘 / 选中窗
-            if let hoveredPIDNow, !removedPIDs.contains(hoveredPIDNow),
-               let newIndex = groups.firstIndex(where: { $0.pid == hoveredPIDNow }) {
-                hoveredAppIndex = newIndex
-                let windowCount = groups[newIndex].windows.count
-                selectedWindowIndex = min(selectedWindowIndex, max(0, windowCount - 1))
-                if trayPanel?.isVisible == true {
-                    updateTray(for: newIndex, on: currentScreen)
-                }
-            } else if hoveredPIDNow != nil {
-                hoveredAppIndex = nil
-                selectedWindowIndex = 0
-                isSideChipStackExpanded = false
-                hideTray()
-            }
-            layoutAndShowStrip(on: currentScreen)
+        if !removedPIDs.isEmpty || addedAny {
+            transitionVisibleStripGroups(to: updated, launchables: newLaunchables)
+            reconcileHoverAfterGroupsChange(
+                previousHoveredPID: hoveredPIDNow,
+                previousHoveredBundleID: hoveredBundleNow,
+                on: currentScreen
+            )
+        } else if upgradedPlaceholder {
+            groups = updated
+            launchables = newLaunchables
+            syncRunningSlotsImmediately()
+            reconcileHoverAfterGroupsChange(
+                previousHoveredPID: hoveredPIDNow,
+                previousHoveredBundleID: hoveredBundleNow,
+                on: currentScreen
+            )
         } else {
+            let oldHasToggle = showsTailToggleButton
+            groups = updated
+            launchables = newLaunchables
             // PID 集合没变、只有窗口数变了 ⇒ 只换槽里的 group，**不碰窗框**（一个像素都不挪）✓
             refreshRunningSlotGroups()
+            if oldHasToggle != showsTailToggleButton {
+                layoutAndShowStrip(on: currentScreen)
+            }
         }
     }
 
@@ -722,18 +1429,33 @@ final class DockController: ObservableObject {
             return
         }
         if isTraceEnabled { glog("[Dock] 收起: \(reason)") }
+        pendingHandoffBundleID = nil
+        handoffHiddenBundleID = nil
+        if peekChipController.isHandingOff {
+            peekChipController.hidePeek(animated: false)
+        }
         isVisible = false
         openGeneration &+= 1
         let dismissGen = openGeneration
 
         openFallbackWork?.cancel()
         openFallbackWork = nil
+        autoHideRefreshWork?.cancel()
+        autoHideRefreshWork = nil
+        autoHideNeedsCandidatesRefresh = false
+        stripMorphGeneration &+= 1
+        stripMorphStartWork?.cancel()
+        stripMorphStartWork = nil
+        stripMorphFinishWork?.cancel()
+        stripMorphFinishWork = nil
+        stripMorphTargetWindowFrame = nil
         liveCaptureDebounceWork?.cancel()
         liveCaptureDebounceWork = nil
         if !instantTrayHide {
             LivePreviewPool.shared.stopAll(reason: "程序坞关闭", owner: .dock)
         }
         stopHoverPolling()
+        stopWindowWatch()
         stopClickGateTimer()
         removeMonitors()
         stopStripAnimation()
@@ -754,6 +1476,7 @@ final class DockController: ObservableObject {
         // 退场动画期间冻结视觉 @Published 状态，避免第 0 帧触发全体图标弹簧落位与托盘闪空
         currentStripContentRect = nil
         currentTrayContentRect = nil
+        expandedSideTrayContentRect = nil
         activeScreen = nil
         activeDisplayID = nil
 
@@ -781,7 +1504,7 @@ final class DockController: ObservableObject {
             self.syncRunningSlotsImmediately()
             self.glassEpoch &+= 1
             self.scheduleCacheRefreshSoon(markDirty: false)
-            self.syncEdgeBeacon()
+            self.resumePeekOrBeaconIfNeeded()
         }
 
         guard hadStripVisible, let panel = stripPanel else {
@@ -822,7 +1545,7 @@ final class DockController: ObservableObject {
     ///
     /// - Parameter prunedSince: 非 nil 时额外剪掉「这时刻之后被通知显式剪过的 PID」
     ///   （通知比枚举晚到那一类：缓存 epoch 已变，枚举还在路上）✓
-    private func filterAliveGroups(_ list: [AppGroup], prunedSince: CFAbsoluteTime? = nil) -> [AppGroup] {
+    func filterAliveGroups(_ list: [AppGroup], prunedSince: CFAbsoluteTime? = nil) -> [AppGroup] {
         let alivePIDs = Set(
             NSWorkspace.shared.runningApplications.lazy
                 .filter { !$0.isTerminated }
@@ -842,29 +1565,16 @@ final class DockController: ObservableObject {
 
         // hover 身份按 **PID** 记：删项后下标会错位，按下标重映射必然点错 App ✗
         let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
+        let hoveredBundleNow: String? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil }
         var remaining = groups
         remaining.removeAll { $0.pid == pid }
-        groups = remaining
-
-        if let hoveredPIDNow, hoveredPIDNow != pid,
-           let newIndex = groups.firstIndex(where: { $0.pid == hoveredPIDNow }) {
-            hoveredAppIndex = newIndex
-            let windowCount = groups[newIndex].windows.count
-            selectedWindowIndex = min(selectedWindowIndex, max(0, windowCount - 1))
-            if trayPanel?.isVisible == true, let screen = activeScreen {
-                updateTray(for: newIndex, on: screen)
-            }
-        } else if hoveredPIDNow != nil {
-            hoveredAppIndex = nil
-            selectedWindowIndex = 0
-            isSideChipStackExpanded = false
-            hideTray()
-        }
-
-        // 立刻重排：`layoutAndShowStrip` 内部会把 `runningSlots` 同步成新名单（无幽灵槽）✓
-        if let screen = activeScreen ?? activeDisplayID.flatMap(Self.screen(for:)) {
-            layoutAndShowStrip(on: screen)
-        }
+        let newLaunchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+        transitionVisibleStripGroups(to: remaining, launchables: newLaunchables)
+        reconcileHoverAfterGroupsChange(
+            previousHoveredPID: hoveredPIDNow,
+            previousHoveredBundleID: (hoveredPIDNow == pid) ? nil : hoveredBundleNow,
+            on: activeScreen ?? activeDisplayID.flatMap(Self.screen(for:))
+        )
     }
 
     private func prunePIDFromCache(_ pid: pid_t) {
@@ -1033,12 +1743,18 @@ final class DockController: ObservableObject {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.scheduleCacheRefreshSoon(markDirty: true)
+                    let needsCandidates = (name == NSWorkspace.didLaunchApplicationNotification)
                     if self.isAlwaysOnActive {
                         self.scheduleAlwaysOnFullscreenEvaluation()
                         // 只有「新 App 起来了」才需要重扫 Dock plist / LaunchServices；
                         // 切 App / 取消隐藏 / 换 Space 只刷窗口名单（didActivate 一天上千次，重扫太贵）✓
-                        let needsCandidates = (name == NSWorkspace.didLaunchApplicationNotification)
-                        self.refreshAlwaysOnGroupsSoon(includeCandidates: needsCandidates)
+                        if self.isShowingPersistentStrip {
+                            self.refreshAlwaysOnGroupsSoon(includeCandidates: needsCandidates)
+                        } else if self.isVisible {
+                            self.refreshVisibleAutoHideGroupsSoon(includeCandidates: needsCandidates)
+                        }
+                    } else if self.isVisible && !self.isShowingPersistentStrip {
+                        self.refreshVisibleAutoHideGroupsSoon(includeCandidates: needsCandidates)
                     }
                 }
             }
@@ -1059,6 +1775,9 @@ final class DockController: ObservableObject {
                 self.prewarmStartedAtByDisplay.removeAll()
                 self.debouncedRefreshWork?.cancel()
                 self.debouncedRefreshWork = nil
+                self.autoHideRefreshWork?.cancel()
+                self.autoHideRefreshWork = nil
+                self.autoHideNeedsCandidatesRefresh = false
                 self.cacheEpoch &+= 1
                 // 常驻态：重新解析目标屏 + 重评全屏 + 原地重排，**不** dismiss 掉常驻模式 ✓
                 if self.isAlwaysOnActive {

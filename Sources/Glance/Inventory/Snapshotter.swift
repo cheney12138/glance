@@ -227,6 +227,13 @@ final class Snapshotter: ObservableObject {
                 let byID = Dictionary(content.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { a, _ in a })
                 for w in batch {
                     if Task.isCancelled { break }
+                    // 后台 TTL 保温批次进行途中若用户唤起了面板，立即跳过已有旧图的窗口，把 WindowServer 合成带宽全让给首帧 ✓
+                    if !onlyMissing {
+                        let yieldToStage = await MainActor.run {
+                            PanelStageProbe.isVisible() && self.cache[w.wid] != nil
+                        }
+                        if yieldToStage { continue }
+                    }
                     guard let scWindow = byID[w.wid] else {
                         missing.append(w)
                         await self.failedOnce.noteOnce(w.wid, "[T5] \(w.ownerName) wid=\(w.wid) 不在 SCShareableContent 清单里,待回填")

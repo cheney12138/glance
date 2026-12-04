@@ -65,7 +65,9 @@ extension PanelController {
         guard next.count != groups.count || after != before else { return } // zoom/fullscreen:没摘,不必走这一趟
         trace("[T12] 本地先摘: \(groups.count) 个 App / \(before) 窗 → "
               + "\(next.count) 个 App / \(after) 窗")
-        applyRefreshed(next, keepPID: nil, keepWin: winIndex, resizeWindow: resizeWindow)
+        // 乐观摘除直接落本地列表，不走 `applyRefreshed`（跳过主线程同步 `reconcileMinimizedMarks` AX IPC、
+        // 冗余 MRU 重排与强制重拍；真实系统对账交给 0.18s 后的异步 `refreshAfterAction` ✓）
+        applyList(next, keepPID: nil, keepWin: winIndex, forceReshoot: false, resizeWindow: resizeWindow)
     }
 
     private func trafficOp(_ wid: CGWindowID, _ op: DestructiveOp) {
@@ -111,35 +113,31 @@ extension PanelController {
             guard g.windows.indices.contains(winIndex) else { return }
             let w = g.windows[winIndex]
             glog("[T12] 关闭窗口: \(g.appName) — \(w.title)")
-            WindowFocuser.close(window: w)
+            // 先记账并当帧乐观更新 UI，再把 AX 关闭派到后台 `.userInteractive` 队列，按下 ⌘W 0ms 响应 ✓
+            // （若目标 App 弹「是否保存」拒绝关闭，`verifyPurged` 0.9s 后照常复核放回）
             purgedWIDs.insert(w.wid) // 先记后摘:复核之前不许它"诈尸"回来
+            optimisticRemoval(op, in: g, resizeWindow: false)
+            WindowFocuser.close(window: w)
             verifyPurged(wid: w.wid, name: g.appName, group: g)
-            optimisticRemoval(op, in: g)
             refreshAfterAction()
-            // ★★ 2026-10-27(用户:「cmd w 关掉最后一个窗口, 对有的 app 来说也算退出,
-            //    那个(收窄)动效就没覆盖」):
-            //   `optimisticRemoval(.close)` 里组空了**故意不摘**(= 无窗 App 占位),
-            //   判据 `isTerminated == false` —— 但"关末窗就退出"的 App 此刻**还在收尾**,
-            //   于是留下占位、环不收窄;等重枚举真摘它时走的又是 `applyRefreshed`
-            //   (`resizeWindow: true`)**不是** ⌘Q 那条"窗框不动 + SwiftUI 宽度动画"✗
-            //   ⇒ 末窗关闭后补一次退出判定:进程真没了 ⇒ 按 `.quit` 补**同一段**收窄 ✓
+            // ★★ 2026-10-27 / 2026-12-04:
+            //   末窗关闭后若进程随之退出，优先由 `NSWorkspace.didTerminateApplicationNotification`
+            //   → `handleObservedAppTermination(pid:)` 0ms 即时触发与 ⌘Q 同款的平滑收窄；
+            //   `probeQuit` 保留为兜底轮询，防止极端情况下系统通知晚到/漏发 ✓
             if g.windows.count <= 1, g.pid != ProcessInfo.processInfo.processIdentifier {
                 let generation = beginGeneration
                 let pid = g.pid, name = g.appName
-                // ★★ 2026-10-28(用户:「cmd w 关闭窗口之后, app 迟钝个 0.5s 再进动效」):
-                //   上一版只探**一次**(0.15s)—— 目标 App 收尾常常比 150ms 长,
-                //   那一次没探到就再没人管 ⇒ 等 0.9s 那次复核/重枚举才摘 ⇒ 读起来是迟钝 ✗
-                //   ⇒ 每 80ms 探一次、最多 1.5s;**一探到就立刻**走 ⌘Q 那条收窄 ✓
                 func probeQuit(_ attempt: Int) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                         guard let self, self.beginGeneration == generation, self.isVisible else { return }
+                        guard !self.quitPIDs.contains(pid) else { return }
                         let dead = (NSRunningApplication(processIdentifier: pid)?.isTerminated ?? true)
                         if dead {
                             guard let live = self.groups.first(where: { $0.pid == pid }) else { return }
-                            glog("[T12] 末窗关闭后进程已退出(⌘W = 退出): \(name) → 按退出收窄(第 \(attempt) 次探测, \(attempt * 80)ms)")
+                            glog("[T12] 末窗关闭后进程已退出(⌘W = 退出兜底): \(name) → 按退出收窄(第 \(attempt) 次探测, \(attempt * 80)ms)")
                             self.quitPIDs.insert(pid)
                             self.optimisticRemoval(.quit, in: live, resizeWindow: false)
-                            self.refreshAfterAction()
+                            self.refreshAfterAction(delay: 0.22)
                         } else if attempt < 18 {          // ≈1.5s
                             probeQuit(attempt + 1)
                         }
@@ -351,17 +349,30 @@ extension PanelController {
         probe(at: 0.45, attempt: 1)
     }
 
+    /// 面板可见期间收到系统 `didTerminateApplicationNotification`：
+    /// 例如 ⌘W 关掉最后一个窗口触发 App 退出，0ms 立即走与 ⌘Q 同款的平滑收窄，不再干等 80ms 轮询 ✓
+    func handleObservedAppTermination(pid: pid_t) {
+        guard isVisible, !quitPIDs.contains(pid) else { return }
+        guard let live = groups.first(where: { $0.pid == pid }) else { return }
+        glog("[T12] 系统退出通知 ⇒ 0ms 平滑收窄: \(live.appName)(pid=\(pid))")
+        quitPIDs.insert(pid)
+        optimisticRemoval(.quit, in: live, resizeWindow: false)
+        refreshAfterAction(delay: 0.22)
+    }
+
     /// 处决后的就地刷新:重枚举 + **尽量保住原来的选中**(按 pid 认 App,窗位夹紧)。
     ///
     /// 为什么要延迟一下:AX 的关闭/最小化是**异步生效**的,立刻枚举会把刚处决的那扇窗
     /// 又枚举回来(于是它在面板里"诈尸"一下再消失)。
-    private func refreshAfterAction() {
+    private func refreshAfterAction(delay: TimeInterval = 0.18) {
         guard let screen = contextScreen else { return }
         let generation = beginGeneration
         let keepPID = groups.indices.contains(appIndex) ? groups[appIndex].pid : nil
         let keepWin = winIndex
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+        refreshAfterActionWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
             guard let self, self.isVisible, self.beginGeneration == generation else { return }
+            self.refreshAfterActionWork = nil
             Task.detached(priority: .userInitiated) {
                 let raw = WindowEnumerator.rawGroups(on: screen)
                 await MainActor.run {
@@ -370,6 +381,8 @@ extension PanelController {
                 }
             }
         }
+        refreshAfterActionWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// "已收纳"记号的自愈(每次重枚举后跑一遍,很便宜 ✓):
@@ -753,6 +766,10 @@ extension PanelController {
         }
         // 无窗应用(T15)不是"空列表"——确认 = 激活(App 自己处理开窗与还原)
         if !g.windows.indices.contains(winIndex) {
+            MruEvidence.shared.bump(g.pid, bundleID: g.bundleID)
+            if let screen = contextScreen {
+                ScreenRecency.shared.record(pid: g.pid, bundleID: g.bundleID, on: screen)
+            }
             dismiss(reason: "确认(无窗应用)")                       // ★ 先收面板 ✓
             WindowFocuser.focusWindowlessApp(pid: g.pid, contextScreen: contextScreen)
             return
@@ -761,6 +778,10 @@ extension PanelController {
         if w.isMinimized && optimisticMinimizedWIDs.contains(w.wid) {
             dismiss(reason: "确认(刚被缩小收纳的单窗 ⇒ 本局不唤醒)")
             return
+        }
+        MruEvidence.shared.bump(g.pid, bundleID: g.bundleID)
+        if let screen = contextScreen {
+            ScreenRecency.shared.record(pid: g.pid, bundleID: g.bundleID, on: screen)
         }
         dismiss(reason: "确认")                                     // ★ 先收面板 ✓
         WindowFocuser.focus(window: w)

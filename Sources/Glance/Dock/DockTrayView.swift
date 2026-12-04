@@ -5,7 +5,9 @@ import SwiftUI
 /// Dock 窗口预览托盘视图（严格遵循全局 `WindowLayout.current`：`.row` 卡片行 / `.rail` 芯片轨道）。
 struct DockTrayView: View {
     @ObservedObject var controller: DockController
-    @ObservedObject var snapshotter: Snapshotter
+    /// 不在根视图直接 `@ObservedObject` 订阅 `Snapshotter`：避免后台任意缩略图落账
+    /// 在芯片叠卡展开动画期间触发整个 `DockTrayView` 与 `DockSideChipStack` 重算 ✓
+    let snapshotter: Snapshotter
 
     private var m: DockMetrics { controller.metrics }
 
@@ -87,13 +89,14 @@ struct DockTrayView: View {
                         DockThumbCard(
                             window: window,
                             bundleID: group?.bundleID,
-                            image: window.isMinimized ? nil : snapshotter.cache[window.wid],
+                            snapshotter: snapshotter,
                             liveBox: LivePreviewPool.shared.box(for: window.wid),
                             screenScale: controller.screenScale,
                             box: box,
                             metrics: m,
                             selected: index == selIndex,
-                            showsChip: true
+                            showsChip: true,
+                            sessionToken: controller.glassEpoch
                         )
                         .onHover { inside in
                             if inside {
@@ -136,14 +139,15 @@ struct DockTrayView: View {
                             DockThumbCard(
                                 window: window,
                                 bundleID: group?.bundleID,
-                                image: window.isMinimized ? nil : snapshotter.cache[window.wid],
+                                snapshotter: snapshotter,
                                 liveBox: LivePreviewPool.shared.box(for: window.wid),
                                 screenScale: controller.screenScale,
                                 box: box,
                                 metrics: m,
                                 selected: index == selIndex,
                                 showsChip: true,
-                                chipWidthOverride: m.sideChipWidth(forMaxCardWidth: box.width)
+                                chipWidthOverride: m.sideChipWidth(forMaxCardWidth: box.width),
+                                sessionToken: controller.glassEpoch
                             )
                             .onHover { inside in
                                 if inside {
@@ -175,13 +179,14 @@ struct DockTrayView: View {
             DockThumbCard(
                 window: selectedWindow,
                 bundleID: group?.bundleID,
-                image: selectedWindow.isMinimized ? nil : snapshotter.cache[selectedWindow.wid],
+                snapshotter: snapshotter,
                 liveBox: LivePreviewPool.shared.box(for: selectedWindow.wid),
                 screenScale: controller.screenScale,
                 box: selectedBox,
                 metrics: m,
                 selected: true,
-                showsChip: false
+                showsChip: false,
+                sessionToken: controller.glassEpoch
             )
             .frame(width: slotW, height: slotH, alignment: .center)
             .contentShape(Rectangle())
@@ -218,13 +223,14 @@ struct DockTrayView: View {
             DockThumbCard(
                 window: selectedWindow,
                 bundleID: group?.bundleID,
-                image: selectedWindow.isMinimized ? nil : snapshotter.cache[selectedWindow.wid],
+                snapshotter: snapshotter,
                 liveBox: LivePreviewPool.shared.box(for: selectedWindow.wid),
                 screenScale: controller.screenScale,
                 box: selectedBox,
                 metrics: m,
                 selected: true,
-                showsChip: false
+                showsChip: false,
+                sessionToken: controller.glassEpoch
             )
             .frame(width: geom.columnWidth, height: geom.slotHeight, alignment: .bottom)
             .contentShape(Rectangle())
@@ -254,7 +260,7 @@ struct DockTrayView: View {
 private struct DockThumbCard: View {
     let window: WindowRecord
     let bundleID: String?
-    let image: NSImage?
+    @ObservedObject var snapshotter: Snapshotter
     @ObservedObject var liveBox: LiveFrameBox
     let screenScale: CGFloat
     let box: CGSize
@@ -263,8 +269,14 @@ private struct DockThumbCard: View {
     let showsChip: Bool
     /// 侧边程序坞单窗芯片与多窗叠卡芯片共用同一自适应宽度；底部模式传 nil 维持与卡片等宽。
     var chipWidthOverride: CGFloat? = nil
+    var sessionToken: Int = 0
 
     @State private var hovered = false
+    @State private var morphBlur = CardMorphBlurState()
+
+    private var image: NSImage? {
+        window.isMinimized ? nil : snapshotter.cache[window.wid]
+    }
 
     private var isActive: Bool { selected || hovered }
 
@@ -322,6 +334,7 @@ private struct DockThumbCard: View {
         .opacity(isActive ? 1.0 : 0.86)
         .saturation(window.isMinimized ? 0 : (isActive ? 1.0 : 0.90))
         .brightness(window.isMinimized ? -0.05 : 0)
+        .cardMorphBlur(morphBlur)
         .frame(width: box.width, height: box.height)
         .clipped()
         .overlay(alignment: .topTrailing) {
@@ -359,6 +372,7 @@ private struct DockThumbCard: View {
         }
         .scaleEffect(isActive ? 1.02 : 0.98, anchor: .bottom)
         .animation(MotionPolicy.animation(.easeOut(duration: 0.14)), value: isActive)
+        .cardSizeMorph(box: box, wid: window.wid, sessionToken: sessionToken, anchor: .bottom, blurState: $morphBlur)
     }
 
     private var chipView: some View {
@@ -440,9 +454,10 @@ private struct DockChipRail: View {
     }
 
     var body: some View {
+        let smallIcon = windows.first.map { IconProvider.art(for: $0.pid, bundleID: bundleID).smallImage }
         let content = VStack(spacing: metrics.chipRailGap) {
             ForEach(Array(windows.enumerated()), id: \.element.wid) { index, window in
-                railChip(window: window, index: index)
+                railChip(window: window, index: index, smallIcon: smallIcon)
             }
         }
         .frame(width: laneWidth)
@@ -487,7 +502,7 @@ private struct DockChipRail: View {
         }
     }
 
-    private func railChip(window: WindowRecord, index: Int) -> some View {
+    private func railChip(window: WindowRecord, index: Int, smallIcon: NSImage?) -> some View {
         let span = CGFloat(selectedIndex - selFrom)
         let p: CGFloat = span == 0 ? 1 : min(max((selF - CGFloat(selFrom)) / span, 0), 1)
         let em: CGFloat = index == selectedIndex ? p
@@ -496,6 +511,7 @@ private struct DockChipRail: View {
         return DockRailChipView(
             window: window,
             bundleID: bundleID,
+            smallIcon: smallIcon ?? IconProvider.art(for: window.pid, bundleID: bundleID).smallImage,
             width: laneWidth,
             metrics: metrics,
             em: em
@@ -521,9 +537,16 @@ private struct DockChipRail: View {
 }
 
 /// 芯片轨道单枚胶囊芯片视图（供 `DockChipRail` 与 `DockSideChipStack` 共用）。
+///
+/// 性能纪律（2026-12-04 侧边叠卡展开掉帧修复）：
+/// - 阴影严格挂在底层纯色 `Capsule` 上（走 CoreAnimation 硬件 `shadowPath` 快路），绝不挂在整棵
+///   `HStack + Image + Text + overlay` 复合子树上做每帧离屏光栅化模糊，且不逐帧改 `shadowRadius/y`；
+/// - 单层 `Text` + 单层 `Circle` + 固定视图结构（无 `if collapse > 0.001` 动画期增删节点），
+///   由外层一次性查好 `smallIcon` 透传，避免 5~10 枚芯片重复查表。
 private struct DockRailChipView: View {
     let window: WindowRecord
     let bundleID: String?
+    let smallIcon: NSImage
     let width: CGFloat
     let metrics: DockMetrics
     let em: CGFloat
@@ -538,80 +561,63 @@ private struct DockRailChipView: View {
             WindowTitle.display(raw: window.title, bundleID: bundleID),
             limit: metrics.titleCharLimit
         )
+        let isOn = em >= 0.5
         let collapse = stackDepth != nil ? min(max(stackCollapse, 0), 1) : 0
         let depth = stackDepth ?? 0
         let showMinimizedDash = window.isMinimized && (depth == 0 || collapse < 0.85)
-        let shadowColor: Color = stackDepth != nil && collapse > 0.01
-            ? PanelColors.chipStackShadow(depth: depth).opacity(collapse)
-            : .black.opacity(0.10 + 0.05 * em)
-        let shadowRadius: CGFloat = stackDepth != nil && collapse > 0.01
-            ? (depth == 0 ? 4.0 : (depth == 1 ? 2.5 : 4.0))
-            : (3 + 2 * em)
-        let shadowY: CGFloat = stackDepth != nil && collapse > 0.01
-            ? (depth == 0 ? 2.0 : (depth == 1 ? 1.5 : 2.0))
-            : (1 + 1 * em)
+        let baseShadowColor: Color = isOn
+            ? .black.opacity(0.14)
+            : .black.opacity(0.08)
 
         HStack(spacing: 6) {
-            Image(nsImage: IconProvider.art(for: window.pid, bundleID: bundleID).smallImage)
+            Image(nsImage: smallIcon)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(width: metrics.chipIcon, height: metrics.chipIcon)
                 .clipShape(RoundedRectangle(cornerRadius: metrics.chipIcon * 0.30, style: .continuous))
-                .saturation(window.isMinimized ? 0 : (0.65 + 0.35 * em))
-                .opacity(window.isMinimized ? (0.46 + 0.14 * em) : (0.86 + 0.14 * em))
+                .saturation(window.isMinimized ? 0 : (isOn ? 1.0 : 0.68))
+                .opacity(window.isMinimized ? (isOn ? 0.60 : 0.46) : (isOn ? 1.0 : 0.86))
 
-            // 两层文字按 `em` 交叉淡，平滑过渡前景色
-            ZStack(alignment: .leading) {
-                Text(title)
-                    .foregroundStyle(PanelColors.chipFgOff)
-                    .opacity(1 - em)
-                Text(title)
-                    .foregroundStyle(PanelColors.chipFgOn)
-                    .opacity(em)
-            }
-            .font(.system(size: metrics.titleSize, weight: .regular))
-            .opacity(window.isMinimized ? (0.66 + 0.24 * em) : 1)
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(title)
+                .font(.system(size: metrics.titleSize, weight: .regular))
+                .foregroundStyle(isOn ? PanelColors.chipFgOn : PanelColors.chipFgOff)
+                .opacity(window.isMinimized ? (isOn ? 0.90 : 0.66) : 1)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             if window.isMinimized {
                 Image(systemName: "minus.circle")
                     .font(.system(size: max(metrics.titleSize - 2, 9.5), weight: .medium))
-                    .foregroundStyle(PanelColors.tlMin.opacity(0.75 + 0.20 * em))
+                    .foregroundStyle(PanelColors.tlMin.opacity(isOn ? 0.95 : 0.75))
             }
 
-            ZStack {
-                Circle()
-                    .strokeBorder(PanelColors.chipDotOff, lineWidth: PanelMetrics.hairline)
-                    .opacity(1 - em)
-                Circle()
-                    .fill(PanelColors.chipDotOn)
-                    .opacity(em)
-            }
-            .frame(width: metrics.chipDot, height: metrics.chipDot)
+            Circle()
+                .fill(isOn ? PanelColors.chipDotOn : Color.clear)
+                .overlay(
+                    Circle()
+                        .strokeBorder(isOn ? Color.clear : PanelColors.chipDotOff, lineWidth: PanelMetrics.hairline)
+                )
+                .frame(width: metrics.chipDot, height: metrics.chipDot)
         }
         .opacity(contentOpacity)
         .padding(.leading, 5)
         .padding(.trailing, 8)
         .frame(width: width, height: metrics.chipH, alignment: .center)
-        .background(
+        .background {
             ZStack {
+                // 阴影只挂在纯色几何 Capsule 上，CoreAnimation 直走硬件 shadowPath（零离屏子树模糊）✓
                 Capsule(style: .continuous)
-                    .fill(window.isMinimized ? PanelColors.chipBg.opacity(0.82 + 0.12 * em) : PanelColors.chipBg)
-                if let depth = stackDepth, collapse > 0.001 {
+                    .fill(window.isMinimized ? PanelColors.chipBg.opacity(isOn ? 0.94 : 0.82) : PanelColors.chipBg)
+                    .shadow(color: baseShadowColor, radius: 3.5, y: 1.5)
+                if let depth = stackDepth {
                     Capsule(style: .continuous)
                         .fill(PanelColors.chipStackBg(depth: depth))
                         .opacity(collapse)
                 }
             }
-        )
-        .shadow(
-            color: shadowColor,
-            radius: shadowRadius,
-            y: shadowY
-        )
-        .overlay(
+        }
+        .overlay {
             ZStack {
                 Capsule(style: .continuous)
                     .strokeBorder(
@@ -622,7 +628,7 @@ private struct DockRailChipView: View {
                         )
                     )
                     .opacity(1 - collapse)
-                if let depth = stackDepth, collapse > 0.001 {
+                if let depth = stackDepth {
                     Capsule(style: .continuous)
                         .strokeBorder(
                             PanelColors.chipStackBorder(depth: depth),
@@ -634,7 +640,7 @@ private struct DockRailChipView: View {
                         .opacity(collapse)
                 }
             }
-        )
+        }
     }
 }
 
@@ -654,7 +660,6 @@ private struct DockSideChipStack: View {
     let onTapSelected: () -> Void
 
     @State private var fan: CGFloat = 0
-    @State private var fanAnimGate: Bool = false
     @State private var selFrom: Int = 0
     @State private var selF: CGFloat = 0
     @State private var selAnimGate: Bool = false
@@ -674,29 +679,32 @@ private struct DockSideChipStack: View {
     }
 
     var body: some View {
+        let smallIcon = windows.first.map { IconProvider.art(for: $0.pid, bundleID: bundleID).smallImage }
         let deck = ZStack(alignment: .top) {
             ForEach(Array(windows.enumerated()), id: \.element.wid) { index, window in
-                stackedChip(window: window, index: index)
+                stackedChip(window: window, index: index, smallIcon: smallIcon)
             }
 
-            if !expanded {
-                Color.clear
-                    .frame(width: geom.chipWidth, height: geom.collapsedListHeight)
-                    .contentShape(Rectangle())
-                    .onHover { inside in
-                        if inside {
-                            onExpand()
-                        }
+            // 常驻命中罩层（不走 `if !expanded` 增删视图树），展开瞬间只切 `allowsHitTesting` ✓
+            Color.clear
+                .frame(width: geom.chipWidth, height: geom.collapsedListHeight)
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    if !expanded, inside {
+                        onExpand()
                     }
-                    .onTapGesture {
-                        onTapSelected()
-                    }
-                    .zIndex(Double(windows.count + 2))
-            }
+                }
+                .onTapGesture {
+                    guard !expanded else { return }
+                    onTapSelected()
+                }
+                .allowsHitTesting(!expanded)
+                .zIndex(Double(windows.count + 2))
         }
+        // 高度恒定在展开目标高度（外层托盘 `NSPanel` 已预分配），展开瞬间零布局重算 ✓
         .frame(
             width: geom.chipWidth,
-            height: needsScroll ? naturalListHeight : geom.listHeight,
+            height: needsScroll ? naturalListHeight : geom.expandedListHeight,
             alignment: .top
         )
 
@@ -706,7 +714,7 @@ private struct DockSideChipStack: View {
                     deck
                 }
                 .scrollDisabled(!expanded)
-                .frame(width: geom.chipWidth, height: geom.listHeight, alignment: .top)
+                .frame(width: geom.chipWidth, height: geom.expandedListHeight, alignment: .top)
             } else {
                 deck
             }
@@ -715,7 +723,6 @@ private struct DockSideChipStack: View {
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) {
-                fanAnimGate = false
                 fan = expanded ? 1 : 0
                 selAnimGate = false
                 selFrom = selectedIndex
@@ -724,15 +731,9 @@ private struct DockSideChipStack: View {
         }
         .onChange(of: expanded) { _, nowExpanded in
             if nowExpanded {
-                // 等一拍让托盘 NSPanel 先撑开下方透明空间，再驱动参数 `fan: 0 → 1` 逐枚滑出
-                DispatchQueue.main.async {
-                    guard expanded else { return }
-                    fanAnimGate = true
-                    fan = 1
-                    DispatchQueue.main.async { fanAnimGate = false }
-                }
+                // 托盘 `NSPanel` 已按展开高度预分配，第 0 帧直接起跑弹簧（零 `async` 延迟、零二次重绘）✓
+                fan = 1
             } else {
-                fanAnimGate = false
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) {
@@ -749,7 +750,6 @@ private struct DockSideChipStack: View {
             }
         }
         .onChange(of: bundleID) { _, _ in
-            fanAnimGate = false
             selAnimGate = false
             var t = Transaction()
             t.disablesAnimations = true
@@ -761,7 +761,7 @@ private struct DockSideChipStack: View {
         }
     }
 
-    private func stackedChip(window: WindowRecord, index: Int) -> some View {
+    private func stackedChip(window: WindowRecord, index: Int, smallIcon: NSImage?) -> some View {
         let rank = stackRank(for: index)
         let clampedRank = min(rank, geom.peekLayers)
 
@@ -785,7 +785,6 @@ private struct DockSideChipStack: View {
         let scaleY = collapsedScaleY + (expandedScale - collapsedScaleY) * fan
 
         // 可见的 3 层叠卡（rank 0/1/2）收起态一律保持 1.0 不透明，避免低 alpha 透底重影与浅壁纸发灰倒置；
-        // 深度层级改由 `PanelColors.chipStackBg/Border/Shadow(depth:)` 实色阶与层间接触阴影表达。
         // 第 4 枚起（rank >= 3）在收起态完全隐藏，展开时随 `fan: 0 → 1` 淡入。
         let collapsedOpacity: CGFloat = rank <= geom.peekLayers ? 1.0 : 0.0
         let opacity = collapsedOpacity + (1.0 - collapsedOpacity) * fan
@@ -795,13 +794,14 @@ private struct DockSideChipStack: View {
 
         // 轻微错峰弹簧（顶层响应略快、后层顺次跟进），复刻 macOS 通知叠卡展开的流动感
         let fanSpring = MotionPolicy.animation(
-            .spring(response: 0.30 + Double(min(rank, 5)) * 0.028, dampingFraction: 0.84)
+            .spring(response: 0.28 + Double(min(rank, 5)) * 0.024, dampingFraction: 0.86)
         )
-        let selSpring = MotionPolicy.animation(.spring(response: 0.30, dampingFraction: 1.0))
+        let selSpring = MotionPolicy.animation(.spring(response: 0.28, dampingFraction: 1.0))
 
         return DockRailChipView(
             window: window,
             bundleID: bundleID,
+            smallIcon: smallIcon ?? IconProvider.art(for: window.pid, bundleID: bundleID).smallImage,
             width: geom.chipWidth,
             metrics: metrics,
             em: em,
@@ -809,10 +809,7 @@ private struct DockSideChipStack: View {
             stackDepth: clampedRank,
             stackCollapse: 1 - fan
         )
-        // 命中层必须挂在 `.scaleEffect` / `.offset` **之前**（2026-11-25 修）：`offset` 只平移绘制与
-        // 命中层的合成结果，挂在其后的 `.contentShape` / `.onHover` / `.onTapGesture` 会退化成
-        // 在 ZStack 顶部 y=0 那一条未偏移的布局框上判定 —— 滑到下方的第 2/3/4 枚芯片
-        // 视觉位置与命中位置错位，hover 与点击全部落空。
+        // 命中层必须挂在 `.scaleEffect` / `.offset` **之前**（2026-11-25 修）
         .contentShape(Rectangle())
         .onHover { inside in
             if expanded, inside {
@@ -829,7 +826,12 @@ private struct DockSideChipStack: View {
         .offset(y: offsetY)
         .opacity(opacity)
         .zIndex(Double(windows.count - rank))
-        .animation(fanAnimGate ? fanSpring : nil, value: fan)
+        .animation(fanSpring, value: fan)
         .animation(selAnimGate ? selSpring : nil, value: selF)
+        .transaction { tx in
+            if tx.disablesAnimations {
+                tx.animation = nil
+            }
+        }
     }
 }

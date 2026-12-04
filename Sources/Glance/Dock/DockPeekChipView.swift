@@ -12,11 +12,11 @@ import SwiftUI
 /// - 收回后若仍有待处理提醒，仅在屏边留一条极细静态微光边线（不闪烁、鼠标穿透），激活应用后自动淡出。
 @MainActor
 final class DockPeekChipController {
-    private static let peekAutoDismissSeconds: TimeInterval = 2.6
+    private static let peekAutoDismissSeconds: TimeInterval = 2.4
     private static let hoverLeaveDismissSeconds: TimeInterval = 0.55
-    /// 足够容纳 2 圈柔光涟漪（约 1.6× 图标）与 8pt 内探位移的透明画布呼吸区，绝不裁切光晕与阴影
-    private static let canvasPad: CGFloat = 46
-    private static let edgeGap: CGFloat = 10
+    /// 足够容纳 2 圈柔光涟漪（约 1.56× 图标）与弹跳位移的透明画布呼吸区，绝不裁切光晕与阴影
+    private static let canvasPad: CGFloat = 48
+    private static let edgeGap: CGFloat = 8
 
     var onActivateApp: ((_ bundleID: String, _ pid: pid_t?) -> Void)?
     var onDismissAttention: ((_ bundleID: String) -> Void)?
@@ -26,15 +26,18 @@ final class DockPeekChipController {
     private var peekHostingView: ClickThroughHostingView<DockPeekIconView>?
     private var peekModel = DockPeekIconModel()
     private var peekDismissWork: DispatchWorkItem?
-    private var peekHideFinalizeWork: DispatchWorkItem?
+    private var peekAnimTimer: Timer?
     private var peekRightClickMonitor: Any?
     private var peekShowGeneration: UInt64 = 0
     private var isPeekHovering = false
     private var peekPosition: DockPosition = .bottom
     private var peekScreen: NSScreen?
     private var peekIconHitRect: CGRect?
+    private var peekTargetIconRect: CGRect?
     /// 当前正在展示或异步取图待展示的探头 bundleID（便于在应用已激活/启动完成时立即收口）。
     private(set) var currentPeekBundleID: String?
+    /// 是否正在执行「唤起 Dock → 回落原槽位」的无缝接力过渡。
+    private(set) var isHandingOff = false
 
     private var beaconPanel: DockFloatingPanel?
     private var beaconModel = DockEdgeBeaconModel()
@@ -43,8 +46,8 @@ final class DockPeekChipController {
     var isPeekVisible: Bool { peekPanel?.isVisible == true && (peekPanel?.alphaValue ?? 0) > 0.01 }
 
     deinit {
+        peekAnimTimer?.invalidate()
         peekDismissWork?.cancel()
-        peekHideFinalizeWork?.cancel()
         if let monitor = peekRightClickMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -55,7 +58,9 @@ final class DockPeekChipController {
     func showPeek(
         bundleID: String,
         kind: DockAttentionKind,
+        startedAt: TimeInterval,
         badgeLabel: String?,
+        slotIconRect: CGRect?,
         position: DockPosition,
         screen: NSScreen
     ) {
@@ -102,6 +107,8 @@ final class DockPeekChipController {
                 artFill: artFill,
                 tintColor: tintColor,
                 kind: kind,
+                startedAt: startedAt,
+                slotIconRect: slotIconRect,
                 position: position,
                 screen: screen
             )
@@ -116,37 +123,83 @@ final class DockPeekChipController {
         artFill: CGFloat,
         tintColor: NSColor?,
         kind: DockAttentionKind,
+        startedAt: TimeInterval,
+        slotIconRect: CGRect?,
         position: DockPosition,
         screen: NSScreen
     ) {
-        let iconSide = min(max(Keys.dockIconSizePt, 46), 60)
+        let iconSide = slotIconRect?.width ?? min(max(Keys.dockIconSizePt, 46), 64)
+        let defaultAmplitude = max(14, iconSide * 0.25)
+        let iconRect = Self.peekBaseIconRect(
+            iconSide: iconSide,
+            slotIconRect: slotIconRect,
+            position: position,
+            screen: screen
+        )
+        let targetFrame = iconRect.insetBy(dx: -Self.canvasPad, dy: -Self.canvasPad)
 
+        let panel = ensurePeekPanel()
+        let isSameActivePeek = panel.isVisible
+            && panel.alphaValue > 0.1
+            && peekModel.bundleID == bundleID
+            && !isHandingOff
+
+        isHandingOff = false
         peekModel.bundleID = bundleID
         peekModel.pid = pid
         peekModel.appName = appName
         peekModel.icon = artImage
         peekModel.iconFill = artFill
         peekModel.tintColor = tintColor
+        let kindChanged = peekModel.kind != kind
         peekModel.kind = kind
+        peekModel.startedAt = startedAt
         peekModel.position = position
         peekModel.iconSide = iconSide
-        peekModel.pulseEpoch &+= 1
+        peekModel.hopAmplitude = defaultAmplitude
+        peekModel.targetHopAmplitude = defaultAmplitude
 
+        if isSameActivePeek {
+            let needsMove = (peekTargetIconRect.map { !Self.rectIsClose($0, iconRect) } ?? true)
+                || peekPosition != position
+                || peekScreen !== screen
+            peekPosition = position
+            peekScreen = screen
+            peekIconHitRect = iconRect
+            peekTargetIconRect = iconRect
+            if kind == .launching {
+                peekDismissWork?.cancel()
+                peekDismissWork = nil
+            } else if kindChanged || (!isPeekHovering && peekDismissWork == nil) {
+                schedulePeekAutoDismiss(after: Self.peekAutoDismissSeconds)
+            }
+            if needsMove {
+                animatePeek(
+                    from: panel.frame,
+                    to: targetFrame,
+                    fromAlpha: panel.alphaValue,
+                    toAlpha: 1,
+                    duration: 0.18,
+                    mode: .reposition
+                )
+            }
+            return
+        }
+
+        peekModel.pulseEpoch &+= 1
         peekPosition = position
         peekScreen = screen
         isPeekHovering = false
         peekDismissWork?.cancel()
-        peekHideFinalizeWork?.cancel()
+        peekDismissWork = nil
 
-        let panel = ensurePeekPanel()
-        let iconRect = Self.peekIconRect(iconSide: iconSide, position: position, screen: screen)
         peekIconHitRect = iconRect
+        peekTargetIconRect = iconRect
 
         peekHostingView?.pad = Self.canvasPad
-        let targetFrame = iconRect.insetBy(dx: -Self.canvasPad, dy: -Self.canvasPad)
         let offFrame = Self.peekOffScreenFrame(onScreenFrame: targetFrame, iconSide: iconSide, position: position)
 
-        let alreadyVisible = panel.isVisible && panel.alphaValue > 0.1
+        let alreadyVisible = panel.isVisible && panel.alphaValue > 0.05
         if !alreadyVisible {
             panel.setFrame(offFrame, display: false)
             panel.alphaValue = 0
@@ -161,27 +214,33 @@ final class DockPeekChipController {
         panel.orderFrontRegardless()
         installRightClickMonitor()
 
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = alreadyVisible ? 0.18 : 0.24
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-            panel.animator().setFrame(targetFrame, display: true)
-            panel.animator().alphaValue = 1
-        }
+        animatePeek(
+            from: panel.frame,
+            to: targetFrame,
+            fromAlpha: panel.alphaValue,
+            toAlpha: 1,
+            duration: alreadyVisible ? 0.20 : 0.26,
+            mode: .enter
+        )
 
-        schedulePeekAutoDismiss(after: Self.peekAutoDismissSeconds)
+        if kind == .attention {
+            schedulePeekAutoDismiss(after: Self.peekAutoDismissSeconds)
+        }
     }
 
     func hidePeek(animated: Bool = true) {
         peekShowGeneration &+= 1
         currentPeekBundleID = nil
+        isHandingOff = false
         peekDismissWork?.cancel()
         peekDismissWork = nil
-        peekHideFinalizeWork?.cancel()
-        peekHideFinalizeWork = nil
+        stopPeekAnimation()
         removeRightClickMonitor()
         isPeekHovering = false
 
         guard let panel = peekPanel, panel.isVisible else {
+            peekIconHitRect = nil
+            peekTargetIconRect = nil
             clearPeekModelPayload()
             return
         }
@@ -191,30 +250,99 @@ final class DockPeekChipController {
             panel.alphaValue = 0
             panel.orderOut(nil)
             peekIconHitRect = nil
+            peekTargetIconRect = nil
             clearPeekModelPayload()
             return
         }
 
-        let iconRect = Self.peekIconRect(iconSide: peekModel.iconSide, position: peekPosition, screen: screen)
+        let iconRect = peekTargetIconRect ?? Self.peekBaseIconRect(
+            iconSide: peekModel.iconSide,
+            slotIconRect: nil,
+            position: peekPosition,
+            screen: screen
+        )
         let onFrame = iconRect.insetBy(dx: -Self.canvasPad, dy: -Self.canvasPad)
         let offFrame = Self.peekOffScreenFrame(onScreenFrame: onFrame, iconSide: peekModel.iconSide, position: peekPosition)
 
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.20
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().setFrame(offFrame, display: true)
-            panel.animator().alphaValue = 0
-        }
-
-        let finalize = DispatchWorkItem { [weak self] in
-            guard let self, let panel = self.peekPanel, panel.alphaValue <= 0.02 else { return }
+        animatePeek(
+            from: panel.frame,
+            to: offFrame,
+            fromAlpha: panel.alphaValue,
+            toAlpha: 0,
+            duration: 0.20,
+            mode: .exit
+        ) { [weak self] in
+            guard let self, let panel = self.peekPanel else { return }
+            panel.alphaValue = 0
             panel.orderOut(nil)
             self.peekIconHitRect = nil
+            self.peekTargetIconRect = nil
             self.clearPeekModelPayload()
             self.onPeekDidHide?()
         }
-        peekHideFinalizeWork = finalize
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: finalize)
+    }
+
+    /// 用户贴边唤起 Dock 时，让正在弹跳的探头在 `duration` 内平滑回落到它在 Dock 条带内的精确槽位 `targetIconRect`，
+    /// 到位瞬间无缝交接给条带内的真实 `DockRunningIconCell`（消除硬切消失与位置跳变）。
+    func handoffIntoDockSlot(
+        targetIconRect: CGRect,
+        inStripHopAmplitude: CGFloat,
+        duration: TimeInterval = 0.20,
+        onCompleted: @escaping () -> Void
+    ) {
+        peekShowGeneration &+= 1
+        peekDismissWork?.cancel()
+        peekDismissWork = nil
+        stopPeekAnimation()
+        removeRightClickMonitor()
+        isPeekHovering = false
+        currentPeekBundleID = nil
+        peekIconHitRect = nil
+        peekTargetIconRect = nil
+
+        guard let panel = peekPanel, panel.isVisible, panel.alphaValue > 0.01 else {
+            isHandingOff = false
+            hidePeek(animated: false)
+            onCompleted()
+            return
+        }
+
+        isHandingOff = true
+        panel.ignoresMouseEvents = true
+        peekModel.targetHopAmplitude = inStripHopAmplitude
+
+        let startHop = peekModel.hopAmplitude
+        let startSide = peekModel.iconSide
+        let targetSide = targetIconRect.width
+        let startFrame = panel.frame
+        let targetFrame = targetIconRect.insetBy(dx: -Self.canvasPad, dy: -Self.canvasPad)
+
+        animatePeek(
+            from: startFrame,
+            to: targetFrame,
+            fromAlpha: 1,
+            toAlpha: 1,
+            duration: max(duration, 0.01),
+            mode: .handoff(
+                startHopAmplitude: startHop,
+                targetHopAmplitude: inStripHopAmplitude,
+                startIconSide: startSide,
+                targetIconSide: targetSide
+            )
+        ) { [weak self] in
+            guard let self else {
+                onCompleted()
+                return
+            }
+            self.isHandingOff = false
+            onCompleted()
+            if let panel = self.peekPanel {
+                panel.alphaValue = 0
+                panel.orderOut(nil)
+            }
+            self.clearPeekModelPayload()
+            CATransaction.flush()
+        }
     }
 
     /// 探头完全退场后立即清空模型载荷并刷新离屏缓冲，杜绝下次复用时残影出旧应用图标。
@@ -234,6 +362,7 @@ final class DockPeekChipController {
     func syncBeacon(
         shouldShow: Bool,
         accentBundleID: String?,
+        slotIconRect: CGRect? = nil,
         position: DockPosition,
         screen: NSScreen?
     ) {
@@ -260,7 +389,7 @@ final class DockPeekChipController {
         beaconModel.tintColor = tint
 
         let panel = ensureBeaconPanel()
-        let frame = Self.beaconFrame(position: position, screen: screen)
+        let frame = Self.beaconFrame(position: position, slotIconRect: slotIconRect, screen: screen)
         panel.setFrame(frame, display: true)
         panel.ignoresMouseEvents = true
 
@@ -375,7 +504,7 @@ final class DockPeekChipController {
         if hovering {
             peekDismissWork?.cancel()
             peekDismissWork = nil
-        } else {
+        } else if peekModel.kind == .attention {
             schedulePeekAutoDismiss(after: Self.hoverLeaveDismissSeconds)
         }
     }
@@ -383,39 +512,142 @@ final class DockPeekChipController {
     private func schedulePeekAutoDismiss(after seconds: TimeInterval) {
         peekDismissWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.isPeekHovering else { return }
+            guard let self, !self.isPeekHovering, self.peekModel.kind == .attention else { return }
             self.hidePeek(animated: true)
         }
         peekDismissWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
+    // MARK: - 120Hz 帧驱动进出场与接力
+
+    private enum PeekAnimMode {
+        case enter
+        case exit
+        case reposition
+        case handoff(
+            startHopAmplitude: CGFloat,
+            targetHopAmplitude: CGFloat,
+            startIconSide: CGFloat,
+            targetIconSide: CGFloat
+        )
+    }
+
+    private func animatePeek(
+        from startFrame: CGRect,
+        to targetFrame: CGRect,
+        fromAlpha: CGFloat,
+        toAlpha: CGFloat,
+        duration: TimeInterval,
+        mode: PeekAnimMode,
+        completion: (() -> Void)? = nil
+    ) {
+        stopPeekAnimation()
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let safeDuration = max(duration, 0.01)
+
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let panel = self.peekPanel else {
+                    self?.stopPeekAnimation()
+                    return
+                }
+                let elapsed = CFAbsoluteTimeGetCurrent() - startedAt
+                let rawT = min(max(elapsed / safeDuration, 0), 1)
+                let eased: CGFloat
+                let alpha: CGFloat
+
+                switch mode {
+                case .enter:
+                    eased = CGFloat(1.0 - pow(1.0 - rawT, 3.6))
+                    let alphaT = CGFloat(min(1.0, rawT * 2.4))
+                    alpha = fromAlpha + (toAlpha - fromAlpha) * alphaT
+                case .exit:
+                    eased = CGFloat(pow(rawT, 1.65))
+                    alpha = fromAlpha + (toAlpha - fromAlpha) * CGFloat(rawT)
+                case .reposition:
+                    eased = CGFloat(1.0 - pow(1.0 - rawT, 3.2))
+                    alpha = fromAlpha + (toAlpha - fromAlpha) * eased
+                case .handoff(let startHop, let targetHop, let startSide, let targetSide):
+                    eased = CGFloat(1.0 - pow(1.0 - rawT, 3.4))
+                    alpha = 1
+                    self.peekModel.hopAmplitude = startHop + (targetHop - startHop) * eased
+                    self.peekModel.iconSide = startSide + (targetSide - startSide) * eased
+                }
+
+                let frame = CGRect(
+                    x: startFrame.origin.x + (targetFrame.origin.x - startFrame.origin.x) * eased,
+                    y: startFrame.origin.y + (targetFrame.origin.y - startFrame.origin.y) * eased,
+                    width: startFrame.width + (targetFrame.width - startFrame.width) * eased,
+                    height: startFrame.height + (targetFrame.height - startFrame.height) * eased
+                )
+                if abs(panel.frame.width - frame.width) > 0.5 || abs(panel.frame.height - frame.height) > 0.5 {
+                    panel.setFrame(frame, display: false)
+                } else {
+                    panel.setFrameOrigin(frame.origin)
+                }
+                panel.alphaValue = alpha
+
+                if rawT >= 1 {
+                    self.stopPeekAnimation()
+                    completion?()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        peekAnimTimer = timer
+    }
+
+    private func stopPeekAnimation() {
+        peekAnimTimer?.invalidate()
+        peekAnimTimer = nil
+    }
+
     // MARK: - 几何计算
 
-    private static func peekIconRect(
+    private static func rectIsClose(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 0.5) -> Bool {
+        abs(a.minX - b.minX) < tolerance
+            && abs(a.minY - b.minY) < tolerance
+            && abs(a.width - b.width) < tolerance
+            && abs(a.height - b.height) < tolerance
+    }
+
+    private static func peekBaseIconRect(
         iconSide: CGFloat,
+        slotIconRect: CGRect?,
         position: DockPosition,
         screen: NSScreen
     ) -> CGRect {
         let sf = screen.frame
+        let vf = screen.visibleFrame
+        let cornerPad: CGFloat = 12
         switch position {
         case .right:
+            let rawY = slotIconRect?.minY ?? (sf.midY - iconSide / 2)
+            let minY = vf.minY + cornerPad
+            let maxY = max(minY, vf.maxY - cornerPad - iconSide)
             return CGRect(
                 x: (sf.maxX - edgeGap - iconSide).rounded(),
-                y: (sf.midY - iconSide / 2).rounded(),
+                y: min(max(rawY, minY), maxY).rounded(),
                 width: iconSide,
                 height: iconSide
             )
         case .left:
+            let rawY = slotIconRect?.minY ?? (sf.midY - iconSide / 2)
+            let minY = vf.minY + cornerPad
+            let maxY = max(minY, vf.maxY - cornerPad - iconSide)
             return CGRect(
                 x: (sf.minX + edgeGap).rounded(),
-                y: (sf.midY - iconSide / 2).rounded(),
+                y: min(max(rawY, minY), maxY).rounded(),
                 width: iconSide,
                 height: iconSide
             )
         case .bottom:
+            let rawX = slotIconRect?.minX ?? (sf.midX - iconSide / 2)
+            let minX = vf.minX + cornerPad
+            let maxX = max(minX, vf.maxX - cornerPad - iconSide)
             return CGRect(
-                x: (sf.midX - iconSide / 2).rounded(),
+                x: min(max(rawX, minX), maxX).rounded(),
                 y: (sf.minY + edgeGap).rounded(),
                 width: iconSide,
                 height: iconSide
@@ -436,9 +668,15 @@ final class DockPeekChipController {
         }
     }
 
-    private static func beaconFrame(position: DockPosition, screen: NSScreen) -> CGRect {
+    private static func beaconFrame(
+        position: DockPosition,
+        slotIconRect: CGRect?,
+        screen: NSScreen
+    ) -> CGRect {
         let sf = screen.frame
+        let vf = screen.visibleFrame
         let pad: CGFloat = 10
+        let cornerPad: CGFloat = 12
         let thickness: CGFloat = 2.5
         let length: CGFloat = 36
 
@@ -446,26 +684,35 @@ final class DockPeekChipController {
         case .right:
             let w = thickness + pad * 2
             let h = length + pad * 2
+            let rawY = (slotIconRect?.midY ?? sf.midY) - h / 2
+            let minY = vf.minY + cornerPad - pad
+            let maxY = max(minY, vf.maxY - cornerPad + pad - h)
             return CGRect(
                 x: (sf.maxX - thickness - 2 - pad).rounded(),
-                y: (sf.midY - h / 2).rounded(),
+                y: min(max(rawY, minY), maxY).rounded(),
                 width: w,
                 height: h
             )
         case .left:
             let w = thickness + pad * 2
             let h = length + pad * 2
+            let rawY = (slotIconRect?.midY ?? sf.midY) - h / 2
+            let minY = vf.minY + cornerPad - pad
+            let maxY = max(minY, vf.maxY - cornerPad + pad - h)
             return CGRect(
                 x: (sf.minX + 2 - pad).rounded(),
-                y: (sf.midY - h / 2).rounded(),
+                y: min(max(rawY, minY), maxY).rounded(),
                 width: w,
                 height: h
             )
         case .bottom:
             let w = length + pad * 2
             let h = thickness + pad * 2
+            let rawX = (slotIconRect?.midX ?? sf.midX) - w / 2
+            let minX = vf.minX + cornerPad - pad
+            let maxX = max(minX, vf.maxX - cornerPad + pad - w)
             return CGRect(
-                x: (sf.midX - w / 2).rounded(),
+                x: min(max(rawX, minX), maxX).rounded(),
                 y: (sf.minY + 2 - pad).rounded(),
                 width: w,
                 height: h
@@ -490,8 +737,11 @@ private final class DockPeekIconModel: ObservableObject {
     @Published var iconFill: CGFloat = 1.0
     @Published var tintColor: NSColor?
     @Published var kind: DockAttentionKind = .attention
+    @Published var startedAt: TimeInterval = 0
     @Published var position: DockPosition = .bottom
     @Published var iconSide: CGFloat = 54
+    @Published var hopAmplitude: CGFloat = 14
+    var targetHopAmplitude: CGFloat = 14
     @Published var pulseEpoch: Int = 0
 }
 
@@ -501,7 +751,7 @@ private final class DockEdgeBeaconModel: ObservableObject {
     @Published var tintColor: NSColor?
 }
 
-/// 纯净裸图标探头：零外框底壳，仅 App 图标本体 + 两次清脆内探 + 两圈同图标主色清凉柔光涟漪。
+/// 纯净裸图标探头：零外框底壳，仅 App 图标本体 + 120Hz 抛物线弹跳 + 两圈同图标主色清凉柔光涟漪。
 private struct DockPeekIconView: View {
     @ObservedObject var model: DockPeekIconModel
     let canvasPad: CGFloat
@@ -509,13 +759,6 @@ private struct DockPeekIconView: View {
     let onLeftClick: () -> Void
 
     @State private var hovered = false
-    @State private var nudge: CGFloat = 0
-    @State private var breathe = false
-    @State private var ripple1Active = false
-    @State private var ripple1Progress: CGFloat = 0
-    @State private var ripple2Active = false
-    @State private var ripple2Progress: CGFloat = 0
-    @State private var motionGeneration = 0
 
     private var rippleColor: Color {
         Color(nsColor: model.tintColor ?? NSColor(srgbRed: 0.48, green: 0.78, blue: 1.0, alpha: 1))
@@ -525,134 +768,77 @@ private struct DockPeekIconView: View {
         let side = model.iconSide
         let drawSide = side * model.iconFill
         let squircleRadius = side * 0.225
+        let hoverScale: CGFloat = hovered ? 1.06 : 1.0
 
-        let totalShift = nudge + (hovered ? 4.0 : 0)
-        let offsetX: CGFloat = model.position == .left ? totalShift : (model.position == .right ? -totalShift : 0)
-        let offsetY: CGFloat = model.position == .bottom ? -totalShift : 0
-
-        ZStack {
-            // 两圈同图标主色的清凉柔光涟漪（贴合 macOS 图标超椭圆轮廓向外柔和扩散淡出）
-            rippleRing(
-                active: ripple1Active,
-                progress: ripple1Progress,
-                side: side,
-                radius: squircleRadius
+        TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { context in
+            let elapsed = max(0, context.date.timeIntervalSinceReferenceDate - model.startedAt)
+            let sample = DockLaunchMotion.sample(
+                elapsed: elapsed,
+                maxCycles: model.kind == .launching ? nil : 2
             )
-            rippleRing(
-                active: ripple2Active,
-                progress: ripple2Progress,
-                side: side,
-                radius: squircleRadius
-            )
+            let totalShift = CGFloat(sample.hop) * model.hopAmplitude + (hovered ? 4.0 : 0)
+            let offsetX: CGFloat = model.position == .left ? totalShift : (model.position == .right ? -totalShift : 0)
+            let offsetY: CGFloat = model.position == .bottom ? -totalShift : 0
+            let scaleX: CGFloat = (model.position.isVertical ? CGFloat(sample.normalScale) : CGFloat(sample.tangentScale)) * hoverScale
+            let scaleY: CGFloat = (model.position.isVertical ? CGFloat(sample.tangentScale) : CGFloat(sample.normalScale)) * hoverScale
 
-            Image(nsImage: model.icon)
-                .renderingMode(.original)
-                .resizable()
-                .interpolation(.high)
-                .antialiased(true)
-                .aspectRatio(contentMode: .fit)
-                .frame(width: drawSide, height: drawSide)
-                .frame(width: side, height: side)
-                .scaleEffect(model.kind == .launching ? (breathe ? 1.04 : 0.93) : (hovered ? 1.08 : 1.0))
-                .opacity(model.kind == .launching ? (breathe ? 1.0 : 0.82) : 1.0)
-                .shadow(color: Color.black.opacity(0.24), radius: 10, y: 4)
-                .shadow(color: rippleColor.opacity(hovered ? 0.30 : 0.16), radius: 8)
-                .contentShape(RoundedRectangle(cornerRadius: squircleRadius, style: .continuous))
-                .onHover { isOver in
-                    hovered = isOver
-                    onHoverChanged(isOver)
-                }
-                .onTapGesture {
-                    onLeftClick()
-                }
-                .help("\(model.appName)（点击打开 · 右键忽略）")
+            ZStack {
+                rippleRing(
+                    progress: sample.ripple1Progress,
+                    opacity: sample.ripple1Opacity,
+                    side: side,
+                    radius: squircleRadius
+                )
+                rippleRing(
+                    progress: sample.ripple2Progress,
+                    opacity: sample.ripple2Opacity,
+                    side: side,
+                    radius: squircleRadius
+                )
+
+                Image(nsImage: model.icon)
+                    .renderingMode(.original)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: drawSide, height: drawSide)
+                    .frame(width: side, height: side)
+                    .scaleEffect(x: scaleX, y: scaleY)
+                    .shadow(color: Color.black.opacity(0.24), radius: 10, y: 4)
+                    .shadow(color: rippleColor.opacity(hovered ? 0.30 : 0.16), radius: 8)
+                    .contentShape(RoundedRectangle(cornerRadius: squircleRadius, style: .continuous))
+                    .onHover { isOver in
+                        hovered = isOver
+                        onHoverChanged(isOver)
+                    }
+                    .onTapGesture {
+                        onLeftClick()
+                    }
+                    .help("\(model.appName)（点击打开 · 右键忽略）")
+            }
+            .offset(x: offsetX, y: offsetY)
         }
-        .offset(x: offsetX, y: offsetY)
         .padding(canvasPad)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(MotionPolicy.animation(PanelMotion.select), value: hovered)
-        .animation(
-            model.kind == .launching
-                ? .easeInOut(duration: 0.72).repeatForever(autoreverses: true)
-                : .default,
-            value: breathe
-        )
         .focusEffectDisabled(true)
-        .onAppear { triggerMotion() }
-        .onChange(of: model.pulseEpoch) { _, _ in triggerMotion() }
     }
 
     @ViewBuilder
-    private func rippleRing(active: Bool, progress: CGFloat, side: CGFloat, radius: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        shape
-            .strokeBorder(rippleColor.opacity(0.75), lineWidth: max(2.2 - 1.4 * progress, 0.7))
-            .background(
-                shape.fill(rippleColor.opacity(0.14 * Double(1 - progress)))
-            )
-            .frame(width: side, height: side)
-            .scaleEffect(0.96 + 0.54 * progress)
-            .opacity(active ? Double(1 - progress) * 0.90 : 0)
-            .allowsHitTesting(false)
-    }
-
-    private func triggerMotion() {
-        motionGeneration &+= 1
-        let gen = motionGeneration
-        ripple1Active = false
-        ripple1Progress = 0
-        ripple2Active = false
-        ripple2Progress = 0
-
-        if model.kind == .launching {
-            nudge = 0
-            breathe = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                guard motionGeneration == gen else { return }
-                breathe = true
-            }
-            return
-        }
-
-        breathe = false
-        let springUp = MotionPolicy.animation(.spring(response: 0.22, dampingFraction: 0.56))
-        let springDown = MotionPolicy.animation(.spring(response: 0.26, dampingFraction: 0.72))
-
-        // 第 1 下内探 + 第 1 圈涟漪（入场滑出后立刻衔接）
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-            guard motionGeneration == gen else { return }
-            withAnimation(springUp) { nudge = 9.0 }
-            ripple1Active = true
-            ripple1Progress = 0
-            DispatchQueue.main.async {
-                guard motionGeneration == gen else { return }
-                withAnimation(.easeOut(duration: 0.80)) { ripple1Progress = 1 }
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) {
-            guard motionGeneration == gen else { return }
-            withAnimation(springDown) { nudge = 0 }
-        }
-
-        // 第 2 下轻探 + 第 2 圈涟漪
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.62) {
-            guard motionGeneration == gen else { return }
-            withAnimation(springUp) { nudge = 5.5 }
-            ripple2Active = true
-            ripple2Progress = 0
-            DispatchQueue.main.async {
-                guard motionGeneration == gen else { return }
-                withAnimation(.easeOut(duration: 0.85)) { ripple2Progress = 1 }
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.84) {
-            guard motionGeneration == gen else { return }
-            withAnimation(springDown) { nudge = 0 }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) {
-            guard motionGeneration == gen else { return }
-            ripple1Active = false
-            ripple2Active = false
+    private func rippleRing(progress: Double, opacity: Double, side: CGFloat, radius: CGFloat) -> some View {
+        if opacity > 0.005 {
+            let p = CGFloat(min(max(progress, 0), 1))
+            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            shape
+                .strokeBorder(rippleColor.opacity(0.75), lineWidth: max(2.2 - 1.4 * p, 0.7))
+                .background(
+                    shape.fill(rippleColor.opacity(0.14 * Double(1 - p)))
+                )
+                .frame(width: side, height: side)
+                .scaleEffect(0.94 + 0.56 * p)
+                .opacity(opacity * 0.90)
+                .allowsHitTesting(false)
         }
     }
 }

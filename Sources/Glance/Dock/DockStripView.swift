@@ -93,6 +93,7 @@ struct DockStripView: View {
                 let dropY: CGFloat = controller.position == .bottom ? drop : 0
 
                 let bundleID = slot.group.bundleID
+                let isHiddenForHandoff = (bundleID != nil && bundleID == controller.handoffHiddenBundleID)
                 DockRunningIconCell(
                     group: slot.group,
                     position: controller.position,
@@ -122,7 +123,7 @@ struct DockStripView: View {
                 .help(slot.group.appName)
                 .scaleEffect(iconScale)
                 .offset(x: dropX, y: dropY)
-                .opacity(Double(p))
+                .opacity(isHiddenForHandoff ? 0 : Double(p))
             }
 
             axisStack(cells)
@@ -327,63 +328,62 @@ private struct DockRunningIconCell: View {
     /// 与启动环 `PanelView` 对齐的计数点脉冲（选中瞬间弹到 1.35 再回弹）与发牌动效（窗数变更逐个弹出）
     @State private var pop = false
     @State private var dealing = false
-    /// 提醒轻唤期的有限内探偏移（0 → 6pt → 0 → 4.5pt → 0，总共只轻探 2 下，绝不无限跳动）
-    @State private var attentionNudge: CGFloat = 0
-    /// 提醒轻唤期的单次微光涟漪（可见开关 + 0 → 1 扩开进度）
-    @State private var rippleActive = false
-    @State private var rippleProgress: CGFloat = 0
-    /// 启动中柔和呼吸（直到进程就绪或超时自动恢复）
-    @State private var launchBreathe = false
-    @State private var nudgeGeneration = 0
 
     private func popOnce() {
         pop = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { pop = false }
     }
 
-    private func triggerTwoNudges() {
-        nudgeGeneration &+= 1
-        let gen = nudgeGeneration
-        rippleActive = true
-        rippleProgress = 0
-
-        let springUp = MotionPolicy.animation(.spring(response: 0.20, dampingFraction: 0.56))
-        let springDown = MotionPolicy.animation(.spring(response: 0.24, dampingFraction: 0.72))
-
-        withAnimation(springUp) { attentionNudge = 8.0 }
-        DispatchQueue.main.async {
-            guard nudgeGeneration == gen else { return }
-            withAnimation(.easeOut(duration: 0.76)) { rippleProgress = 1 }
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-            guard nudgeGeneration == gen else { return }
-            withAnimation(springDown) { attentionNudge = 0 }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.48) {
-            guard nudgeGeneration == gen else { return }
-            withAnimation(springUp) { attentionNudge = 5.0 }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.70) {
-            guard nudgeGeneration == gen else { return }
-            withAnimation(springDown) { attentionNudge = 0 }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.82) {
-            guard nudgeGeneration == gen else { return }
-            rippleActive = false
-            rippleProgress = 0
-        }
-    }
-
     var body: some View {
         let art = IconProvider.art(for: group.pid, bundleID: group.bundleID)
         let isLaunching = (attention?.kind == .launching)
         let hasAttentionHold = (attention?.kind == .attention)
-        let tintNS = IconTint.color(for: art.image, key: "dock:\(group.pid):\(group.bundleID ?? "")")
+        let isAnimatingAttention = isLaunching || (attention?.kind == .attention && attention?.phase == .pulsing)
+        let tintNS = IconTint.color(for: art.image, key: "dock:\(group.bundleID ?? String(group.pid))")
         let attentionColor = Color(nsColor: tintNS ?? NSColor(srgbRed: 0.50, green: 0.80, blue: 1.0, alpha: 1))
 
+        if isAnimatingAttention {
+            TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { context in
+                let elapsed = max(0, context.date.timeIntervalSinceReferenceDate - (attention?.startedAt ?? 0))
+                let sample = DockLaunchMotion.sample(
+                    elapsed: elapsed,
+                    maxCycles: isLaunching ? nil : 2
+                )
+                renderCell(
+                    sample: sample,
+                    art: art,
+                    attentionColor: attentionColor,
+                    isLaunching: isLaunching,
+                    hasAttentionHold: hasAttentionHold,
+                    isAnimatingAttention: true
+                )
+            }
+        } else {
+            // 空闲/静驻态严禁挂载 `TimelineView`，保持常驻与空闲 Dock 严格 0Hz 开销
+            renderCell(
+                sample: .rest,
+                art: art,
+                attentionColor: attentionColor,
+                isLaunching: false,
+                hasAttentionHold: hasAttentionHold,
+                isAnimatingAttention: false
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func renderCell(
+        sample: DockLaunchMotion.Sample,
+        art: IconProvider.Art,
+        attentionColor: Color,
+        isLaunching: Bool,
+        hasAttentionHold: Bool,
+        isAnimatingAttention: Bool
+    ) -> some View {
         let baseLift: CGFloat = selected ? metrics.iconLift : 0
-        let totalShift = baseLift + (selected ? 0 : attentionNudge)
+        let inStripHop = metrics.icon * 0.18
+        let hopShift = CGFloat(sample.hop) * inStripHop * (selected ? 0.22 : 1.0)
+        let totalShift = baseLift + hopShift
         let liftX: CGFloat = position == .left ? totalShift : (position == .right ? -totalShift : 0)
         let liftY: CGFloat = position == .bottom ? -totalShift : 0
 
@@ -397,10 +397,16 @@ private struct DockRunningIconCell: View {
 
         let drawSide = metrics.icon * art.fill
         let squircleRadius = metrics.icon * 0.225
-        let dynamicScale: CGFloat = selected
+        let scaleX: CGFloat = selected
             ? metrics.iconScale
-            : (isLaunching ? (launchBreathe ? 1.03 : 0.94) : 1.0)
-        let dynamicOpacity: Double = isLaunching ? (launchBreathe ? 1.0 : 0.84) : 1.0
+            : (isAnimatingAttention
+                ? (position.isVertical ? CGFloat(sample.normalScale) : CGFloat(sample.tangentScale))
+                : 1.0)
+        let scaleY: CGFloat = selected
+            ? metrics.iconScale
+            : (isAnimatingAttention
+                ? (position.isVertical ? CGFloat(sample.tangentScale) : CGFloat(sample.normalScale))
+                : 1.0)
 
         Image(nsImage: art.image)
             .renderingMode(.original)
@@ -413,45 +419,56 @@ private struct DockRunningIconCell: View {
             // 否则 `drawSide > metrics.icon` 会把计数点锚点推到舌头滑块外缘！
             .frame(width: metrics.icon, height: metrics.icon)
             .background {
-                let shape = RoundedRectangle(cornerRadius: squircleRadius, style: .continuous)
-                shape
-                    .strokeBorder(attentionColor.opacity(0.78), lineWidth: max(2.0 - 1.2 * rippleProgress, 0.7))
-                    .background(shape.fill(attentionColor.opacity(0.14 * Double(1 - rippleProgress))))
-                    .frame(width: metrics.icon, height: metrics.icon)
-                    .scaleEffect(0.96 + 0.46 * rippleProgress)
-                    .opacity(rippleActive ? Double(1 - rippleProgress) * 0.88 : 0)
-                    .allowsHitTesting(false)
+                if isAnimatingAttention {
+                    ZStack {
+                        stripRippleRing(
+                            progress: sample.ripple1Progress,
+                            opacity: sample.ripple1Opacity,
+                            color: attentionColor,
+                            side: metrics.icon,
+                            radius: squircleRadius
+                        )
+                        stripRippleRing(
+                            progress: sample.ripple2Progress,
+                            opacity: sample.ripple2Opacity,
+                            color: attentionColor,
+                            side: metrics.icon,
+                            radius: squircleRadius
+                        )
+                    }
+                }
             }
             .saturation(glow ? (selected ? 1.12 : 0.94) : 1)
             .brightness(glow ? (selected ? 0.04 : -0.02) : 0)
-            .scaleEffect(dynamicScale)
-            .opacity(dynamicOpacity)
+            .scaleEffect(x: scaleX, y: scaleY)
             .offset(x: liftX, y: liftY)
             .elevation(.icon, active: selected)
             .overlay(alignment: dotAlignment) {
-                windowDots(accentColor: hasAttentionHold ? attentionColor : nil)
+                windowDots(accentColor: (hasAttentionHold || isLaunching) ? attentionColor : nil)
             }
             .contentShape(Rectangle())
             .animation(MotionPolicy.animation(PanelMotion.select), value: selected)
-            .animation(
-                isLaunching ? .easeInOut(duration: 0.75).repeatForever(autoreverses: true) : .default,
-                value: launchBreathe
-            )
-            .onAppear {
-                if isLaunching {
-                    launchBreathe = true
-                } else if attention?.kind == .attention && attention?.phase == .pulsing {
-                    triggerTwoNudges()
-                }
-            }
-            .onChange(of: attention?.pulseToken) { _, _ in
-                if attention?.kind == .attention && attention?.phase == .pulsing {
-                    triggerTwoNudges()
-                }
-            }
-            .onChange(of: isLaunching) { _, launching in
-                launchBreathe = launching
-            }
+    }
+
+    @ViewBuilder
+    private func stripRippleRing(
+        progress: Double,
+        opacity: Double,
+        color: Color,
+        side: CGFloat,
+        radius: CGFloat
+    ) -> some View {
+        if opacity > 0.005 {
+            let p = CGFloat(min(max(progress, 0), 1))
+            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            shape
+                .strokeBorder(color.opacity(0.76), lineWidth: max(2.0 - 1.2 * p, 0.7))
+                .background(shape.fill(color.opacity(0.14 * Double(1 - p))))
+                .frame(width: side, height: side)
+                .scaleEffect(0.94 + 0.48 * p)
+                .opacity(opacity * 0.88)
+                .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder

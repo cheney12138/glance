@@ -238,19 +238,13 @@ enum DebugFlags {
         return p
     }
 
-    /// **触点"主轴"上限**(App 层默认 11.5,见下面的实测)。
-    /// 2026-09-24 用户实报:笔记本打字时**掌心**压到触摸板 ⇒ 误触三指 ✓
-    /// 实测掌心主轴 17–29 ✗、手指 8–10 ✓ ⇒ 14 在中间;掌心误触还多就调小
-    ///     defaults write com.cheney12138.macswitcher debug.tapMaxMajor -float 12
+    /// **触点"主轴"上限**(默认统一取领域层 `TapRound.Policy.standard.maxMajor` = 14)。
+    /// 2026-09-24 笔记本打字掌心误触实测:掌心/掌缘主轴 16.4–29 ✗、正常三指指腹 8–12.5 ✓
+    /// 2026-12-02 回归教训:此前 App 层私自压到 11.5，切进正常三指指腹上限(11.5–12.2)，
+    /// 导致 ~30% 正常三指轻点被静默吞掉（「点了没反应，停半秒补点才出」）✗ ⇒ 恢复领域层唯一真源 14 ✓
     static var tapMaxMajor: Float {
-        // ★★ 2026-10-20:App 层的默认值单独收到 **11.5**(领域层 `Policy.standard` 仍是 14,语料不动)。
-        //   依据 = 今天在用户机器上采到的十次真实三指点按 + 一次误触(日志实证):
-        //     真实:major = 6.8 / 7.4 / 7.7 / 7.7 / 7.8 / 8.9 / 9.3 / 9.8 / 10.6
-        //     误触:major = **12.2**(掌缘搭上,Duration 178ms,其余判据全都合格 ⇒ 只有它挡得住)✗
-        //   ⇒ 11.5 落在"最大真实值 10.6"与"误触 12.2"之间,两边都留余量 ✓
-        //   (领域层那条 14 是"掌心整只压上来"(17–29)的口径,更松;这里要的是"掌缘"这一档 ✓)
         (UserDefaults.standard.object(forKey: Keys.debugTapMaxMajor) as? NSNumber)?.floatValue
-            ?? 11.5
+            ?? TapRound.Policy.standard.maxMajor
     }
 
     static var tapUndoPolicy: TapUndoPolicy {
@@ -316,6 +310,10 @@ enum DebugFlags {
         if tapMinContactSize != TapRound.Policy.standard.minContactSize {
             print("[⚠️ 重型开关] debug.tapMinContactSize = \(tapMinContactSize)(默认 \(TapRound.Policy.standard.minContactSize), 设 0 = 关)—— 点按触点重量下限")
             print("[⚠️ 重型开关]   排查完请复位：defaults delete com.cheney12138.macswitcher \(Keys.debugTapMinContactSize)")
+        }
+        if tapMaxMajor != TapRound.Policy.standard.maxMajor {
+            print("[⚠️ 重型开关] debug.tapMaxMajor = \(tapMaxMajor)(默认 \(TapRound.Policy.standard.maxMajor), 设 0 = 关)—— 点按触点主轴上限")
+            print("[⚠️ 重型开关]   排查完请复位：defaults delete com.cheney12138.macswitcher \(Keys.debugTapMaxMajor)")
         }
         if tapMinDurationMs != 30 {
             print("[⚠️ 重型开关] debug.tapMinDurationMs = \(tapMinDurationMs)ms(默认 30)—— 三/四指点按时长下限")

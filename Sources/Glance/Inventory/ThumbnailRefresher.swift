@@ -285,6 +285,9 @@ final class ThumbnailRefresher {
             }
             let onStage = await MainActor.run(body: { PanelStageProbe.isVisible() })
             if onStage {
+                // 「关面板预拍」本为下一次开局备货；若延迟等待期间用户已重开面板，立即中止让路，
+                // 避免在首帧显影与交互期叠跑全屏枚举 + 19 窗截屏 ✓
+                if reason == "关面板预拍" { return }
                 try? await Task.sleep(nanoseconds: 600_000_000)
             }
             // ★ 先拿便宜指纹(不碰 AX ✓):窗口集合 + 位置尺寸都没变 ⇒ 这一趟没必要跑 ✓
@@ -318,7 +321,9 @@ final class ThumbnailRefresher {
             //   (2026-10-14 病例:原来 maxAge:2 ⇒ "超 2s 全重拍" ⇒ 面板开着期间
             //    每 1.5s 一轮 18 连拍 ✗✗ = 掉帧真凶,帧账铁证 @2-3s×2 max42ms 与
             //    [批次] 18 连发同时刻 ✓)
-            if onStage {
+            let stillOnStage = await MainActor.run(body: { PanelStageProbe.isVisible() })
+            if stillOnStage {
+                if reason == "关面板预拍" { return }
                 await Snapshotter.shared.precapture(windows, onlyMissing: true)
             } else {
                 await Snapshotter.shared.precapture(windows)

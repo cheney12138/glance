@@ -22,13 +22,17 @@ let stdoutIsLineBuffered: Void = {
 /// 这种"晚了多少毫秒"的毛病,没有时间戳就只能靠感觉争论(本仓库的老规矩:先让它可观测,再改)。
 /// 只在事件级/选中级的几行上用;不要撒到所有日志上,否则真正的信号会被淹掉。
 private let glanceLogStart = CFAbsoluteTimeGetCurrent()
+/// 异步写日志的串行后台队列：避免 `debug.trace=1` 下主线程同步 `write()` 撞上 APFS/EDR 文件锁时
+/// 把整帧卡死 30–120ms（2026-12-03 实测：两条纯 `glog` 之间被阻塞 73ms，打出 +122.2ms 长帧）。
+private let glanceLogQueue = DispatchQueue(label: "com.cheney12138.glance.log", qos: .utility)
 
 func glog(_ line: String) {
-    // **打印本身要花主线程**:trace 全开时导航期每次按键会打三五行,而输出端是 Xcode 控制台
-    // (或管道)—— 写一行可能几毫秒。`[工] 键盘换选中` 里剩下的十几毫秒很可能就是它,
-    // 而不是被量的那段代码。这里量一次(前 50 行),把这条账钉下来。
+    let tsMs = (CFAbsoluteTimeGetCurrent() - glanceLogStart) * 1000
     let t0 = traceCostProbe ? CFAbsoluteTimeGetCurrent() : 0
-    print(String(format: "[%7.0fms] %@", (CFAbsoluteTimeGetCurrent() - glanceLogStart) * 1000, line))
+    glanceLogQueue.async {
+        let formatted = String(format: "[%7.0fms] %@\n", tsMs, line)
+        fputs(formatted, stdout)
+    }
     if traceCostProbe { glogCostAccumulate(CFAbsoluteTimeGetCurrent() - t0) }
 }
 

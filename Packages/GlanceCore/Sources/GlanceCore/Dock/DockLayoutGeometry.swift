@@ -51,6 +51,41 @@ public enum DockLayoutGeometry {
         }
     }
 
+    /// 计算 Dock 条带内第 `index` 个图标格的屏幕全局矩形（供边缘单图标探头按真实槽位弹出与唤起 Dock 时平滑归位）。
+    public static func slotIconRect(
+        at index: Int,
+        itemCount: Int,
+        stripContentRect: CGRect,
+        iconSize: CGFloat,
+        rowPadX: CGFloat,
+        rowPadY: CGFloat,
+        pitch: CGFloat,
+        position: DockPosition
+    ) -> CGRect {
+        let clamped = min(max(index, 0), max(itemCount - 1, 0))
+        let offsetFromStart = rowPadX + CGFloat(clamped) * pitch + iconSize / 2
+        switch position {
+        case .left, .right:
+            let centerY = stripContentRect.maxY - offsetFromStart
+            let x = stripContentRect.minX + rowPadY
+            return CGRect(
+                x: x.rounded(),
+                y: (centerY - iconSize / 2).rounded(),
+                width: iconSize,
+                height: iconSize
+            )
+        case .bottom:
+            let centerX = stripContentRect.minX + offsetFromStart
+            let y = stripContentRect.minY + rowPadY
+            return CGRect(
+                x: (centerX - iconSize / 2).rounded(),
+                y: y.rounded(),
+                width: iconSize,
+                height: iconSize
+            )
+        }
+    }
+
     /// 计算托盘玻璃内容矩形（按 bottom→上 / left→右 / right→左 展开，中心对齐 anchorPoint 并夹紧在屏内）
     public static func trayContentRect(
         traySize: CGSize,

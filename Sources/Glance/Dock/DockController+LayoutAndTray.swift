@@ -54,15 +54,22 @@ extension DockController {
               position.isVertical,
               WindowLayout.current == .rail,
               !isSideChipStackExpanded,
-              let appIdx = hoveredAppIndex,
               let group = activeHoveredGroup,
-              group.windows.count > 1,
-              let screen = activeScreen else {
+              group.windows.count > 1 else {
             return
         }
+        // 快路径：侧边多窗托盘已按展开高度预分配 `trayPanel` 与 `trayContentSize`，
+        // 展开瞬间零 `setFrame`、零 `updateTray`、零 `syncLivePreview`，纯 GPU 弹簧滑出 ✓
+        if let expandedRect = expandedSideTrayContentRect {
+            currentTrayContentRect = expandedRect
+            isSideChipStackExpanded = true
+            syncPanelMousePassthrough()
+            return
+        }
+        guard let appIdx = hoveredAppIndex, let screen = activeScreen else { return }
         let anchoredTopY = currentTrayContentRect?.maxY
         isSideChipStackExpanded = true
-        updateTray(for: appIdx, on: screen, anchoredTopY: anchoredTopY)
+        updateTray(for: appIdx, on: screen, anchoredTopY: anchoredTopY, syncLive: false)
     }
 
     func hoverWindow(at index: Int) {
@@ -100,7 +107,7 @@ extension DockController {
         hideTray()
 
         if showingLaunchSegment {
-            launchables = DockAppsProvider.launchables(excluding: DockAppsProvider.runningSet())
+            launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
         }
         if let screen = activeScreen {
             layoutAndShowStrip(on: screen)
@@ -132,6 +139,11 @@ extension DockController {
     }
 
     func confirmWindow(_ window: WindowRecord) {
+        let bid = groups.first(where: { $0.pid == window.pid })?.bundleID
+        MruEvidence.shared.bump(window.pid, bundleID: bid)
+        if let screen = activeScreen {
+            ScreenRecency.shared.record(pid: window.pid, bundleID: bid, on: screen)
+        }
         prepareInstantFocusHandoff()
         WindowFocuser.focus(window: window)
         if isShowingPersistentStrip {
@@ -156,9 +168,26 @@ extension DockController {
         }
 
         // 先 0ms 清场（关窗 + 静音流且延后拆 SCStream），再立刻发 WindowServer 抬窗 ✓
+        if group.pid > 0 {
+            MruEvidence.shared.bump(group.pid, bundleID: group.bundleID)
+            if let screen {
+                ScreenRecency.shared.record(pid: group.pid, bundleID: group.bundleID, on: screen)
+            }
+        }
         prepareInstantFocusHandoff()
         if let targetWindow {
             WindowFocuser.focus(window: targetWindow)
+        } else if group.pid <= 0 {
+            if let bid = group.bundleID,
+               let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                   .first(where: { !$0.isTerminated }) {
+                app.activate(options: .activateAllWindows)
+            } else if let bid = group.bundleID,
+                      let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                NSWorkspace.shared.openApplication(at: url, configuration: config)
+            }
         } else if let app = NSRunningApplication(processIdentifier: group.pid), app.bundleURL == nil {
             app.activate(options: .activateAllWindows)
         } else {
@@ -180,6 +209,10 @@ extension DockController {
     }
 
     func launchApp(_ app: DockAppsProvider.LaunchableApp) {
+        let bundleID = app.id.hasPrefix("/")
+            ? (Bundle(path: app.path)?.bundleIdentifier ?? app.id)
+            : app.id
+        attentionMonitor.notifyUserLaunched(bundleID: bundleID)
         DockAppsProvider.launch(at: app.path)
         if isShowingPersistentStrip {
             endAlwaysOnInteraction(exitLaunchSegment: true)
@@ -250,7 +283,7 @@ extension DockController {
             dy: -updatedMetrics.shadowPadStrip
         )
 
-        // ★ 增删动效在途：几何由 `transitionAlwaysOnGroups` 自己驱动（包络窗框 + 弹簧长缩）。
+        // ★ 增删动效在途：几何由 `transitionVisibleStripGroups` 自己驱动（包络窗框 + 弹簧长缩）。
         //   只要这次算的落点就是它的目标 ⇒ 尺寸 / 窗框一步都不能动，否则整段弹簧被瞬间跳到终点 ✗
         if let morphTarget = stripMorphTargetWindowFrame,
            Self.frameIsClose(morphTarget, windowFrame) {
@@ -355,6 +388,7 @@ extension DockController {
         applyPanelChrome()
         let layout = WindowLayout.current
         let itemCount = groups.count
+        let isSideMultiRail = position.isVertical && layout == .rail && group.windows.count > 1
         let updatedMetrics = DockMetrics.fitted(
             visibleSize: screen.visibleFrame.size,
             position: position,
@@ -362,7 +396,7 @@ extension DockController {
             hasToggle: showsTailToggleButton,
             trayWindows: group.windows,
             layout: layout,
-            sideStackExpanded: isSideChipStackExpanded
+            sideStackExpanded: isSideMultiRail ? true : isSideChipStackExpanded
         )
         metrics = updatedMetrics
 
@@ -373,17 +407,6 @@ extension DockController {
         )
         trayAvailableSize = avail
 
-        let size = updatedMetrics.trayContentSize(
-            windows: group.windows,
-            layout: layout,
-            position: position,
-            maxSize: avail,
-            selectedIndex: selectedWindowIndex,
-            sideStackExpanded: isSideChipStackExpanded
-        )
-        trayContentSize = size
-
-        // 默认与 Cmd+Tab 一致始终相对程序坞居中；关闭「预览卡片居中」时跟随悬停图标移动
         let anchor: CGFloat = Keys.isDockTrayCentered
             ? (position.isVertical ? stripRect.midY : stripRect.midX)
             : updatedMetrics.iconCenterAlongAxis(
@@ -392,54 +415,120 @@ extension DockController {
                 stripRect: stripRect,
                 position: position
             )
-        var trayRect = DockLayoutGeometry.trayContentRect(
-            traySize: size,
-            stripRect: stripRect,
-            anchorCenterAlongAxis: anchor,
-            position: position,
-            screenFrame: screen.frame,
-            visibleFrame: screen.visibleFrame
-        )
-        if let anchoredTopY {
-            // 侧边芯片叠卡展开时尽量锚定原托盘顶边，仅当底边会越出可视区底边安全距时才向上夹紧
+
+        let panelLayoutRect: CGRect
+        if isSideMultiRail {
+            // 侧边多窗芯片叠卡：一次性按「展开态」尺寸预分配 `trayPanel` 与 `trayContentSize`（顶部对齐），
+            // 收起态把 `currentTrayContentRect` 限制在上方收起区，使下方透明余量 100% 透传给底层 App；
+            // 悬停展开时无需 `setFrame` 重建 IOSurface，也不再把底边图标的预览卡猛拽上移 ✓
+            let collapsedSize = updatedMetrics.trayContentSize(
+                windows: group.windows,
+                layout: layout,
+                position: position,
+                maxSize: avail,
+                selectedIndex: selectedWindowIndex,
+                sideStackExpanded: false
+            )
+            let expandedSize = updatedMetrics.trayContentSize(
+                windows: group.windows,
+                layout: layout,
+                position: position,
+                maxSize: avail,
+                selectedIndex: selectedWindowIndex,
+                sideStackExpanded: true
+            )
+            trayContentSize = expandedSize
+
+            var baseCollapsedRect = DockLayoutGeometry.trayContentRect(
+                traySize: collapsedSize,
+                stripRect: stripRect,
+                anchorCenterAlongAxis: anchor,
+                position: position,
+                screenFrame: screen.frame,
+                visibleFrame: screen.visibleFrame
+            )
             let pad: CGFloat = 12
-            let minAllowedY = screen.visibleFrame.minY + pad
-            let maxAllowedY = max(minAllowedY, screen.visibleFrame.maxY - pad - size.height)
-            let desiredY = anchoredTopY - size.height
-            trayRect.origin.y = min(max(desiredY, minAllowedY), maxAllowedY)
-        } else if position.isVertical, layout == .rail, group.windows.count > 1 {
-            // 侧边多窗叠卡尾巴（peekLayers × peekStep）向下自然垂出，而不是参与整托盘居中：
-            // 消除「单窗 ↔ 多窗」切换时预览卡片向上偏移半个叠卡高度的垂直跳动 ✓
-            let geom = updatedMetrics.sideRailGeometry(
+            let collapsedGeom = updatedMetrics.sideRailGeometry(
                 windows: group.windows,
                 maxHeight: avail.height,
-                expanded: isSideChipStackExpanded
+                expanded: false
             )
-            let extraTailH = max(0, geom.listHeight - updatedMetrics.chipH)
+            let extraTailH = max(0, collapsedGeom.listHeight - updatedMetrics.chipH)
             if extraTailH > 0 {
+                let minColY = screen.visibleFrame.minY + pad
+                let maxColY = max(minColY, screen.visibleFrame.maxY - pad - collapsedSize.height)
+                baseCollapsedRect.origin.y = min(max(baseCollapsedRect.origin.y - extraTailH / 2, minColY), maxColY)
+            }
+
+            let targetTopY = anchoredTopY ?? baseCollapsedRect.maxY
+            let minExpY = screen.visibleFrame.minY + pad
+            let maxExpY = max(minExpY, screen.visibleFrame.maxY - pad - expandedSize.height)
+            let expandedOriginY = min(max(targetTopY - expandedSize.height, minExpY), maxExpY)
+            let expandedRect = CGRect(
+                x: baseCollapsedRect.minX,
+                y: expandedOriginY,
+                width: expandedSize.width,
+                height: expandedSize.height
+            )
+            let collapsedRect = CGRect(
+                x: expandedRect.minX,
+                y: expandedRect.maxY - collapsedSize.height,
+                width: collapsedSize.width,
+                height: collapsedSize.height
+            )
+            expandedSideTrayContentRect = expandedRect
+            currentTrayContentRect = isSideChipStackExpanded ? expandedRect : collapsedRect
+            panelLayoutRect = expandedRect
+        } else {
+            expandedSideTrayContentRect = nil
+            let size = updatedMetrics.trayContentSize(
+                windows: group.windows,
+                layout: layout,
+                position: position,
+                maxSize: avail,
+                selectedIndex: selectedWindowIndex,
+                sideStackExpanded: isSideChipStackExpanded
+            )
+            trayContentSize = size
+
+            var trayRect = DockLayoutGeometry.trayContentRect(
+                traySize: size,
+                stripRect: stripRect,
+                anchorCenterAlongAxis: anchor,
+                position: position,
+                screenFrame: screen.frame,
+                visibleFrame: screen.visibleFrame
+            )
+            if let anchoredTopY {
                 let pad: CGFloat = 12
                 let minAllowedY = screen.visibleFrame.minY + pad
                 let maxAllowedY = max(minAllowedY, screen.visibleFrame.maxY - pad - size.height)
-                trayRect.origin.y = min(max(trayRect.origin.y - extraTailH / 2, minAllowedY), maxAllowedY)
+                let desiredY = anchoredTopY - size.height
+                trayRect.origin.y = min(max(desiredY, minAllowedY), maxAllowedY)
             }
+            currentTrayContentRect = trayRect
+            panelLayoutRect = trayRect
         }
-        currentTrayContentRect = trayRect
 
-        let windowFrame = trayRect.insetBy(
+        let windowFrame = panelLayoutRect.insetBy(
             dx: -updatedMetrics.shadowPadPop,
             dy: -updatedMetrics.shadowPadPop
         )
         trayHostingView?.pad = updatedMetrics.shadowPadPop
         let wasVisible = (trayPanel?.isVisible == true) && ((trayPanel?.alphaValue ?? 0) > 0.5)
         stopTrayAnimation()
-        trayPanel?.setFrame(windowFrame, display: true)
+        let targetFrame = windowFrame.integral
+        if let cur = trayPanel?.frame,
+           abs(cur.minX - targetFrame.minX) >= 0.5 || abs(cur.minY - targetFrame.minY) >= 0.5
+            || abs(cur.width - targetFrame.width) >= 0.5 || abs(cur.height - targetFrame.height) >= 0.5 {
+            trayPanel?.setFrame(targetFrame, display: false)
+        }
         if !wasVisible {
             trayPanel?.alphaValue = 0
             trayPanel?.orderFrontRegardless()
             animateTrayFadeIn(generation: openGeneration)
         } else {
             trayPanel?.alphaValue = 1
-            trayPanel?.orderFrontRegardless()
         }
 
         startClickGateTimerIfNeeded()
@@ -533,6 +622,7 @@ extension DockController {
         trayPanel?.orderOut(nil)
         trayPanel?.ignoresMouseEvents = true
         currentTrayContentRect = nil
+        expandedSideTrayContentRect = nil
         trayContentSize = .zero
         isSideChipStackExpanded = false
         syncPanelMousePassthrough()

@@ -537,7 +537,7 @@ struct SettingsTabRail: View {
             tx.disablesAnimations = true
             withTransaction(tx) { page = p }
             withAnimation(MotionPolicy.animation(SettingsMotion.puck)) { puckPage = p }
-            selection = p.anchor(p.groups[0])   // 切页同时跳到该页第一组
+            selection = p.topAnchor   // 切页或重点当前页均回到页顶（确保「关于」页完整展示考拉 Logo 头图 ✓）
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: p.icon)

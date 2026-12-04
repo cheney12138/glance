@@ -79,6 +79,8 @@ struct SettingsView: View {
             }
         }
         func anchor(_ group: String) -> String { "\(rawValue):\(group)" }
+        /// 页顶零高锚点：切页时优先滚回头部（尤其是「关于」页，完整展示考拉 Logo 而不被「权限」顶出视口）
+        var topAnchor: String { "\(rawValue):__top__" }
     }
 
     /// 内容底哨兵存储盒：只给滚动位置监听回调读，不触发 `SettingsView.body` 重算（避免同帧多次 Preference 回写告警）。
@@ -99,6 +101,9 @@ struct SettingsView: View {
     @State private var navSelection: String? = Page.general.anchor(Page.general.groups[0])
     /// 程序化滚动(点导航)之后的一小段"静默期":期间不把滚动位置回写成导航高亮(见 onChange 的注释)
     @State private var suppressNavSpyUntil: CFAbsoluteTime = 0
+    /// 滚动回写高亮时的门卫：记录被 spy 写入的目标值，在异步 `onChange` 到达时精准消费，不反过来触发 `proxy.scrollTo`
+    private final class SpyNavBox { var suppressedSelection: String? }
+    @State private var spyNavBox = SpyNavBox()
     /// 打开的未启动环名单编辑器(nil = 关着)。白/黑共用一个编辑器视图
     @State private var launchEditor: LaunchListEditor.Kind?
     @AppStorage(Keys.panelPinOnRelease) private var pinPanel = KeyDefaults.pinOnRelease
@@ -206,11 +211,16 @@ struct SettingsView: View {
         let vh = vp.size.height
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: SettingsMetrics.groupGap) {
-                    switch page {
-                    case .general: generalPane
-                    case .shortcut: ShortcutPane()
-                    case .about: aboutPane
+                VStack(alignment: .leading, spacing: 0) {
+                    Color.clear
+                        .frame(height: 0)
+                        .id(page.topAnchor)
+                    VStack(alignment: .leading, spacing: SettingsMetrics.groupGap) {
+                        switch page {
+                        case .general: generalPane
+                        case .shortcut: ShortcutPane()
+                        case .about: aboutPane
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -272,12 +282,14 @@ struct SettingsView: View {
                         pageContentOffsetY = 0
                     }
                 }
-                let first = newPage.anchor(newPage.groups[0])
-                navSelection = first
+                let top = newPage.topAnchor
+                let initialHighlight = newPage == .about ? top : newPage.anchor(newPage.groups[0])
+                spyNavBox.suppressedSelection = initialHighlight
+                navSelection = initialHighlight
                 func pushScroll() {
                     suppressNavSpyUntil = CFAbsoluteTimeGetCurrent() + 0.4
                     withAnimation(MotionPolicy.animation(SettingsMotion.puck)) {
-                        proxy.scrollTo(first, anchor: .top)
+                        proxy.scrollTo(top, anchor: .top)
                     }
                 }
                 DispatchQueue.main.async(execute: pushScroll)                       // 新页提交之后
@@ -286,9 +298,14 @@ struct SettingsView: View {
                     pushScroll()
                 }
             }
-            // 侧栏子菜单点了 ⇒ 滚到对应组(锚点 id 由 SettingsGroup 挂)
+            // 侧栏页行/子菜单点了 ⇒ 滚到对应锚点（滚动回写 spy 改写的高亮严禁反过来触发 scrollTo）
             .onChange(of: navSelection) { _, sel in
                 guard let sel else { return }
+                if spyNavBox.suppressedSelection == sel {
+                    spyNavBox.suppressedSelection = nil
+                    return
+                }
+                spyNavBox.suppressedSelection = nil
                 // ★ 记下"这是程序化滚动":接下来 0.4s 内**不许**回写 navSelection,
                 //   否则回写会再触发本 onChange ⇒ 自己和自己打架(来回抖)✗
                 suppressNavSpyUntil = CFAbsoluteTimeGetCurrent() + 0.4
@@ -322,14 +339,20 @@ struct SettingsView: View {
                 let lastAnchor = page.groups.last.map { page.anchor($0) }
                 if let lastAnchor, let bottom = scrollBottomBox.value, vh > 0,
                    (offsets.values.min() ?? 0) < -1, bottom <= vh + 2, (offsets[lastAnchor] ?? 0) > 40 {
-                    if navSelection != lastAnchor { navSelection = lastAnchor }
+                    if navSelection != lastAnchor {
+                        spyNavBox.suppressedSelection = lastAnchor
+                        navSelection = lastAnchor
+                    }
                     return
                 }
                 // 顶部预留带(scrollTopPad)下方 40pt 视为"已进入这一组"⇒ 在越过的组里取**最靠下**的那个 = 当前组 ✓
                 let passed = offsets.filter { $0.value <= 40 }
-                let current = passed.max { $0.value < $1.value }?.key
-                    ?? offsets.min { $0.value < $1.value }?.key          // 一个都没越过(最顶上)⇒ 取最靠上的
-                if let current, navSelection != current { navSelection = current }
+                let current: String? = passed.max { $0.value < $1.value }?.key
+                    ?? (page == .about ? page.topAnchor : offsets.min { $0.value < $1.value }?.key)
+                if let current, navSelection != current {
+                    spyNavBox.suppressedSelection = current
+                    navSelection = current
+                }
             }
         }
         }

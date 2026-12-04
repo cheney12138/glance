@@ -64,8 +64,78 @@ enum IconProvider {
         fill: 1
     )
 
+    /// Glance 自身干净图标（直读资产目录 `AboutLogo`，绕开 macOS 26 `IconServices` 自动叠加的 Liquid Glass 左上角白光框；
+    /// `AboutLogo` 已按 macOS 26 原生 `CALayer.cornerCurve = .continuous (r = 0.260)` 4× 超采样裁切并去白边，
+    /// 这里一次性烘焙进标准 256×256（内画 206×206 ≈ 80.5%）画布并补齐与 `IconServices` 同口径的柔和底影，
+    /// 再由 `fillRatio(of:)` 标定倍率，确保程序坞 / 主环 / 托盘里圆角曲度、视觉尺寸、静止底影与周边原生 App 完全一致 ✓）
+    nonisolated private static let ownBundleID = Bundle.main.bundleIdentifier
+    nonisolated private static let ownPID = ProcessInfo.processInfo.processIdentifier
+    nonisolated private static let ownLogoLock = NSLock()
+    nonisolated(unsafe) private static var cachedOwnArt: Art?
+
+    nonisolated static func ownAppArtIfMatched(pid: pid_t?, bundleID: String?) -> Art? {
+        let matchedPID = (pid != nil && pid == ownPID)
+        let matchedBundle = (bundleID != nil && !bundleID!.isEmpty && bundleID == ownBundleID)
+        guard matchedPID || matchedBundle else { return nil }
+        ownLogoLock.lock()
+        if let hit = cachedOwnArt {
+            ownLogoLock.unlock()
+            return hit
+        }
+        ownLogoLock.unlock()
+        guard let raw = NSImage(named: NSImage.Name("AboutLogo")) else { return nil }
+        let framed = framedOwnIcon(from: raw, pixels: 256)
+        let art = Art(image: framed, smallImage: framed, fill: fillRatio(of: framed))
+        ownLogoLock.lock()
+        cachedOwnArt = art
+        ownLogoLock.unlock()
+        return art
+    }
+
+    /// 把紧裁的 `AboutLogo` 放进标准 macOS 图标安全区（824/1024 ≈ 80.47%）并烘焙与原生 `IconServices`
+    /// 一致的柔和底影（仅启动后首次生成并缓存，零运行时离屏阴影成本）。
+    nonisolated private static func framedOwnIcon(from source: NSImage, pixels: Int) -> NSImage {
+        var srcRect = NSRect(x: 0, y: 0, width: pixels, height: pixels)
+        let hints: [NSImageRep.HintKey: Any] = [.interpolation: NSImageInterpolation.high.rawValue]
+        guard let cg = source.cgImage(forProposedRect: &srcRect, context: nil, hints: hints),
+              let ctx = CGContext(
+                data: nil,
+                width: pixels,
+                height: pixels,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return crispImage(from: source, pixels: pixels)
+        }
+        ctx.interpolationQuality = .high
+        let side = CGFloat(pixels)
+        let inner = (side * (824.0 / 1024.0)).rounded()
+        let inset = ((side - inner) * 0.5).rounded()
+        let target = CGRect(x: inset, y: inset, width: inner, height: inner)
+
+        // 匹配 macOS 26 原生图标在 512px 画布下实测的底影（底部 α≈0.17、左右 α≈0.11、顶部 α≈0.07）
+        let scale = side / 512.0
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -5.0 * scale),
+            blur: 10.0 * scale,
+            color: CGColor(gray: 0, alpha: 0.24)
+        )
+        ctx.draw(cg, in: target)
+        ctx.restoreGState()
+
+        guard let out = ctx.makeImage() else {
+            return crispImage(from: source, pixels: pixels)
+        }
+        let logical = side / 2.0
+        return NSImage(cgImage: out, size: NSSize(width: logical, height: logical))
+    }
+
     /// 仅查缓存（pid 主缓存 → bundleID 二级缓存），命中返回真位图 `Art`，未命中返回 `nil`（绝不返回占位白纸）。
     static func cachedArt(for pid: pid_t?, bundleID: String) -> Art? {
+        if let own = ownAppArtIfMatched(pid: pid, bundleID: bundleID) { return own }
         if let pid, let e = cache[pid] {
             if e.bundleID == nil || e.bundleID == bundleID { return e.art }
         }
@@ -122,6 +192,7 @@ enum IconProvider {
     }
 
     static func art(for pid: pid_t, bundleID: String? = nil) -> Art {
+        if let own = ownAppArtIfMatched(pid: pid, bundleID: bundleID) { return own }
         // ★★ 2026-10-20 病例(用户:「退出了之后,所有 app 短暂变成空白文件 logo 了」):
         //   图标**不会变**:缓存过就永远用缓存,除非调用方给出的 bundleID 与缓存明明白白对不上
         //   (那才是 pid 被复用,见文件头第 ② 条)✓
@@ -252,6 +323,7 @@ enum IconProvider {
     /// 幂等且便宜:已命中/已 inflight 的直接跳过,主线程只做字典查询 ✓
     static func prewarmMissing(for apps: [(pid: pid_t, bundleID: String?)]) {
         for app in apps {
+            if ownAppArtIfMatched(pid: app.pid, bundleID: app.bundleID) != nil { continue }
             if let e = cache[app.pid], app.bundleID == nil || e.bundleID == nil || app.bundleID == e.bundleID {
                 continue
             }

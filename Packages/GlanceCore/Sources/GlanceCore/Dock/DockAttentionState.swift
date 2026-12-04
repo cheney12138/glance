@@ -48,8 +48,8 @@ public struct DockAppAttention: Equatable, Sendable {
 public struct DockAttentionTracker: Equatable, Sendable {
     /// 轻唤期时长（秒）：到期后自动降为 `quietHold`，绝不无限弹跳。
     public static let pulseDuration: TimeInterval = 1.8
-    /// 启动中呼吸最长时长（秒）：兜底部分应用未及时回传 `didLaunch` 的情况。
-    public static let launchingMaxDuration: TimeInterval = 6.0
+    /// 启动中呼吸最长时长（秒）：兜底部分应用未及时回传 `didLaunch` 的情况（重型 IDE/Electron 冷启动可达 8~15s）。
+    public static let launchingMaxDuration: TimeInterval = 18.0
     /// 外部非角标提醒在静驻态的最长保留时长（秒），防止被忽略的提醒长期滞留把 Dock 染成一片彩色。
     public static let externalQuietHoldMaxDuration: TimeInterval = 120.0
     /// 同一应用连续外部提醒的最小冷却间隔（秒），防高频重复弹窗轰炸。
@@ -77,6 +77,27 @@ public struct DockAttentionTracker: Equatable, Sendable {
                 if a.startedAt != b.startedAt { return a.startedAt < b.startedAt }
                 return a.pulseToken < b.pulseToken
             }?
+            .bundleID
+    }
+
+    /// 当前最优先应在自动隐藏边缘探出展示的 bundleID：
+    /// 优先最近启动中的 `.launching` 应用（直到应用真正打开前，收起 Dock 后仍应继续探出），
+    /// 其次处于 `.pulsing` 轻唤期的 `.attention` 应用。
+    public var activePeekCandidateBundleID: String? {
+        if let launching = states.values
+            .filter({ $0.kind == .launching })
+            .max(by: { a, b in
+                if a.startedAt != b.startedAt { return a.startedAt < b.startedAt }
+                return a.pulseToken < b.pulseToken
+            }) {
+            return launching.bundleID
+        }
+        return states.values
+            .filter({ $0.kind == .attention && $0.phase == .pulsing })
+            .max(by: { a, b in
+                if a.startedAt != b.startedAt { return a.startedAt < b.startedAt }
+                return a.pulseToken < b.pulseToken
+            })?
             .bundleID
     }
 
@@ -254,5 +275,133 @@ public struct DockAttentionTracker: Equatable, Sendable {
             return newInt > oldInt
         }
         return true
+    }
+}
+
+/// 120Hz 锁相物理弹跳与双涟漪纯函数采样器（无 AppKit/SwiftUI 依赖，确保周期首尾连续无跳变）。
+public enum DockLaunchMotion {
+    /// 单拍完整周期（秒）：主抛物线跃起 0.56s + 液态缓冲微回弹 0.24s + 呼吸停驻 0.28s = 1.08s
+    public static let cycleDuration: TimeInterval = 1.08
+
+    public struct Sample: Equatable, Sendable {
+        /// 法向内跃归一化高度 `0...1`
+        public let hop: Double
+        /// 法向（垂直屏边方向）形变倍率
+        public let normalScale: Double
+        /// 切向（平行屏边方向）形变倍率
+        public let tangentScale: Double
+        /// 主涟漪扩散进度 `0...1` 与不透明度 `0...1`
+        public let ripple1Progress: Double
+        public let ripple1Opacity: Double
+        /// 次级回声涟漪扩散进度 `0...1` 与不透明度 `0...1`
+        public let ripple2Progress: Double
+        public let ripple2Opacity: Double
+
+        public static let rest = Sample(
+            hop: 0,
+            normalScale: 1,
+            tangentScale: 1,
+            ripple1Progress: 0,
+            ripple1Opacity: 0,
+            ripple2Progress: 0,
+            ripple2Opacity: 0
+        )
+
+        public init(
+            hop: Double,
+            normalScale: Double,
+            tangentScale: Double,
+            ripple1Progress: Double,
+            ripple1Opacity: Double,
+            ripple2Progress: Double,
+            ripple2Opacity: Double
+        ) {
+            self.hop = hop
+            self.normalScale = normalScale
+            self.tangentScale = tangentScale
+            self.ripple1Progress = ripple1Progress
+            self.ripple1Opacity = ripple1Opacity
+            self.ripple2Progress = ripple2Progress
+            self.ripple2Opacity = ripple2Opacity
+        }
+    }
+
+    public static func sample(elapsed: TimeInterval, maxCycles: Int? = nil) -> Sample {
+        let e = max(0, elapsed)
+        if let maxCycles, maxCycles <= 0 || e >= Double(maxCycles) * cycleDuration {
+            return .rest
+        }
+
+        let t = e.truncatingRemainder(dividingBy: cycleDuration)
+
+        let rawHop: Double
+        if t < 0.56 {
+            let u = t / 0.56
+            rawHop = pow(sin(.pi * u), 0.90)
+        } else if t < 0.80 {
+            let v = (t - 0.56) / 0.24
+            rawHop = 0.18 * sin(.pi * v)
+        } else {
+            rawHop = 0
+        }
+
+        // 首拍起跑柔化：使第 0 帧零突跳
+        let hop: Double
+        if e < 0.09 {
+            let r = e / 0.09
+            let smoothstep = r * r * (3 - 2 * r)
+            hop = rawHop * smoothstep
+        } else {
+            hop = rawHop
+        }
+
+        // 落地液态缓冲形变（边界精确归零）
+        let impact: Double
+        if t >= 0.46 && t <= 0.66 {
+            let w = (t - 0.56) / 0.10
+            impact = pow(1 - w * w, 2)
+        } else {
+            impact = 0
+        }
+        let normalScale = 1.0 + 0.042 * hop - 0.032 * impact
+        let tangentScale = 1.0 + 0.020 * hop + 0.026 * impact
+
+        // 主涟漪
+        let ripple1Progress: Double
+        let ripple1Opacity: Double
+        if t >= 0.02 && t < 0.88 {
+            let r1 = (t - 0.02) / 0.86
+            ripple1Progress = 1.0 - pow(1.0 - r1, 2.3)
+            let fadeIn1 = min(r1 / 0.14, 1.0)
+            let fadeOut1 = pow(1.0 - r1, 1.75)
+            ripple1Opacity = fadeIn1 * fadeOut1
+        } else {
+            ripple1Progress = 0
+            ripple1Opacity = 0
+        }
+
+        // 次级回声涟漪
+        let ripple2Progress: Double
+        let ripple2Opacity: Double
+        if t >= 0.24 && t < 1.04 {
+            let r2 = (t - 0.24) / 0.80
+            ripple2Progress = 1.0 - pow(1.0 - r2, 2.3)
+            let fadeIn2 = min(r2 / 0.15, 1.0)
+            let fadeOut2 = pow(1.0 - r2, 1.80)
+            ripple2Opacity = 0.76 * fadeIn2 * fadeOut2
+        } else {
+            ripple2Progress = 0
+            ripple2Opacity = 0
+        }
+
+        return Sample(
+            hop: hop,
+            normalScale: normalScale,
+            tangentScale: tangentScale,
+            ripple1Progress: ripple1Progress,
+            ripple1Opacity: ripple1Opacity,
+            ripple2Progress: ripple2Progress,
+            ripple2Opacity: ripple2Opacity
+        )
     }
 }

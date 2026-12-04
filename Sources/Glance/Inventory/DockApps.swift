@@ -32,6 +32,10 @@ enum DockAppsProvider {
     ///   于是这个 App 一旦真跑起来,主环/程序坞**第一帧就有真 logo**(不再白纸一次 ✓)。
     ///   每个 App 一辈子只 seed 一次(进程级缓存),成本可忽略 ✓
     nonisolated private static func cachedArt(_ path: String) -> (art: IconProvider.Art, isNew: Bool) {
+        if path == Bundle.main.bundlePath || Bundle(path: path)?.bundleIdentifier == Bundle.main.bundleIdentifier,
+           let own = IconProvider.ownAppArtIfMatched(pid: nil, bundleID: Bundle.main.bundleIdentifier) {
+            return (own, false)
+        }
         iconLock.lock(); let hit = iconCache[path]; iconLock.unlock()
         if let hit { return (hit, false) }
         let raw = NSWorkspace.shared.icon(forFile: path)
@@ -126,7 +130,8 @@ enum DockAppsProvider {
         for url in urls {
             guard let bundle = Bundle(url: url),
                   let bid = bundle.bundleIdentifier,
-                  bid != ownBundleID, !seen.contains(bid) else { continue }
+                  bid != ownBundleID, !seen.contains(bid),
+                  !AutomatedAppPolicy.isAutomatedBundle(bundleID: bid, bundlePath: url.path) else { continue }
             seen.insert(bid)
             let name = bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String
                 ?? bundle.infoDictionary?["CFBundleName"] as? String

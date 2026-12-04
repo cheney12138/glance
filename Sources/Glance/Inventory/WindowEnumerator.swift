@@ -1,4 +1,6 @@
 import AppKit
+import Darwin
+import GlanceCore
 
 /// 一扇被枚举出来的窗的最小事实。
 struct WindowRecord {
@@ -148,8 +150,10 @@ enum WindowEnumerator {
             let byPolicy = app?.activationPolicy == .prohibited
             let byBundle = Self.promptHostBundleIDs.contains(bundleID)
             let byName = Self.promptHostNames.contains(owner)
-            if byPolicy || byBundle || byName {
+            let byAutomation = app.map { AutomatedAppFilter.isAutomatedApp($0) } ?? false
+            if byPolicy || byBundle || byName || byAutomation {
                 let why = byPolicy ? "无 Dock 图标的后台进程(activationPolicy=prohibited)"
+                    : byAutomation ? "自动化/无头测试浏览器(Playwright/Puppeteer/WebDriver)"
                     : byBundle ? "系统提示框宿主(点名 bundle)"
                     : "系统提示框宿主(点名进程名)"
                 let idText = bundleID.isEmpty ? "无 bundle id" : bundleID
@@ -200,7 +204,8 @@ enum WindowEnumerator {
                 let owner = info[kCGWindowOwnerName as String] as? String ?? "(未知应用)"
                 if app?.activationPolicy == .prohibited
                     || Self.promptHostBundleIDs.contains(bundleID)
-                    || Self.promptHostNames.contains(owner) {
+                    || Self.promptHostNames.contains(owner)
+                    || (app.map { AutomatedAppFilter.isAutomatedApp($0) } ?? false) {
                     continue
                 }
                 if !bundleID.isEmpty, hiddenLowercased.contains(bundleID.lowercased()) {
@@ -267,16 +272,29 @@ enum WindowEnumerator {
         }
 
         var byPID: [pid_t: AppGroup] = [:]
+        var pidOrder: [pid_t] = []
         for r in records {
-            let app = appByPID[r.pid]
-            byPID[r.pid, default: AppGroup(pid: r.pid, appName: r.ownerName,
-                                            bundleID: app?.bundleIdentifier,
-                                            windows: [])].windows.append(r)
+            if byPID[r.pid] == nil {
+                pidOrder.append(r.pid)
+                let app = appByPID[r.pid]
+                byPID[r.pid] = AppGroup(pid: r.pid, appName: r.ownerName,
+                                        bundleID: app?.bundleIdentifier,
+                                        windows: [r])
+            } else {
+                byPID[r.pid]!.windows.append(r)
+            }
         }
 
         var minimizedPIDsAdded: Set<pid_t> = []
         if includeMinimized, !offScreenCandidates.isEmpty {
-            for (pid, group) in Dictionary(grouping: offScreenCandidates, by: \.pid) {
+            var minimizedOrder: [pid_t] = []
+            var groupedMinimized: [pid_t: [WindowRecord]] = [:]
+            for c in offScreenCandidates {
+                if groupedMinimized[c.pid] == nil { minimizedOrder.append(c.pid) }
+                groupedMinimized[c.pid, default: []].append(c)
+            }
+            for pid in minimizedOrder {
+                guard let group = groupedMinimized[pid] else { continue }
                 let minIDs = inspectionsByPID[pid]?.minimizedWIDs ?? []
                 guard !minIDs.isEmpty else { continue }
                 let verified = group.filter { minIDs.contains($0.wid) }
@@ -293,6 +311,7 @@ enum WindowEnumerator {
                     existing.windows = visiblePart + minimizedPart
                     byPID[pid] = existing
                 } else {
+                    pidOrder.append(pid)
                     byPID[pid] = AppGroup(pid: pid, appName: verified[0].ownerName,
                                           bundleID: app?.bundleIdentifier,
                                           windows: verified)
@@ -358,6 +377,7 @@ enum WindowEnumerator {
                   app.processIdentifier != ownPID,
                   !allWindowedPIDs.contains(app.processIdentifier),
                   !excludedSystemApps.contains(app.bundleIdentifier ?? ""),
+                  !AutomatedAppFilter.isAutomatedApp(app),
                   !app.isTerminated else { continue }
             if fullscreenActive { continue }                       // 全屏屏不收无窗条目(F2/F4)
             if autoQuitZombies, !app.isActive, let bid = app.bundleIdentifier, zombieBundles.contains(bid) {
@@ -365,6 +385,9 @@ enum WindowEnumerator {
             }
             if let ls = lastScreen(ofBundle: app.bundleIdentifier), ls != contextScreenName {
                 continue                                           // 有记忆但不是这块屏:不进
+            }
+            if byPID[app.processIdentifier] == nil {
+                pidOrder.append(app.processIdentifier)
             }
             byPID[app.processIdentifier] = AppGroup(
                 pid: app.processIdentifier,
@@ -377,8 +400,10 @@ enum WindowEnumerator {
         // **切换器黑名单**(2026-10-28):名单里的 App 即使在运行、有窗,也不进切换器。
         // 放在枚举**总口**:环/托盘/陈旧名单/⌘` 窗口局全走 `rawGroups` ⇒ 一处过滤,处处生效 ✓
         // (bundleID 取不到时按"不在名单"算 —— 名单存的是 bundle id,对不上就不冤枉人 ✓)
-        if hiddenLowercased.isEmpty { return Array(byPID.values) }
-        return byPID.values.filter { group in
+        // ★ 2026-12-03: 严格按 WindowServer Z 序（pidOrder）返回，禁用 `Array(byPID.values)` 哈希乱序 ✓
+        let orderedGroups = pidOrder.compactMap { byPID[$0] }
+        if hiddenLowercased.isEmpty { return orderedGroups }
+        return orderedGroups.filter { group in
             guard let bid = group.bundleID else { return true }
             return !hiddenLowercased.contains(bid.lowercased())
         }
@@ -420,7 +445,9 @@ enum WindowEnumerator {
         for r in candidates {
             let app = appByPID[r.pid]
             let bundleID = app?.bundleIdentifier ?? ""
-            if app?.activationPolicy == .prohibited || Self.promptHostBundleIDs.contains(bundleID) { continue }
+            if app?.activationPolicy == .prohibited
+                || Self.promptHostBundleIDs.contains(bundleID)
+                || (app.map { AutomatedAppFilter.isAutomatedApp($0) } ?? false) { continue }
             if !bundleID.isEmpty, hiddenLowercased.contains(bundleID.lowercased()) { continue }
             if Self.promptHostNames.contains(r.ownerName) { continue }
             validCandidates.append(r)
@@ -593,9 +620,23 @@ enum WindowEnumerator {
     }
 
     static func orderByMRU(_ groups: [AppGroup], on screen: NSScreen) -> [AppGroup] {
-        let byPID = Dictionary(groups.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
-        let pids = Array(byPID.keys)
-        func rank(_ pid: pid_t) -> Int? { ScreenRecency.shared.rank(of: pid, on: screen) }
+        var byPID: [pid_t: AppGroup] = [:]
+        var pids: [pid_t] = []
+        pids.reserveCapacity(groups.count)
+        for g in groups where byPID[g.pid] == nil {
+            byPID[g.pid] = g
+            pids.append(g.pid)
+        }
+        // 若系统当前前台 App 正在本屏名单里但尚未落入本屏 ScreenRecency（如异步记账尚未落地或跨屏 App），
+        // 同步补录到本屏首位，避免切走后直接掉到环尾 ✓
+        if let active = NSWorkspace.shared.frontmostApplication,
+           let activeGroup = byPID[active.processIdentifier],
+           ScreenRecency.shared.rank(of: activeGroup.pid, bundleID: activeGroup.bundleID, on: screen) == nil {
+            ScreenRecency.shared.record(pid: activeGroup.pid, bundleID: activeGroup.bundleID, on: screen)
+        }
+        func rank(_ pid: pid_t) -> Int? {
+            ScreenRecency.shared.rank(of: pid, bundleID: byPID[pid]?.bundleID, on: screen)
+        }
         let local = pids.filter { rank($0) != nil }
             .sorted { (rank($0) ?? .max) < (rank($1) ?? .max) }
         let rest = MruEvidence.shared.ordered(pids: pids.filter { rank($0) == nil })
@@ -647,5 +688,77 @@ enum WindowEnumerator {
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let f = screen.frame
         return CGRect(x: f.origin.x, y: primaryHeight - f.origin.y - f.height, width: f.width, height: f.height)
+    }
+}
+
+/// 自动化 / 无头测试浏览器识别器（薄壳，规则全在 `GlanceCore.AutomatedAppPolicy`）。
+///
+/// 先用零成本的 bundleID / bundleURL 快判（`Chrome for Testing`、`ms-playwright` 等 0μs 直接命中），
+/// 再通过 `sysctl(KERN_PROCARGS2)` 读取进程 CLI 参数并按 `(pid, bundleID)` 缓存（每进程最多读一次，~20μs，无 XPC）。
+enum AutomatedAppFilter {
+    private struct CacheEntry {
+        let bundleID: String
+        let isAutomated: Bool
+    }
+
+    private nonisolated static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [pid_t: CacheEntry] = [:]
+
+    nonisolated static func isAutomatedApp(_ app: NSRunningApplication) -> Bool {
+        let bid = app.bundleIdentifier ?? ""
+        let path = app.bundleURL?.path
+        if AutomatedAppPolicy.isAutomatedBundle(bundleID: bid, bundlePath: path) {
+            return true
+        }
+        let pid = app.processIdentifier
+        guard pid > 0 else { return false }
+
+        lock.lock()
+        if let hit = cache[pid], hit.bundleID == bid {
+            lock.unlock()
+            return hit.isAutomated
+        }
+        lock.unlock()
+
+        let args = processArguments(pid: pid)
+        let automated = AutomatedAppPolicy.hasAutomatedArguments(args)
+        // 若进程尚在 `exec` 过渡期导致 `args` 为空，不固化缓存，下次再复查
+        if !args.isEmpty {
+            lock.lock()
+            if cache.count > 256 { cache.removeAll(keepingCapacity: true) }
+            cache[pid] = CacheEntry(bundleID: bid, isAutomated: automated)
+            lock.unlock()
+        }
+        return automated
+    }
+
+    private nonisolated static func processArguments(pid: pid_t) -> [String] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size else { return [] }
+        var buf = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size else { return [] }
+
+        let argc: Int32 = buf.withUnsafeBytes { $0.load(as: Int32.self) }
+        guard argc > 0 else { return [] }
+
+        var idx = MemoryLayout<Int32>.size
+        // 跳过 exec_path 及其后的 NUL 填充
+        while idx < size && buf[idx] != 0 { idx += 1 }
+        while idx < size && buf[idx] == 0 { idx += 1 }
+
+        var args: [String] = []
+        args.reserveCapacity(Int(min(argc, 64)))
+        while idx < size && args.count < Int(argc) {
+            let start = idx
+            while idx < size && buf[idx] != 0 { idx += 1 }
+            if idx > start, let str = String(bytes: buf[start..<idx], encoding: .utf8) {
+                args.append(str)
+            }
+            idx += 1
+        }
+        return args
     }
 }

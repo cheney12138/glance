@@ -935,6 +935,162 @@ extension View {
                       radius: active ? s.radius : 0,
                       y: active ? s.y : 0)
     }
+
+    /// 预览卡尺寸形变动效（纯 GPU `CALayer.transform` 弹簧 + 内部画面形变期柔焦，静止零开销）。
+    ///
+    /// 病例（2026-12-04 用户实报 Sublime 两扇不同尺寸窗口切换生硬闪现，并建议形变期间加模糊、结束后显清）：
+    /// - 在同一预览卡槽位切换不同宽高比窗口（Cmd+Tab 面板 / 侧边或底部程序坞通用）时，
+    ///   第 0 帧先以 `oldBox / newBox` 缩放对齐上一扇窗的轮廓，同时将**内部画面**置为柔焦模糊（外轮廓圆角与阴影保持锐利），
+    ///   遮蔽非等比缩放期文字拉伸的生硬感；
+    /// - 下一拍交由局部 `.animation(morphAnim, value:)` 驱动 CoreAnimation GPU 弹簧形变至 `(1, 1)`
+    ///   （不受上层 `.transaction { $0.animation = nil }` 吞掉 ✓）；
+    /// - 形变轮廓临近落位（~160ms，弹簧已完成 ~97%）时，再顺滑清零模糊（0.15s easeOut）露出清晰内容；
+    /// - 同尺寸窗口不触发，新会话（`sessionToken` 变更）自动复位，静止态 `radius == 0` 零额外 GPU 开销 ✓
+    func cardSizeMorph(
+        box: CGSize,
+        wid: CGWindowID,
+        sessionToken: Int,
+        anchor: UnitPoint = .bottom,
+        blurState: Binding<CardMorphBlurState>? = nil
+    ) -> some View {
+        modifier(
+            CardSizeMorphModifier(
+                box: box,
+                wid: wid,
+                sessionToken: sessionToken,
+                anchor: anchor,
+                blurState: blurState
+            )
+        )
+    }
+
+    /// 挂在预览卡**内部画面层**（`.frame(...).clipped()` 之内、阴影与外轮廓圆角之外）的形变期柔焦。
+    /// `opaque: true` 防边缘透底暗边；静止时 `radius == 0`，CoreAnimation 自动跳过模糊管线（0ms 开销）。
+    func cardMorphBlur(_ state: CardMorphBlurState) -> some View {
+        self
+            .blur(radius: state.radius, opaque: true)
+            .animation(
+                state.animated
+                    ? MotionPolicy.animation(.easeOut(duration: 0.12), reduced: 0.08)
+                    : nil,
+                value: state.radius
+            )
+    }
+}
+
+/// 预览卡形变期间的内部画面模糊态：外层 `CardSizeMorphModifier` 驱动，内层 `.cardMorphBlur` 消费。
+struct CardMorphBlurState: Equatable {
+    var radius: CGFloat = 0
+    var animated: Bool = false
+}
+
+private struct CardSizeMorphModifier: ViewModifier {
+    let box: CGSize
+    let wid: CGWindowID
+    let sessionToken: Int
+    let anchor: UnitPoint
+    let blurState: Binding<CardMorphBlurState>?
+
+    @State private var lastBox: CGSize = .zero
+    @State private var lastWID: CGWindowID = 0
+    @State private var morphSX: CGFloat = 1
+    @State private var morphSY: CGFloat = 1
+    @State private var morphAnim: Animation? = nil
+    @State private var morphToken: Int = 0
+
+    private static let minRatio: CGFloat = 0.58
+    private static let maxRatio: CGFloat = 1.72
+    private static let minDeltaPt: CGFloat = 2.0
+    /// 弹簧 `response: 0.24, dampingFraction: 0.86` 在 130ms 时已收敛 ~95%，
+    /// 此时开始清零轻柔焦，视觉上是「形变临近落定 → 迅速显清」，不拖泥带水。
+    private static let blurClearDelay: TimeInterval = 0.13
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(x: morphSX, y: morphSY, anchor: anchor)
+            .animation(morphAnim, value: morphSX)
+            .animation(morphAnim, value: morphSY)
+            .onAppear {
+                resetInstant()
+            }
+            .onChange(of: sessionToken) { _, _ in
+                resetInstant()
+            }
+            .onChange(of: wid) { _, _ in
+                triggerMorphIfSizeChanged()
+            }
+            .onChange(of: box) { _, _ in
+                triggerMorphIfSizeChanged()
+            }
+    }
+
+    private func resetInstant() {
+        morphToken &+= 1
+        lastBox = box
+        lastWID = wid
+        morphAnim = nil
+        morphSX = 1
+        morphSY = 1
+        blurState?.wrappedValue = CardMorphBlurState(radius: 0, animated: false)
+    }
+
+    private func triggerMorphIfSizeChanged() {
+        guard box.width > 1, box.height > 1 else { return }
+        guard lastBox.width > 1, lastBox.height > 1 else {
+            lastBox = box
+            lastWID = wid
+            return
+        }
+        let dw = abs(lastBox.width - box.width)
+        let dh = abs(lastBox.height - box.height)
+        guard dw >= Self.minDeltaPt || dh >= Self.minDeltaPt else {
+            lastBox = box
+            lastWID = wid
+            return
+        }
+
+        let startSX = min(max(lastBox.width / box.width, Self.minRatio), Self.maxRatio)
+        let startSY = min(max(lastBox.height / box.height, Self.minRatio), Self.maxRatio)
+        lastBox = box
+        lastWID = wid
+        morphToken &+= 1
+        let token = morphToken
+
+        // 模糊半径随形变幅度自适应（2.0pt ~ 3.6pt）：只做轻柔焦，保留窗口结构可辨且遮住拉伸锯齿；减弱动态下不糊。
+        let distortion = max(abs(startSX - 1), abs(startSY - 1))
+        let targetBlur: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? 0
+            : min(max(1.8 + distortion * 4.0, 2.0), 3.6)
+
+        // 第 0 帧禁动画落到旧窗口轮廓，同时内部画面当拍进入柔焦（遮住文字拉伸）
+        morphAnim = nil
+        morphSX = startSX
+        morphSY = startSY
+        if targetBlur > 0 {
+            blurState?.wrappedValue = CardMorphBlurState(radius: targetBlur, animated: false)
+        } else {
+            blurState?.wrappedValue = CardMorphBlurState(radius: 0, animated: false)
+        }
+
+        // 12ms（1 VSync）确保第 0 帧已提交至 WindowServer 不会被合并成单帧，随后由 GPU 弹簧形变至 (1, 1)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
+            guard token == morphToken else { return }
+            morphAnim = MotionPolicy.animation(
+                .spring(response: 0.24, dampingFraction: 0.86),
+                reduced: 0.14
+            )
+            morphSX = 1
+            morphSY = 1
+        }
+
+        // 形变临近落定后，再将内部画面顺滑显清；若中途再切窗，`morphToken` 递增自动取消旧定时、无缝续糊
+        if targetBlur > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.blurClearDelay) {
+                guard token == morphToken else { return }
+                blurState?.wrappedValue = CardMorphBlurState(radius: 0, animated: true)
+            }
+        }
+    }
 }
 
 

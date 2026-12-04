@@ -290,6 +290,8 @@ final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
     var pad: CGFloat = 0
     /// 顶部呼吸区宽度；nil 时沿用 `pad`（托盘顶缘紧贴卡片无需呼吸区，传 0 ✓）
     var padTop: CGFloat?
+    /// 可选的有效内容尺寸（用于整局固定大窗框的托盘：按底部居中收缩命中区，透明翼区保持完全穿透）
+    @MainActor var activeContentSize: (() -> NSSize?)?
 
     /// 滚轮 / 双指滑动 ⇒ 转交面板控制器,语义**等价于 Tab / ⇧Tab**(CONTEXT.md「走 / 跳」)。
     /// 为什么放在这个 view:滚动事件由系统按"指针底下的那个窗口"派发,只有它收得到;
@@ -327,8 +329,15 @@ final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let top = padTop ?? pad
-        guard pad > 0 || top > 0 else { return super.hitTest(point) }
         let local = superview.map { convert(point, from: $0) } ?? point
+        if let active = activeContentSize?(), active.width > 0, active.height > 0 {
+            let minX = bounds.midX - active.width / 2
+            let minY = isFlipped ? (bounds.maxY - pad - active.height) : (bounds.minY + pad)
+            let activeRect = NSRect(x: minX, y: minY, width: active.width, height: active.height)
+            guard activeRect.contains(local) else { return nil }
+            return super.hitTest(point)
+        }
+        guard pad > 0 || top > 0 else { return super.hitTest(point) }
         // ★ 2026-11-28 病例修复(用户实报「三指唤起后，点芯片轨道打不开」):
         //   `NSHostingView.isFlipped == true`（原点在左上角，Y 向下递增）。
         //   旧写法恒用 `y = bounds.minY + pad`，在 `padTop = 0`（托盘顶缘无呼吸区、仅底缘留 96pt 阴影）时

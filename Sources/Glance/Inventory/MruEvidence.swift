@@ -10,14 +10,19 @@ final class MruEvidence {
     static let shared = MruEvidence()
     private init() {}
 
+    private static let defaultsKey = "mru.globalBundleOrder"
+    private static let maxEntries = 120
+
     private(set) var order: [pid_t] = []
+    private var bundleOrder: [String] = []
     private var started = false
 
     func start() {
         guard !started else { return }
         started = true
+        loadPersistedOrder()
         if let front = NSWorkspace.shared.frontmostApplication {
-            bump(front.processIdentifier)
+            bump(front.processIdentifier, bundleID: front.bundleIdentifier)
         }
         // 每启动一个 App / 每次前台切换都算一次证据
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didLaunchApplicationNotification] {
@@ -25,25 +30,65 @@ final class MruEvidence {
                 forName: name, object: nil, queue: .main
             ) { note in
                 guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-                Task { @MainActor in MruEvidence.shared.bump(app.processIdentifier) }
+                let pid = app.processIdentifier
+                let bid = app.bundleIdentifier
+                Task { @MainActor in MruEvidence.shared.bump(pid, bundleID: bid) }
             }
         }
     }
 
-    private func bump(_ pid: pid_t) {
+    func bump(_ pid: pid_t, bundleID: String? = nil) {
+        guard pid > 0 else { return }
         order.removeAll { $0 == pid }
         order.insert(pid, at: 0)
+        if order.count > Self.maxEntries {
+            order.removeLast(order.count - Self.maxEntries)
+        }
+        let bid = bundleID ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+        if let bid, !bid.isEmpty {
+            if bundleOrder.first != bid {
+                bundleOrder.removeAll { $0 == bid }
+                bundleOrder.insert(bid, at: 0)
+                if bundleOrder.count > Self.maxEntries {
+                    bundleOrder.removeLast(bundleOrder.count - Self.maxEntries)
+                }
+                UserDefaults.standard.set(bundleOrder, forKey: Self.defaultsKey)
+            }
+        }
     }
 
     func ordered(pids: [pid_t]) -> [pid_t] {
-        let known = order.filter { pids.contains($0) }
-        let fresh = pids.filter { !order.contains($0) }
-        // ★ 首次露面即登记 ✓:此后位置固定,不再依赖字典序 ✗
-        //   (登记到队尾 = "最不近用"那头 ✓,与激活时前插的 MRU 语义对齐 ✓)
+        let pidSet = Set(pids)
+        let known = order.filter { pidSet.contains($0) }
+        let knownSet = Set(known)
+        let fresh = pids.filter { !knownSet.contains($0) }
+        // ★ 首次露面即按输入 Z 序登记到队尾（最久未用端），与激活时前插的 MRU 语义对齐；
+        //   超限时必须 `removeLast` 裁队尾（2026-12-03 修复：旧写法 `removeFirst` 会把最近常用 App 裁掉 ✗）
         if !fresh.isEmpty {
             order.append(contentsOf: fresh)
-            if order.count > 120 { order.removeFirst(order.count - 120) }   // 小账本,够用 ✓
+            if order.count > Self.maxEntries {
+                order.removeLast(order.count - Self.maxEntries)
+            }
         }
         return known + fresh
+    }
+
+    private func loadPersistedOrder() {
+        guard let saved = UserDefaults.standard.stringArray(forKey: Self.defaultsKey), !saved.isEmpty else { return }
+        bundleOrder = Array(saved.prefix(Self.maxEntries))
+        let running = NSWorkspace.shared.runningApplications
+        var pidsByBundle: [String: [pid_t]] = [:]
+        for app in running where !app.isTerminated {
+            guard let bid = app.bundleIdentifier, !bid.isEmpty else { continue }
+            pidsByBundle[bid, default: []].append(app.processIdentifier)
+        }
+        var seeded: [pid_t] = []
+        var seen = Set<pid_t>()
+        for bid in bundleOrder {
+            for pid in pidsByBundle[bid] ?? [] where seen.insert(pid).inserted {
+                seeded.append(pid)
+            }
+        }
+        order = Array(seeded.prefix(Self.maxEntries))
     }
 }

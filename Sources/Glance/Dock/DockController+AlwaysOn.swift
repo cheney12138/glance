@@ -15,11 +15,12 @@ extension DockController {
     /// （详见 `applyPanelChrome()` 与 `installAlwaysOnNearFieldMonitors()`）。
     func setAlwaysOnMode(_ enabled: Bool, preferredDisplayID: CGDirectDisplayID? = nil) {
         if enabled {
+            handoffHiddenBundleID = nil
             peekChipController.hideAll()
             activateAlwaysOn(preferredDisplayID: preferredDisplayID)
         } else {
             deactivateAlwaysOn()
-            syncEdgeBeacon()
+            resumePeekOrBeaconIfNeeded()
         }
     }
 
@@ -50,7 +51,7 @@ extension DockController {
         position = Keys.currentDockPosition
         glassEpoch &+= 1
         screenScale = screen.backingScaleFactor
-        launchables = DockAppsProvider.launchables(excluding: DockAppsProvider.runningSet())
+        launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
 
         if DockFullscreenProbe.isScreenInFullscreen(screen) {
             enterAlwaysOnFullscreenAvoidance()
@@ -64,8 +65,10 @@ extension DockController {
         installAlwaysOnNearFieldMonitors()
         installMonitors()
         applyPanelChrome()
-        if let cachedGroups = freshGroupsByDisplay[displayID]?.groups, !cachedGroups.isEmpty {
-            groups = mergeAlwaysOnStableOrder(fresh: cachedGroups, displayID: displayID)
+        let baseGroups = filterAliveGroups(freshGroupsByDisplay[displayID]?.groups ?? [])
+        let withLaunching = appendingLaunchingPlaceholders(to: baseGroups)
+        if !withLaunching.isEmpty {
+            groups = mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: displayID)
         } else {
             groups = []
         }
@@ -121,7 +124,7 @@ extension DockController {
             let pendingLaunchables = pendingAlwaysOnLaunchables
             pendingAlwaysOnLaunchables = nil
             // 真增删 ⇒ 演弹簧伸缩（此时 hover / 未启动段已经收干净，命中判据与新名单一致 ✓）
-            transitionAlwaysOnGroups(to: pending, launchables: pendingLaunchables)
+            transitionVisibleStripGroups(to: pending, launchables: pendingLaunchables)
         } else if let pendingLaunchables = pendingAlwaysOnLaunchables {
             pendingAlwaysOnLaunchables = nil
             launchables = pendingLaunchables
@@ -165,6 +168,9 @@ extension DockController {
         stopTrayAnimation()
         openFallbackWork?.cancel()
         openFallbackWork = nil
+        autoHideRefreshWork?.cancel()
+        autoHideRefreshWork = nil
+        autoHideNeedsCandidatesRefresh = false
         removeMonitors()
         hideTray()
         stopHoverPolling()
@@ -190,12 +196,14 @@ extension DockController {
         glassEpoch &+= 1
         screenScale = screen.backingScaleFactor
 
-        launchables = DockAppsProvider.launchables(excluding: DockAppsProvider.runningSet())
+        launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
         // 只用**本屏**的缓存开局（绝不把别的屏的名单先摆上去，也不能拿旧名单充数）；
         // 缓存缺失就先空着，紧接着的后台枚举很快就到 ✓
         // 缓存有料时走稳定槽位合并：换屏回来 / 重开常驻都不应该让图标挪位 ✓
-        if let cachedGroups = freshGroupsByDisplay[displayID]?.groups, !cachedGroups.isEmpty {
-            groups = mergeAlwaysOnStableOrder(fresh: cachedGroups, displayID: displayID)
+        let baseGroups = filterAliveGroups(freshGroupsByDisplay[displayID]?.groups ?? [])
+        let withLaunching = appendingLaunchingPlaceholders(to: baseGroups)
+        if !withLaunching.isEmpty {
+            groups = mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: displayID)
         } else {
             groups = []
         }
@@ -214,6 +222,7 @@ extension DockController {
         installMonitors()
         applyPanelChrome()
         layoutAndShowStrip(on: screen)
+        startWindowWatch(interval: 1.0)
         onAlwaysOnDisplayStateChanged?(displayID)
         // 开局就要真实名单：直接起后台枚举（不走 0.25s 防抖，避免首屏「无本屏窗口」空一下）
         startAlwaysOnRefresh(includeCandidates: true)
@@ -228,6 +237,9 @@ extension DockController {
         alwaysOnLeaveStartedAt = nil
         alwaysOnRefreshWork?.cancel()
         alwaysOnRefreshWork = nil
+        autoHideRefreshWork?.cancel()
+        autoHideRefreshWork = nil
+        autoHideNeedsCandidatesRefresh = false
         alwaysOnEvaluateWork?.cancel()
         alwaysOnEvaluateWork = nil
         pendingAlwaysOnGroups = nil
@@ -235,6 +247,7 @@ extension DockController {
         alwaysOnNeedsCandidatesRefresh = false
         removeAlwaysOnNearFieldMonitors()
         stopHoverPolling()
+        stopWindowWatch()
         stopClickGateTimer()
         openFallbackWork?.cancel()
         openFallbackWork = nil
@@ -280,11 +293,31 @@ extension DockController {
         displayID: CGDirectDisplayID,
         fallbackBase: [AppGroup]? = nil
     ) -> [AppGroup] {
+        var freshRealPIDByLowerBundleID: [String: pid_t] = [:]
+        for group in fresh where group.pid > 0 {
+            if let bid = group.bundleID?.lowercased(), freshRealPIDByLowerBundleID[bid] == nil {
+                freshRealPIDByLowerBundleID[bid] = group.pid
+            }
+        }
+
         var existingPIDs: [pid_t] = []
         if let fallbackBase, !fallbackBase.isEmpty {
-            existingPIDs = fallbackBase.map(\.pid)
+            existingPIDs = fallbackBase.map { group in
+                if group.pid < 0,
+                   let bid = group.bundleID?.lowercased(),
+                   let upgradedPID = freshRealPIDByLowerBundleID[bid] {
+                    return upgradedPID
+                }
+                return group.pid
+            }
         } else if let stored = alwaysOnStableOrderByDisplay[displayID], !stored.isEmpty {
-            existingPIDs = stored
+            var syntheticToRealPID: [pid_t: pid_t] = [:]
+            for bid in launchingBundleIDsInOrder() {
+                if let upgradedPID = freshRealPIDByLowerBundleID[bid.lowercased()] {
+                    syntheticToRealPID[Self.syntheticLaunchingPID(for: bid)] = upgradedPID
+                }
+            }
+            existingPIDs = stored.map { syntheticToRealPID[$0] ?? $0 }
         }
 
         let orderedPIDs = DockAlwaysOnPolicy.mergeStableOrder(
@@ -307,50 +340,152 @@ extension DockController {
         return merged
     }
 
-    /// 后台刷来的新名单落地；交互期间只暂存（防鼠标底下重排），空闲时直接换。
+    private struct InteractiveAppendResult {
+        var groups: [AppGroup]
+        var addedAny: Bool
+        var upgradedPlaceholder: Bool
+        var windowsChanged: Bool
+        var hoveredWindowsChanged: Bool
+    }
+
+    private func buildInteractiveAppendedGroups(
+        current: [AppGroup],
+        source: [AppGroup]
+    ) -> InteractiveAppendResult {
+        guard !current.isEmpty else {
+            return InteractiveAppendResult(
+                groups: source,
+                addedAny: !source.isEmpty,
+                upgradedPlaceholder: false,
+                windowsChanged: false,
+                hoveredWindowsChanged: false
+            )
+        }
+
+        var sourceByPID: [pid_t: AppGroup] = [:]
+        var sourceByLowerBundleID: [String: AppGroup] = [:]
+        sourceByPID.reserveCapacity(source.count)
+        for group in source {
+            if sourceByPID[group.pid] == nil {
+                sourceByPID[group.pid] = group
+            }
+            if group.pid > 0,
+               let bid = group.bundleID?.lowercased(),
+               sourceByLowerBundleID[bid] == nil {
+                sourceByLowerBundleID[bid] = group
+            }
+        }
+
+        var updated: [AppGroup] = []
+        updated.reserveCapacity(max(current.count, source.count))
+        var upgradedPlaceholder = false
+        var windowsChanged = false
+        var hoveredWindowsChanged = false
+
+        for (idx, existing) in current.enumerated() {
+            if let fresh = sourceByPID[existing.pid] {
+                if fresh.windows.count != existing.windows.count
+                    || fresh.windows.map(\.wid) != existing.windows.map(\.wid) {
+                    windowsChanged = true
+                    if idx == hoveredAppIndex { hoveredWindowsChanged = true }
+                }
+                updated.append(fresh)
+            } else if existing.pid < 0,
+                      let bid = existing.bundleID?.lowercased(),
+                      let fresh = sourceByLowerBundleID[bid],
+                      fresh.pid > 0 {
+                if fresh.windows.count != existing.windows.count
+                    || fresh.windows.map(\.wid) != existing.windows.map(\.wid) {
+                    windowsChanged = true
+                    if idx == hoveredAppIndex { hoveredWindowsChanged = true }
+                }
+                updated.append(fresh)
+                upgradedPlaceholder = true
+            } else {
+                // P1：交互期间保留鼠标底下已有槽位，待交互结束再收口
+                updated.append(existing)
+            }
+        }
+
+        let updatedPIDs = Set(updated.map(\.pid))
+        let updatedBundleIDs = Set(updated.compactMap { $0.bundleID?.lowercased() })
+        var addedAny = false
+        for fresh in source where !updatedPIDs.contains(fresh.pid) {
+            if let bid = fresh.bundleID?.lowercased(), updatedBundleIDs.contains(bid) {
+                continue
+            }
+            updated.append(fresh)
+            addedAny = true
+        }
+
+        return InteractiveAppendResult(
+            groups: updated,
+            addedAny: addedAny,
+            upgradedPlaceholder: upgradedPlaceholder,
+            windowsChanged: windowsChanged,
+            hoveredWindowsChanged: hoveredWindowsChanged
+        )
+    }
+
+    /// 后台刷来的新名单落地；交互期间不动已有图标顺序（防鼠标底下重排），仅把新启动 App 平滑追加到尾部。
     private func applyAlwaysOnGroups(
         _ ordered: [AppGroup],
         launchables newLaunchables: [DockAppsProvider.LaunchableApp]
     ) {
         guard isShowingPersistentStrip else { return }
+        let orderedWithLaunching = appendingLaunchingPlaceholders(to: ordered)
 
         let interacting = isInAlwaysOnInteraction
         if interacting {
-            // 交互期间同样走稳定顺序：以「暂存名单（没就当前名单）」为基准合并，
-            // 存进 pending 等交互结束才落地（防鼠标底下重排）✓
             let merged: [AppGroup]
             if let displayID = alwaysOnDisplayID {
                 merged = mergeAlwaysOnStableOrder(
-                    fresh: ordered,
+                    fresh: orderedWithLaunching,
                     displayID: displayID,
                     fallbackBase: pendingAlwaysOnGroups ?? groups
                 )
             } else {
-                merged = ordered
+                merged = orderedWithLaunching
             }
-            pendingAlwaysOnGroups = merged
-            pendingAlwaysOnLaunchables = newLaunchables
 
-            // 就地更新已存在 PID 的 windows（计数点实时跟上），**不动顺序**
-            var updated = groups
-            var byPID: [pid_t: AppGroup] = [:]
-            for group in merged { byPID[group.pid] = group }
-            var hoveredWindowsChanged = false
-            for idx in updated.indices {
-                guard let fresh = byPID[updated[idx].pid] else { continue }
-                guard updated[idx].windows.count != fresh.windows.count
-                    || updated[idx].windows.map(\.wid) != fresh.windows.map(\.wid) else { continue }
-                if idx == hoveredAppIndex { hoveredWindowsChanged = true }
-                updated[idx].windows = fresh.windows
+            guard !showingLaunchSegment else {
+                pendingAlwaysOnGroups = merged
+                pendingAlwaysOnLaunchables = newLaunchables
+                return
             }
-            if updated.map(\.windows).map({ $0.map(\.wid) }) != groups.map(\.windows).map({ $0.map(\.wid) }) {
-                groups = updated
-                // 只窗口增减（PID 集合与顺序都没动）⇒ 槽位原地换 group：计数点跟上，
-                // 外框与 progress 一个像素都不动（演不得弹簧，这是「同一批 App」的事）✓
+
+            let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap {
+                groups.indices.contains($0) ? groups[$0].pid : nil
+            }
+            let hoveredBundleNow: String? = hoveredAppIndex.flatMap {
+                groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil
+            }
+            let result = buildInteractiveAppendedGroups(current: groups, source: merged)
+            let hasDeferredChanges = result.groups.map(\.pid) != merged.map(\.pid)
+            pendingAlwaysOnGroups = hasDeferredChanges ? merged : nil
+            pendingAlwaysOnLaunchables = hasDeferredChanges ? newLaunchables : nil
+
+            if result.addedAny || result.upgradedPlaceholder {
+                transitionVisibleStripGroups(to: result.groups, launchables: newLaunchables)
+                reconcileHoverAfterGroupsChange(
+                    previousHoveredPID: hoveredPIDNow,
+                    previousHoveredBundleID: hoveredBundleNow,
+                    on: activeScreen
+                )
+                relayoutAlwaysOnStripInPlace()
+                return
+            }
+
+            if result.windowsChanged {
+                groups = result.groups
                 refreshRunningSlotGroups()
             }
-            if hoveredWindowsChanged, let idx = hoveredAppIndex, let screen = activeScreen {
-                updateTray(for: idx, on: screen)
+            if result.hoveredWindowsChanged, let idx = hoveredAppIndex, let screen = activeScreen {
+                if groups[idx].windows.isEmpty {
+                    hideTray()
+                } else {
+                    updateTray(for: idx, on: screen)
+                }
             }
             return
         }
@@ -363,36 +498,88 @@ extension DockController {
         let hoveredPID: pid_t? = hoveredAppIndex.flatMap {
             groups.indices.contains($0) ? groups[$0].pid : nil
         }
+        let hoveredBundle: String? = hoveredAppIndex.flatMap {
+            groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil
+        }
         let resolvedGroups: [AppGroup]
         if let displayID = alwaysOnDisplayID {
-            resolvedGroups = mergeAlwaysOnStableOrder(fresh: ordered, displayID: displayID, fallbackBase: groups)
+            resolvedGroups = mergeAlwaysOnStableOrder(
+                fresh: orderedWithLaunching,
+                displayID: displayID,
+                fallbackBase: groups
+            )
         } else {
-            resolvedGroups = ordered
+            resolvedGroups = orderedWithLaunching
         }
         // ★ 唯一落地点：真增删 App 时演弹簧伸缩；其余（纯 windows 变化 / 顺序没动）就地同步，不演 ✓
-        transitionAlwaysOnGroups(to: resolvedGroups, launchables: newLaunchables)
-        if let hoveredPID {
-            if let newIndex = groups.firstIndex(where: { $0.pid == hoveredPID }) {
-                hoveredAppIndex = newIndex
-                selectedWindowIndex = min(selectedWindowIndex, max(0, groups[newIndex].windows.count - 1))
-                if trayPanel?.isVisible == true, let screen = activeScreen {
-                    updateTray(for: newIndex, on: screen)
-                }
-            } else {
-                // 悬停的那个 App 已经不在名单里（退出 / 隐藏）⇒ 安全复位
-                hoveredAppIndex = nil
-                selectedWindowIndex = 0
-                isSideChipStackExpanded = false
-                hideTray()
-            }
-        } else if hoveredAppIndex != nil {
-            // 原本有 hover 但下标已越界 ⇒ 同样复位
-            hoveredAppIndex = nil
-            selectedWindowIndex = 0
-            isSideChipStackExpanded = false
-            hideTray()
-        }
+        transitionVisibleStripGroups(to: resolvedGroups, launchables: newLaunchables)
+        reconcileHoverAfterGroupsChange(
+            previousHoveredPID: hoveredPID,
+            previousHoveredBundleID: hoveredBundle,
+            on: activeScreen
+        )
         relayoutAlwaysOnStripInPlace()
+    }
+
+    /// 收到启动状态瞬时变化时，立即在常驻条带上同步启动占位槽位（不等 0.25s 防抖枚举）。
+    func syncAlwaysOnLaunchingPlaceholdersImmediately() {
+        guard isShowingPersistentStrip else { return }
+        let launchingSet = Set(launchingBundleIDsInOrder().map { $0.lowercased() })
+        let baseSource = (isInAlwaysOnInteraction ? (pendingAlwaysOnGroups ?? groups) : groups)
+            .filter { group in
+                if group.pid > 0 { return true }
+                guard let bid = group.bundleID?.lowercased() else { return false }
+                return launchingSet.contains(bid)
+            }
+        let updated = appendingLaunchingPlaceholders(to: baseSource)
+        let newLaunchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+
+        if isInAlwaysOnInteraction {
+            let merged: [AppGroup]
+            if let displayID = alwaysOnDisplayID {
+                merged = mergeAlwaysOnStableOrder(
+                    fresh: updated,
+                    displayID: displayID,
+                    fallbackBase: pendingAlwaysOnGroups ?? groups
+                )
+            } else {
+                merged = updated
+            }
+
+            guard !showingLaunchSegment else {
+                pendingAlwaysOnGroups = merged
+                pendingAlwaysOnLaunchables = newLaunchables
+                return
+            }
+
+            let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap {
+                groups.indices.contains($0) ? groups[$0].pid : nil
+            }
+            let hoveredBundleNow: String? = hoveredAppIndex.flatMap {
+                groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil
+            }
+            let result = buildInteractiveAppendedGroups(current: groups, source: merged)
+            let hasDeferredChanges = result.groups.map(\.pid) != merged.map(\.pid)
+            pendingAlwaysOnGroups = hasDeferredChanges ? merged : nil
+            pendingAlwaysOnLaunchables = hasDeferredChanges ? newLaunchables : nil
+
+            if result.addedAny || result.upgradedPlaceholder {
+                transitionVisibleStripGroups(to: result.groups, launchables: newLaunchables)
+                reconcileHoverAfterGroupsChange(
+                    previousHoveredPID: hoveredPIDNow,
+                    previousHoveredBundleID: hoveredBundleNow,
+                    on: activeScreen
+                )
+                relayoutAlwaysOnStripInPlace()
+            }
+            return
+        }
+
+        guard updated.map(\.pid) != groups.map(\.pid) else {
+            launchables = newLaunchables
+            return
+        }
+        applyAlwaysOnGroups(baseSource, launchables: newLaunchables)
     }
 
     /// terminate / hide：立即从常驻名单里剪掉该 PID 并原地重排（hover 失效则安全重置）。
@@ -403,25 +590,17 @@ extension DockController {
         let hoveredPID: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
         var remaining = groups
         remaining.removeAll { $0.pid == pid }
-        transitionAlwaysOnGroups(to: remaining)
+        transitionVisibleStripGroups(to: remaining)
         // 稳定槽位顺序同步剪掉，否则它会在下一次合并里“诈尸”般地占一个空位置 ✓
         if let displayID = alwaysOnDisplayID {
             alwaysOnStableOrderByDisplay[displayID]?.removeAll { $0 == pid }
         }
 
-        if let hoveredPID, hoveredPID != pid, let newIndex = groups.firstIndex(where: { $0.pid == hoveredPID }) {
-            hoveredAppIndex = newIndex
-            let windowCount = groups[newIndex].windows.count
-            selectedWindowIndex = min(selectedWindowIndex, max(0, windowCount - 1))
-            if trayPanel?.isVisible == true, let screen = activeScreen {
-                updateTray(for: newIndex, on: screen)
-            }
-        } else if hoveredPID != nil {
-            hoveredAppIndex = nil
-            selectedWindowIndex = 0
-            isSideChipStackExpanded = false
-            hideTray()
-        }
+        reconcileHoverAfterGroupsChange(
+            previousHoveredPID: hoveredPID,
+            previousHoveredBundleID: nil,
+            on: activeScreen
+        )
 
         if isShowingPersistentStrip { relayoutAlwaysOnStripInPlace() }
     }
@@ -443,7 +622,7 @@ extension DockController {
     /// 把渲染槽**立即**同步为 `groups`（全员 progress = 1、无幽灵槽），并取消在途 morph。
     ///
     /// 首屏开局 / 换屏 / 全屏进入退出 / 关常驻 / 未启动段 / dismiss 一律走这条 ——
-    /// 动画只留给「常驻条带已经稳稳在屏上」的增删（见 `shouldAnimateAlwaysOnGroupChange`）✓
+    /// 动画只留给「可见条带已经稳稳在屏上」的增删（见 `shouldAnimateVisibleStripGroupChange`）✓
     func syncRunningSlotsImmediately() {
         stripMorphStartWork?.cancel()
         stripMorphStartWork = nil
@@ -471,13 +650,24 @@ extension DockController {
 
     /// 这一次名单替换该不该演弹簧？
     ///
-    /// 只给「常驻条带已经稳稳在屏上」的增删演。首屏开局 / 换屏 / 全屏避让 / 关闭常驻 / 未启动段
+    /// 只给「可见条带已经稳稳在屏上」（自动隐藏或常驻）的增删演。首屏开局 / 换屏 / 全屏避让 / 关闭常驻 / 未启动段
     /// 都有自己整块滑入滑出的动画，再叠一层伸缩只会互相打架 ⇒ 一律走 `syncRunningSlotsImmediately` ✓
-    private func shouldAnimateAlwaysOnGroupChange(from old: [AppGroup], to new: [AppGroup]) -> Bool {
-        guard isShowingPersistentStrip, isVisible, hasRevealedInSession,
+    private func isOnlySyntheticPIDUpgrade(from old: [AppGroup], to new: [AppGroup]) -> Bool {
+        guard old.count == new.count, !old.isEmpty else { return false }
+        return zip(old, new).allSatisfy { o, n in
+            o.pid == n.pid
+                || (o.pid < 0 && o.bundleID != nil && o.bundleID?.lowercased() == n.bundleID?.lowercased())
+        }
+    }
+
+    private func shouldAnimateVisibleStripGroupChange(from old: [AppGroup], to new: [AppGroup]) -> Bool {
+        guard isVisible, hasRevealedInSession,
               !showingLaunchSegment, !isEnteringStrip, !isExitingStrip else { return false }
         // 空态 ↔ 有项：玻璃壳该整块长 / 缩（老行为，零风险），不拉幽灵槽
         guard !old.isEmpty, !new.isEmpty else { return false }
+        if isOnlySyntheticPIDUpgrade(from: old, to: new) {
+            return false
+        }
         return old.map(\.pid) != new.map(\.pid)
     }
 
@@ -489,7 +679,7 @@ extension DockController {
             && abs(a.height - b.height) < tolerance
     }
 
-    /// **常驻名单替换的唯一入口**（`applyAlwaysOnGroups` / `prunePIDFromAlwaysOnGroups` / 暂存落地 都走这里）。
+    /// **可见条带名单替换的统一入口**（常驻态与自动隐藏态增删 / 暂存落地 / 实时刷新均走这里）。
     ///
     /// 增删 App 时演「玻璃壳与图标列同步弹簧伸缩」：
     ///   · 退出的 App 留在**原槽位**收拢（progress 1 → 0），收完才从槽位表里删；
@@ -497,15 +687,58 @@ extension DockController {
     ///   · 外框**不逐帧 setFrame**（那会抖、还会把退出图标的投影裁掉）：先撑成「新旧目标的包络窗框」，
     ///     动画期间窗框一行代码不动，收尾那一刻再静默收紧到目标框（`display: false`，0 像素跳动）✓
     ///   · 绝不改 `glassEpoch`（macOS 26 的 `.glassEffect` 会整块重建 ⇒ 闪一下 ✗）
-    func transitionAlwaysOnGroups(
+    func transitionVisibleStripGroups(
         to newGroups: [AppGroup],
         launchables newLaunchables: [DockAppsProvider.LaunchableApp]? = nil
     ) {
         let oldGroups = groups
-        guard shouldAnimateAlwaysOnGroupChange(from: oldGroups, to: newGroups) else {
+        guard shouldAnimateVisibleStripGroupChange(from: oldGroups, to: newGroups) else {
+            let oldHasToggle = showsTailToggleButton
+            let pidsUnchanged = oldGroups.map(\.pid) == newGroups.map(\.pid)
+            let syntheticUpgradeOnly = !pidsUnchanged && isOnlySyntheticPIDUpgrade(from: oldGroups, to: newGroups)
             groups = newGroups
             if let newLaunchables { launchables = newLaunchables }
+
+            if (pidsUnchanged || syntheticUpgradeOnly),
+               stripMorphTargetWindowFrame != nil,
+               oldHasToggle == showsTailToggleButton,
+               !showingLaunchSegment,
+               hasRevealedInSession,
+               !isEnteringStrip,
+               !isExitingStrip {
+                if syntheticUpgradeOnly {
+                    var upgradeByLowerBundleID: [String: AppGroup] = [:]
+                    var groupByPID: [pid_t: AppGroup] = [:]
+                    for g in newGroups {
+                        groupByPID[g.pid] = g
+                        if let bid = g.bundleID?.lowercased(), upgradeByLowerBundleID[bid] == nil {
+                            upgradeByLowerBundleID[bid] = g
+                        }
+                    }
+                    runningSlots = runningSlots.map { slot in
+                        if let exact = groupByPID[slot.pid] {
+                            return RunningStripSlot(pid: exact.pid, group: exact, isExiting: slot.isExiting, progress: slot.progress)
+                        }
+                        if slot.pid < 0,
+                           let bid = slot.group.bundleID?.lowercased(),
+                           let upgraded = upgradeByLowerBundleID[bid] {
+                            return RunningStripSlot(pid: upgraded.pid, group: upgraded, isExiting: slot.isExiting, progress: slot.progress)
+                        }
+                        return slot
+                    }
+                } else {
+                    refreshRunningSlotGroups()
+                }
+                return
+            }
+
             syncRunningSlotsImmediately()
+            if isVisible, !isExitingStrip,
+               let screen = activeScreen
+                   ?? activeDisplayID.flatMap({ Self.screen(for: $0) })
+                   ?? alwaysOnDisplayID.flatMap({ Self.screen(for: $0) }) {
+                layoutAndShowStrip(on: screen)
+            }
             return
         }
 
@@ -528,6 +761,7 @@ extension DockController {
         stripMorphTargetWindowFrame = nil
 
         guard let screen = activeScreen
+            ?? activeDisplayID.flatMap({ Self.screen(for: $0) })
             ?? alwaysOnDisplayID.flatMap({ Self.screen(for: $0) })
             ?? NSScreen.main,
             let panel = stripPanel else {
@@ -600,12 +834,22 @@ extension DockController {
         panel.orderFrontRegardless()
         currentStripContentRect = targetContentRect
         syncPanelMousePassthrough()
-        syncWindowReserveGuard()
+        if isShowingPersistentStrip {
+            syncWindowReserveGuard()
+        }
 
-        // e) 第 0 帧：老槽位原样留在老位置；新 App 在目标槽位上 progress = 0；退出的打上 isExiting
+        // e) 第 0 帧：老槽位原样留在老位置；负占位 PID 同 bundleID 升级为正 PID 时原地继承 progress = 1；
+        //    真正新 App 在目标槽位上 progress = 0；退出的打上 isExiting
         var slotsByPID: [pid_t: RunningStripSlot] = [:]
-        for slot in oldSlots { slotsByPID[slot.pid] = slot }
+        var syntheticSlotByLowerBundleID: [String: RunningStripSlot] = [:]
+        for slot in oldSlots {
+            slotsByPID[slot.pid] = slot
+            if slot.pid < 0, let bid = slot.group.bundleID?.lowercased(), syntheticSlotByLowerBundleID[bid] == nil {
+                syntheticSlotByLowerBundleID[bid] = slot
+            }
+        }
         let newPIDs = Set(newGroups.map(\.pid))
+        var consumedSyntheticPIDs = Set<pid_t>()
         var initialSlots: [RunningStripSlot] = newGroups.map { group in
             if var kept = slotsByPID[group.pid] {
                 // 正在退场的 PID 又重新出现（刚关的窗又开了）⇒ 取消退出标记，接着长回原位 ✓
@@ -613,9 +857,16 @@ extension DockController {
                 kept.isExiting = false
                 return kept
             }
+            if group.pid > 0,
+               let bid = group.bundleID?.lowercased(),
+               let upgradedFrom = syntheticSlotByLowerBundleID[bid] {
+                consumedSyntheticPIDs.insert(upgradedFrom.pid)
+                return RunningStripSlot(pid: group.pid, group: group, isExiting: false, progress: upgradedFrom.progress)
+            }
             return RunningStripSlot(pid: group.pid, group: group, isExiting: false, progress: 0)
         }
-        for (oldIndex, slot) in oldSlots.enumerated() where !newPIDs.contains(slot.pid) {
+        for (oldIndex, slot) in oldSlots.enumerated()
+            where !newPIDs.contains(slot.pid) && !consumedSyntheticPIDs.contains(slot.pid) {
             var ghost = slot
             ghost.isExiting = true   // progress 保留当前值（通常 1）⇒ 从现在的姿态开始收，不跳
             initialSlots.insert(ghost, at: min(oldIndex, initialSlots.count))
@@ -631,7 +882,14 @@ extension DockController {
         }
 
         // g) 跨过 SwiftUI 的首次提交再起跑（同一拍里连改两次 @Published，SwiftUI 只看最后一帧 ✗）
-        let hasNewcomer = newGroups.contains { !oldPIDs.contains($0.pid) }
+        let upgradedBundleIDs = Set(
+            oldSlots.filter { consumedSyntheticPIDs.contains($0.pid) }
+                .compactMap { $0.group.bundleID?.lowercased() }
+        )
+        let hasNewcomer = newGroups.contains { group in
+            !oldPIDs.contains(group.pid)
+                && !(group.bundleID.map { upgradedBundleIDs.contains($0.lowercased()) } ?? false)
+        }
         let spring: Animation = hasNewcomer
             ? .spring(response: 0.30, dampingFraction: 0.78)   // 有新 App 长出来：稍微带点弹
             : .spring(response: 0.24, dampingFraction: 0.88)   // 纯退出：干脆收拢，别晃
@@ -780,6 +1038,8 @@ extension DockController {
         windowReserveGuard.disable()
         // 先置隐藏态，`endAlwaysOnInteraction` 里的原地重排才不会把条带又摆出来
         isHiddenForFullscreen = true
+        pendingAlwaysOnGroups = nil
+        pendingAlwaysOnLaunchables = nil
         endAlwaysOnInteraction(exitLaunchSegment: true)
         openFallbackWork?.cancel()
         openFallbackWork = nil
@@ -793,6 +1053,7 @@ extension DockController {
         // 全屏避让是静默收起：渲染槽同步清空，绝不能留个幽灵槽让下次回来先长一下 ✗
         syncRunningSlotsImmediately()
         hasRevealedInSession = false
+        stopWindowWatch()
         removeAlwaysOnNearFieldMonitors()
         removeMonitors()
         hidePanelsImmediately()
@@ -820,6 +1081,7 @@ extension DockController {
         if isVisible {
             // 全屏临时唤起的条带恰好开着 ⇒ 先收掉临时交互，再原地按常驻重排
             endAlwaysOnInteraction(exitLaunchSegment: true)
+            startWindowWatch(interval: 1.0)
             onAlwaysOnDisplayStateChanged?(resolvedDisplayID)
             refreshAlwaysOnGroupsSoon()
             return
@@ -828,11 +1090,14 @@ extension DockController {
         isVisible = true
         hasRevealedInSession = true
         glassEpoch &+= 1
-        launchables = DockAppsProvider.launchables(excluding: DockAppsProvider.runningSet())
-        if let resolvedDisplayID, let cached = freshGroupsByDisplay[resolvedDisplayID] {
-            groups = mergeAlwaysOnStableOrder(fresh: cached.groups, displayID: resolvedDisplayID)
+        launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+        let baseGroups = filterAliveGroups(resolvedDisplayID.flatMap { freshGroupsByDisplay[$0]?.groups } ?? [])
+        let withLaunching = appendingLaunchingPlaceholders(to: baseGroups)
+        if let resolvedDisplayID, !withLaunching.isEmpty {
+            groups = mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: resolvedDisplayID)
         }
         applyPanelChrome()
+        startWindowWatch(interval: 1.0)
         layoutAndShowStrip(on: screen)
         onAlwaysOnDisplayStateChanged?(resolvedDisplayID)
         refreshAlwaysOnGroupsSoon()
@@ -987,7 +1252,7 @@ extension DockController {
                 pendingAlwaysOnGroups = nil
                 let pendingLaunchables = pendingAlwaysOnLaunchables
                 pendingAlwaysOnLaunchables = nil
-                transitionAlwaysOnGroups(to: pending, launchables: pendingLaunchables)
+                transitionVisibleStripGroups(to: pending, launchables: pendingLaunchables)
             } else if let pendingLaunchables = pendingAlwaysOnLaunchables {
                 pendingAlwaysOnLaunchables = nil
                 launchables = pendingLaunchables
@@ -1022,7 +1287,7 @@ extension DockController {
             pendingAlwaysOnGroups = nil
             let pendingLaunchables = pendingAlwaysOnLaunchables
             pendingAlwaysOnLaunchables = nil
-            transitionAlwaysOnGroups(to: pending, launchables: pendingLaunchables)
+            transitionVisibleStripGroups(to: pending, launchables: pendingLaunchables)
         } else if let pendingLaunchables = pendingAlwaysOnLaunchables {
             pendingAlwaysOnLaunchables = nil
             launchables = pendingLaunchables
@@ -1068,6 +1333,7 @@ extension DockController {
         let startedAt = CFAbsoluteTimeGetCurrent()
 
         Task.detached(priority: .userInitiated) {
+            let sigWIDs = Self.captureOnScreenLayer0WIDs()
             let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
             // 只有真要的时候才碰 Dock plist / LaunchServices（同步 IO + Bundle 解析，很贵）
             let candidates = needsCandidates ? DockAppsProvider.computeCandidates() : nil
@@ -1077,6 +1343,7 @@ extension DockController {
                 guard let self else { return }
                 self.alwaysOnRefreshInFlight = false
                 guard self.isAlwaysOnActive, self.alwaysOnDisplayID == displayID else { return }
+                self.lastObservedLayer0WIDs = sigWIDs
 
                 let targetScreen = Self.screen(for: displayID) ?? self.activeScreen ?? screen
                 var ordered = WindowEnumerator.orderByMRU(raw, on: targetScreen)
@@ -1100,7 +1367,7 @@ extension DockController {
                 }
                 self.applyAlwaysOnGroups(
                     ordered,
-                    launchables: DockAppsProvider.launchables(excluding: running)
+                    launchables: DockAppsProvider.launchables(excluding: self.effectiveRunningSet(base: running))
                 )
             }
         }

@@ -493,13 +493,47 @@ enum WindowFocuser {
 
     // MARK: - T12 破坏性键盘操作(Q/W/M,公共 AX/NSRunningApplication,动作仍收口于此)
 
-    /// W:关闭窗口——按它的关闭按钮(等价用户点红灯,尊重 App 的"是否保存"询问)
+    /// W:关闭窗口——按它的关闭按钮(等价用户点红灯,尊重 App 的"是否保存"询问)。
+    /// 后台 `.userInteractive` 队列执行，优先命中预缓存的 `AXUIElement`（跳过 `kAXWindowsAttribute` 扫描），
+    /// 缓存失效时自动淘汰并退回枚举重找，避免主线程被目标 App 的 3 次同步 AX IPC 阻塞 ✓
     static func close(window w: WindowRecord) {
-        guard let element = axWindowElement(pid: w.pid, wid: w.wid) else { return }
-        var button: AnyObject?
-        guard AXUIElementCopyAttributeValue(element, kAXCloseButtonAttribute as CFString, &button) == .success,
-              let closeButton = button as! AXUIElement? else { return }
-        AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
+        let pid = w.pid
+        let wid = w.wid
+        let owner = w.ownerName
+        DispatchQueue.global(qos: .userInteractive).async {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let outcome = closeWithinApp(pid: pid, wid: wid)
+            if isTraceEnabled, (CFAbsoluteTimeGetCurrent() - t0) * 1000 >= 20 {
+                glog(String(format: "[T12] AX close(后台) 用时 %.0fms ok=%@ cache=%@ @%@",
+                            (CFAbsoluteTimeGetCurrent() - t0) * 1000,
+                            outcome.closed ? "true" : "false",
+                            outcome.cacheHit ? "hit" : "miss",
+                            owner))
+            }
+        }
+    }
+
+    nonisolated private static func closeWithinApp(pid: pid_t, wid: CGWindowID) -> (closed: Bool, cacheHit: Bool) {
+        func pressClose(on element: AXUIElement) -> Bool {
+            var button: AnyObject?
+            guard AXUIElementCopyAttributeValue(element, kAXCloseButtonAttribute as CFString, &button) == .success,
+                  let closeButton = button as! AXUIElement? else { return false }
+            return AXUIElementPerformAction(closeButton, kAXPressAction as CFString) == .success
+        }
+
+        if let cached = cachedAXElement(pid: pid, wid: wid) {
+            if pressClose(on: cached) {
+                evictAXElement(wid: wid)
+                return (true, true)
+            }
+            evictAXElement(wid: wid)
+        }
+        guard let element = axWindowElement(pid: pid, wid: wid) else {
+            return (false, false)
+        }
+        let ok = pressClose(on: element)
+        evictAXElement(wid: wid)
+        return (ok, false)
     }
 
     /// M:最小化窗口(进 Dock;被收走的窗按 CONTEXT.md 归"不可见窗",下次枚举自动消失)
