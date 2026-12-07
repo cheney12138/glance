@@ -20,6 +20,17 @@ enum NativeDockTakeover {
     private nonisolated static let orientationKey = "orientation" as CFString
     private nonisolated static let doubleEqualityTolerance = 0.0001
     private nonisolated static let lock = NSLock()
+    /// 本进程正处于短时自重启交接（如三指驱动自愈 1s 后拉起新实例）：
+    /// 退出时跳过还原原生 Dock（保留标记与原始快照），由新实例无缝命中快路径，
+    /// 彻底避免 1 秒内连续两次 `killall Dock` 令顶部菜单栏闪一下 ✓
+    private nonisolated(unsafe) static var suppressRestoreForSelfRelaunch = false
+
+    /// 供短时自重启路径（仅确认新实例 helper 已成功拉起后）调用：退出时保留接管态不触发 `killall Dock`。
+    nonisolated static func markSelfRelaunching() {
+        lock.lock()
+        suppressRestoreForSelfRelaunch = true
+        lock.unlock()
+    }
 
     // MARK: - 公开入口
 
@@ -61,6 +72,10 @@ enum NativeDockTakeover {
     nonisolated static func restoreIfNeeded() {
         lock.lock()
         defer { lock.unlock() }
+        if suppressRestoreForSelfRelaunch {
+            glog("[Dock接管] 自重启交接：跳过退出期还原与 killall Dock（保留原值快照由新实例无缝承接 ✓）")
+            return
+        }
         guard markerExistsLocked() || hasRawSnapshotLocked() else { return }
         restoreLocked(forceDefaultIfMissing: false, waitForExit: true)
     }

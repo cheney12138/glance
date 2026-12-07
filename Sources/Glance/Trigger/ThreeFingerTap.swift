@@ -263,7 +263,13 @@ final class ThreeFingerTap {
         let t = Process()
         t.executableURL = URL(fileURLWithPath: "/bin/sh")
         t.arguments = ["-c", "sleep 1; /usr/bin/open -n \"\(path)\""]
-        try? t.run()
+        do {
+            try t.run()
+            // 仅在自重启 helper 确实已启动后，才在退出期保留原生 Dock 接管态，避免 1 秒内连续两次 killall Dock 闪菜单栏 ✓
+            NativeDockTakeover.markSelfRelaunching()
+        } catch {
+            glog("[指点按] ⚠️ 无法拉起自重启 helper：\(error.localizedDescription)")
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             NSApp.terminate(nil)     // 干净退出:原生热键归还会照常跑 ✓
         }
