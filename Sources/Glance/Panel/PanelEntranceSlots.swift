@@ -149,7 +149,7 @@ extension PanelController {
         guard glass.contains(p) else { return }
         // ★ **热区内缩**(2026-09-19 用户实报「碰到边边就选中」):hover 选中要求指针
         //   落在格子内缩后的中心区(见 pointerInRingHotZone);点按确认走点按手势不受影响。
-        let x = p.x - glass.minX - ringContentLeftInset - PanelMetrics.rowPadX + PanelMetrics.iconGap / 2
+        let x = p.x - ringTilesOriginX(in: glass)
         guard x >= 0 else { return }
         let i = RingGrid.index(atX: x, icon: PanelMetrics.icon, gap: PanelMetrics.iconGap)
         guard pointerInRingHotZone(i) else { return }

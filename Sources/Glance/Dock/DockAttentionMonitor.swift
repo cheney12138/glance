@@ -575,7 +575,17 @@ final class DockAttentionMonitor {
 
         var nextKnown: [String: Set<CGWindowID>] = [:]
         for bid in runningRegularBundleIDs {
-            nextKnown[bid] = Set(currentByBundle[bid]?.windows.map(\.wid) ?? [])
+            var known = Set(currentByBundle[bid]?.windows.map(\.wid) ?? [])
+            // ★ 2026-12-08 病例（退出 Chrome 全屏回桌面时 7 个桌面 App 集体误报并弹出 Obsidian 轻唤芯片）：
+            //   停留在全屏 Space 时，桌面 Space 的原有窗口暂离 `.optionOnScreenOnly`，但仍挂在原活 Space 上；
+            //   不能把它们从基线抹成 0 窗（否则切回桌面时抢在 `activeSpaceDidChange` 之前轮询会全员误判为「0 窗新弹窗」）。
+            //   仅剔除真正销毁或 `orderOut:` 脱离全部 Space 的窗口，仍挂在活 Space 上的旧窗留在基线里 ✓
+            if let prev = knownWindowIDsByBundleID[bid] {
+                for wid in prev.subtracting(known) where WindowFocuser.anyWindowHasLiveSpace([wid]) {
+                    known.insert(wid)
+                }
+            }
+            nextKnown[bid] = known
         }
 
         if !windowBaselinePrimed || resyncBaselineOnly {
@@ -594,7 +604,12 @@ final class DockAttentionMonitor {
             }
         }
 
-        var alerted: [String] = []
+        struct PendingAlert {
+            let bid: String
+            let matchedWIDs: Set<CGWindowID>
+            let viaStandardWindowFallback: Bool
+        }
+        var pendingAlerts: [PendingAlert] = []
         let nowDate = Date()
 
         for (bid, snapshot) in currentByBundle {
@@ -622,9 +637,29 @@ final class DockAttentionMonitor {
                 allowStandardWindow: allowStandardWindow
             )
             if !matchedWIDs.isEmpty {
-                alerted.append(bid)
-                attentionTriggerWindowIDsByBundleID[bid, default: []].formUnion(matchedWIDs)
+                pendingAlerts.append(PendingAlert(
+                    bid: bid,
+                    matchedWIDs: matchedWIDs,
+                    viaStandardWindowFallback: allowStandardWindow
+                ))
             }
+        }
+
+        // 兜底防线（如冷启动时已在全屏 Space、首次切回桌面）：同一轮轮询里 ≥2 个后台应用集体通过
+        // 「0 窗/换窗 → 单标准窗」冒头，实为 Space / 屏幕切换过渡，跳过本轮标准窗提醒并同步基线 ✓
+        let standardBurstCount = pendingAlerts.filter(\.viaStandardWindowFallback).count
+        let suppressStandardBurst = standardBurstCount >= 2
+        if suppressStandardBurst {
+            glog("[Dock提醒] 同拍检测到 \(standardBurstCount) 个后台应用集体上屏（疑为切 Space/退出全屏过渡），跳过标准窗提醒并同步基线")
+        }
+
+        var alerted: [String] = []
+        for item in pendingAlerts {
+            if suppressStandardBurst && item.viaStandardWindowFallback {
+                continue
+            }
+            alerted.append(item.bid)
+            attentionTriggerWindowIDsByBundleID[item.bid, default: []].formUnion(item.matchedWIDs)
         }
 
         knownWindowIDsByBundleID = nextKnown

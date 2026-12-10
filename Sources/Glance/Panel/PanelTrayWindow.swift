@@ -103,11 +103,18 @@ extension PanelController {
     /// 托盘窗几何的**唯一来源**(P0-2):尺寸与原点都在 `TrayGeometry` 里算,这里只负责喂输入。
     /// 原来这里有一份"窗口尺寸"的算法 —— 它与 `previewFrame()` 的 x、与视图的内容尺寸是三本账,
     /// 只要取整规则或取数来源差一点就互相改(实机:一局 100+ / 104 / 335 次重排)⇒ 已并入 TrayGeometry ✓。
-    /// 面板**内容**(玻璃)在本屏坐标里的矩形。面板窗口 = 内容 + 四周 shadowPadStrip,所以窗口往内收
-    /// 一圈就是玻璃。与 `previewContentRect()` 同一个口径(ADR-0006 的推论:凡判"指针/点击在不在"都用内容矩形)。
+    /// 面板**内容**(玻璃)在本屏坐标里的矩形。窗口可能比当前玻璃宽（如 ⌘Q 收窄或双环取更宽者），
+    /// 玻璃始终在 `panel.frame` 内居中摆放，因此按 `contentSize()` 居中算出的矩形才是真实玻璃边界 ✓
     func panelContentRect() -> NSRect? {
         guard let p = panel, p.isVisible else { return nil }
-        return p.frame.insetBy(dx: PanelMetrics.shadowPadStrip, dy: PanelMetrics.shadowPadStrip)
+        let c = contentSize()
+        guard c.width > 0, c.height > 0 else {
+            return p.frame.insetBy(dx: PanelMetrics.shadowPadStrip, dy: PanelMetrics.shadowPadStrip)
+        }
+        return NSRect(x: p.frame.midX - c.width / 2,
+                      y: p.frame.midY - c.height / 2,
+                      width: c.width,
+                      height: c.height)
     }
 
     /// 托盘**内容**(玻璃)在本屏坐标里的矩形。窗口可能比内容大,所以凡是判"托盘在哪"的地方

@@ -1953,15 +1953,17 @@ final class PanelController: ObservableObject {
         return NSSize(width: w, height: PanelMetrics.rowPadY * 2 + PanelMetrics.icon)
     }
 
-    /// 环内容在**玻璃**里的左缘(2026-09-22)。
+    /// 当前活跃环第 0 格命中带在屏幕坐标系中的左缘 X（与 `RingGrid.iconCenterX`、`PanelView` 同源）。
     ///
-    /// 病例:窗框宽度改成"两环更宽者"之后(为了换环不抖 ✓),**未启动环**比窗框窄 ⇒ 内容居中 ✓,
-    ///   而命中区/帧拍仍在按"内容从玻璃左缘开始"算 ✗ ⇒ 整排选中**右移**,
-    ///   用户实报:「目前未启动环指针 hover 选中的位置, 跟 app 是对不齐的」✓
-    /// ⇒ 命中的横坐标必须**同时**扣掉这个居中偏移(主环偏移为 0 ⇒ 只有未启动环看得出 ✓)。
-    var ringContentLeftInset: CGFloat {
-        let w = ringContentWidth(launch: entrySelected)
-        return (ringWindowWidth() - w) / 2
+    /// 病例（2026-12-09）：`panelContentRect()` 已按 `contentSize()` 在 `panel.frame` 内居中算出真实玻璃矩形，
+    /// 此前又叠加旧 `ringContentLeftInset = (ringWindowWidth() - w) / 2`，导致双环宽度不同时产生双重居中偏移
+    /// （用户需把指针移到第 3 个 App 才能选中第 1 个）。统一从真实玻璃矩形居中扣除当前环实际 `stripW` 后，
+    /// 双环切换、⌘Q 缩窄不改窗框、`minStripWidth` 兜底全部零误差对齐 ✓
+    func ringTilesOriginX(in glass: NSRect) -> CGFloat {
+        let count = entrySelected ? launchables.count : groups.count
+        let n = CGFloat(max(count, 1))
+        let stripW = n * PanelMetrics.icon + max(n - 1, 0) * PanelMetrics.iconGap
+        return glass.minX + (glass.width - stripW) / 2 - PanelMetrics.iconGap / 2
     }
 
     /// 某一环的**内容宽**(纯算术,与 entrySelected 无关 ⇒ 可以随时问"另一环多宽")。

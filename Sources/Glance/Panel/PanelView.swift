@@ -227,6 +227,18 @@ struct PanelView: View {
                     .onTapGesture {
                         if i == controller.appIndex { controller.confirmSelection() } else { controller.hoverApp(i, strict: false) }
                     }
+                    // ★ 2026-12-09 病例（⌘Q 退场不丝滑、旧图标慢渐隐与补位图标叠鬼影）：
+                    //   默认 `.opacity` 跟着外层 260ms 弹簧拖尾巴，退场格带着选中高悬态与新选中格重叠打架；
+                    //   给退场单独配 0.11s 快收（缩小 0.68 + 轻落 6pt + 速隐），在邻格滑入占槽前干净消失 ✓
+                    .transition(
+                        .asymmetric(
+                            insertion: .scale(scale: 0.88).combined(with: .opacity),
+                            removal: .scale(scale: 0.68)
+                                .combined(with: .opacity)
+                                .combined(with: .offset(y: 6))
+                                .animation(MotionPolicy.animation(.easeOut(duration: 0.11), reduced: 0.08))
+                        )
+                    )
                 }
             }
             }

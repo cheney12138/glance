@@ -364,7 +364,10 @@ extension PanelController {
     ///
     /// 为什么要延迟一下:AX 的关闭/最小化是**异步生效**的,立刻枚举会把刚处决的那扇窗
     /// 又枚举回来(于是它在面板里"诈尸"一下再消失)。
-    private func refreshAfterAction(delay: TimeInterval = 0.18) {
+    /// ★ 2026-12-09：默认 `forceReshoot: false`、`resizeWindow: false` ——
+    ///   不在 180ms 动画中途硬切 `panel.setFrame` 砍断 260ms 收窄弹簧，也不抢着全量重拍已有缓存图；
+    ///   若列表意外变长超出窗框，`applyList` 会自动扩窗兜底，缩窄留到下一局开局落位 ✓
+    private func refreshAfterAction(delay: TimeInterval = 0.18, resizeWindow: Bool = false) {
         guard let screen = contextScreen else { return }
         let generation = beginGeneration
         let keepPID = groups.indices.contains(appIndex) ? groups[appIndex].pid : nil
@@ -377,7 +380,8 @@ extension PanelController {
                 let raw = WindowEnumerator.rawGroups(on: screen)
                 await MainActor.run {
                     guard self.isVisible, self.beginGeneration == generation else { return }
-                    self.applyRefreshed(raw, keepPID: keepPID, keepWin: keepWin)
+                    self.applyRefreshed(raw, keepPID: keepPID, keepWin: keepWin,
+                                        forceReshoot: false, resizeWindow: resizeWindow)
                 }
             }
         }
@@ -667,8 +671,13 @@ extension PanelController {
         // ★ 环变短这一拍**可以不动窗框**(2026-10-20 用户:「环的长度缩短没有动画,是直接生硬地缩短」):
         //   窗框保持不变 ⇒ 玻璃在窗里居中、按 SwiftUI 动画**平滑收窄** ⇒ 有动画、又碰不到
         //   AppKit 的窗口 resize(那一族正是 Update Constraints 崩溃的来源 ✗)。下一局开局再按新尺寸就位 ✓
-        if resizeWindow, let panel, let target = centerFrame(for: paddedSize()) {
-            setFrameIfNeeded(panel, target)
+        if let panel, let target = centerFrame(for: paddedSize()) {
+            // 仅在显式要求 resize 或新内容超出当前窗框时才动 NSWindow.frame；
+            // ⌘Q 缩窄期间绝不半途硬切窗框，让 SwiftUI 居中玻璃完整播完 260ms 收窄弹簧 ✓
+            let needsGrow = target.width > panel.frame.width + 0.5 || target.height > panel.frame.height + 0.5
+            if resizeWindow || needsGrow {
+                setFrameIfNeeded(panel, target)
+            }
         }
         updatePreview()
         if !windowsOnly {
@@ -835,7 +844,8 @@ extension PanelController {
     private func dismissIfClickOutside() -> Bool {
         guard let panel, isVisible else { return false }
         let point = NSEvent.mouseLocation
-        let panelRect = panel.frame.insetBy(dx: PanelMetrics.shadowPadStrip, dy: PanelMetrics.shadowPadStrip)
+        let panelRect = panelContentRect()
+            ?? panel.frame.insetBy(dx: PanelMetrics.shadowPadStrip, dy: PanelMetrics.shadowPadStrip)
         guard OutsideClickRule.isOutside(point: point, panelContent: panelRect,
                                          trayContent: previewContentRect()) else { return false }
         dismiss(reason: "面板外点击,放弃")

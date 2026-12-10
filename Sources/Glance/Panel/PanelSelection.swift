@@ -315,7 +315,7 @@ extension PanelController {
     func pointerInRingHotZone(_ i: Int) -> Bool {
         guard let glass = panelContentRect() else { return false }
         let pitch = PanelMetrics.pitch
-        let tileLeft = glass.minX + ringContentLeftInset + PanelMetrics.rowPadX - PanelMetrics.iconGap / 2 + CGFloat(i) * pitch
+        let tileLeft = ringTilesOriginX(in: glass) + CGFloat(i) * pitch
         let rect = CGRect(
             x: tileLeft + PanelMetrics.hoverInsetX,
             y: glass.minY + PanelMetrics.rowPadY + PanelMetrics.hoverInsetY,

@@ -354,6 +354,7 @@ final class FocusReturnOnWindowClose {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let closedName = front.localizedName ?? "?"
         let knownRealSnapshot = knownRealWindowIDs
+        let previouslyFullscreen = hadFullscreenWindow
         let forceAXCheck = !hadVisibleWindow || !allowReturnFocus
 
         probeQueue.async { [weak self] in
@@ -363,6 +364,7 @@ final class FocusReturnOnWindowClose {
                 mruOrder: mruSnapshot,
                 screenQuartzFrames: screenQuartzFrames,
                 knownRealWIDs: knownRealSnapshot,
+                previouslyFullscreen: previouslyFullscreen,
                 forceAXCheck: forceAXCheck,
                 resolveFallbackTarget: allowReturnFocus
             )
@@ -432,6 +434,7 @@ final class FocusReturnOnWindowClose {
         mruOrder: [pid_t],
         screenQuartzFrames: [CGRect],
         knownRealWIDs: Set<CGWindowID>,
+        previouslyFullscreen: Bool,
         forceAXCheck: Bool,
         resolveFallbackTarget: Bool
     ) -> ProbeOutcome {
@@ -469,14 +472,17 @@ final class FocusReturnOnWindowClose {
             }
         }
 
-        // 快速通路：若此前已通过 AX 核验的真实窗口此刻仍在屏幕可见列表中，无需每次鼠标点击重复打跨进程 AX IPC
+        // 快速通路：若此前已通过 AX 核验的真实窗口此刻仍在屏幕可见列表中，无需每次鼠标点击重复打跨进程 AX IPC。
+        // ★ 2026-12-08 病例（刘海屏 Chrome 全屏窗高 1084 < 整屏 1117）：
+        //   快路径没查 AX，绝不能拿 `coversScreen == false` 把此前 AX 已证实的 `hadFullscreenWindow` 抹成 false，
+        //   否则退出全屏时防抖会从 650ms 退化为 20ms/90ms，在 Space 过渡动画中途提前裁决。
         if !forceAXCheck, !knownRealWIDs.isEmpty {
             let stillOnScreenReal = normalWindows.filter { knownRealWIDs.contains($0.wid) }
             if !stillOnScreenReal.isEmpty {
                 let coversScreen = normalWindows.contains { coversAnyScreen($0.bounds, screenQuartzFrames: screenQuartzFrames) }
                 return ProbeOutcome(
                     hasVisibleNormalWindow: true,
-                    hasFullscreenWindow: coversScreen,
+                    hasFullscreenWindow: previouslyFullscreen || coversScreen,
                     hasPopupOrModal: hasPopupOrModal,
                     verifiedRealWIDs: Set(stillOnScreenReal.map(\.wid)),
                     returnTarget: nil
@@ -506,25 +512,45 @@ final class FocusReturnOnWindowClose {
                 let coversScreen = normalWindows.contains { coversAnyScreen($0.bounds, screenQuartzFrames: screenQuartzFrames) }
                 return ProbeOutcome(
                     hasVisibleNormalWindow: true,
-                    hasFullscreenWindow: coversScreen,
+                    hasFullscreenWindow: previouslyFullscreen || coversScreen,
                     hasPopupOrModal: hasPopupOrModal,
                     verifiedRealWIDs: Set(normalWindows.map(\.wid)),
                     returnTarget: nil
                 )
             }
-        } else {
-            // ★ 2026-11-29 病例（Chrome 全屏按 ESC 退出被误切到上一个 App）：
-            //   全屏退出动画中途 `.optionOnScreenOnly` 可能短暂看不到主窗（但主窗并未关闭，AX 仍报非最小化真窗或全屏窗）。
-            //   只要 AX 无响应或明确仍有非最小化真窗，绝不误判为“已关光窗口”。
-            if axPresence == nil || axPresence?.hasRealNonMinimizedWindow == true || axPresence?.hasFullscreenWindow == true {
-                return ProbeOutcome(
-                    hasVisibleNormalWindow: true,
-                    hasFullscreenWindow: axPresence?.hasFullscreenWindow ?? false,
-                    hasPopupOrModal: hasPopupOrModal,
-                    verifiedRealWIDs: [],
-                    returnTarget: nil
-                )
-            }
+        }
+
+        // ★ 2026-11-29 & 2026-12-08 病例（Chrome 退出全屏被误切回上一个 App）：
+        //   全屏退出动画中途，主窗短暂离开 `.optionOnScreenOnly`，但 Chrome 的 `AXUnknown` 辅助/工具栏空壳窗
+        //   （如 1728×115）仍在 `normalWindows` 里；此前这条兜底写在 `else` 里，空壳窗被滤空后直接跳过兜底 ✗。
+        //   只要当前屏没有真实普通窗（无论 `normalWindows` 为空还是只剩空壳/已最小化窗），都必须核对 AX：
+        //   只要 AX 无响应或明确仍有非最小化真窗 / 全屏窗，就绝不误判为“已关光窗口”。
+        if axPresence == nil || axPresence?.hasRealNonMinimizedWindow == true || axPresence?.hasFullscreenWindow == true {
+            return ProbeOutcome(
+                hasVisibleNormalWindow: true,
+                hasFullscreenWindow: axPresence?.hasFullscreenWindow ?? previouslyFullscreen,
+                hasPopupOrModal: hasPopupOrModal,
+                verifiedRealWIDs: [],
+                returnTarget: nil
+            )
+        }
+
+        // ★ 2026-12-08 根治（Chrome 进/出全屏 Space 动画中途被误归还到上一个 App）：
+        //   macOS 上 `.optionOnScreenOnly` 与 `kAXWindowsAttribute` 都只列**当前 Space** 的窗口；
+        //   当 Chrome 窗口在「桌面 Space ↔ 全屏 Space」过渡动画中途（`activeSpaceDidChangeNotification` 尚未到达前），
+        //   两者会同时看不到主窗 `wid=116`，但该真窗并未被关闭或 `orderOut:`，在 WindowServer 侧仍归属活 Space（如 `[820]`）。
+        //   对先前已由 AX 核验的真窗集合（剔除已最小化窗）做 `anyWindowHasLiveSpace` 核验：
+        //   - 真关窗 / 微信 `orderOut:` ⇒ Space 集合为空 `[]`，放行立即归还；
+        //   - 全屏进出跨 Space 过渡 ⇒ 仍在活 Space 上，绝不抢焦并保留 `knownRealWIDs` ✓
+        let survivingCandidateWIDs = knownRealWIDs.subtracting(axPresence?.minimized ?? [])
+        if !survivingCandidateWIDs.isEmpty, WindowFocuser.anyWindowHasLiveSpace(survivingCandidateWIDs) {
+            return ProbeOutcome(
+                hasVisibleNormalWindow: true,
+                hasFullscreenWindow: true,
+                hasPopupOrModal: hasPopupOrModal,
+                verifiedRealWIDs: survivingCandidateWIDs,
+                returnTarget: nil
+            )
         }
 
         guard resolveFallbackTarget, !hasPopupOrModal else {

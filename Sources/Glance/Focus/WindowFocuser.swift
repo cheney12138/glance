@@ -17,6 +17,8 @@ private typealias SLPSSetFrontProcessFn = @convention(c) (
 private typealias SLPSPostEventFn = @convention(c) (
     UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>
 ) -> CGError
+private typealias CGSMainConnectionIDFn = @convention(c) () -> UInt32
+private typealias CGSCopySpacesForWindowsFn = @convention(c) (UInt32, Int32, CFArray) -> CFArray?
 
 private enum SLPS {
     /// _SLPSSetFrontProcessWithOptions:前置进程 + 只前置指定窗口
@@ -24,6 +26,10 @@ private enum SLPS {
     static let setFrontProcess: SLPSSetFrontProcessFn? = lookup("_SLPSSetFrontProcessWithOptions")
     /// SLPSPostEventRecordTo:向 WindowServer 投递一条合成事件记录
     static let postEventRecord: SLPSPostEventFn? = lookup("SLPSPostEventRecordTo")
+    /// 窗口所属 Space 查询（ADR-0002 圈禁区）：用于区分「跨 Space 全屏过渡动画中的真窗（仍挂在某活 Space）」
+    /// 与「已销毁或 orderOut: 的窗口（所属 Space 集合为空）」。符号缺席时安全降级返回 nil。
+    static let mainConnectionID: CGSMainConnectionIDFn? = lookup("CGSMainConnectionID")
+    static let copySpacesForWindows: CGSCopySpacesForWindowsFn? = lookup("CGSCopySpacesForWindows")
 
     private static func lookup<T>(_ name: String, as: T.Type = T.self) -> T? {
         guard let sym = dlsym(dlopen(nil, RTLD_LAZY), name) else { return nil }
@@ -67,6 +73,22 @@ enum WindowFocuser {
     private static let axCacheLimit = 64
     private nonisolated(unsafe) static var axElementCache: [CGWindowID: CachedAXWindow] = [:]
     private nonisolated(unsafe) static var axPrewarmInFlight: Set<CGWindowID> = []
+
+    /// 判断给定窗口 ID 集合中，是否仍有至少一扇挂在某个活用户 Space（含当前 Space、其他桌面及原生全屏 Space）上。
+    /// - 跨 Space 全屏进出动画期间，窗口虽暂离当前 Space 的 `.optionOnScreenOnly` 与 `kAXWindowsAttribute`，
+    ///   但仍归属其原/目标 Space（返回 `true`）；
+    /// - 真正被关闭或 `orderOut:`（如微信 `⌘W`）的窗口会脱离全部 Space（返回 `false`）。
+    /// 私有符号若在未来系统版本不可用，安全降级返回 `false`。
+    nonisolated static func anyWindowHasLiveSpace(_ wids: Set<CGWindowID>) -> Bool {
+        guard !wids.isEmpty,
+              let connFn = SLPS.mainConnectionID,
+              let spacesFn = SLPS.copySpacesForWindows else { return false }
+        let conn = connFn()
+        // 0x7 = kCGSSpaceIncludesCurrent (0x1) | kCGSSpaceIncludesOthers (0x2) | kCGSSpaceIncludesUser (0x4)
+        let arr = wids.map { NSNumber(value: $0) } as CFArray
+        guard let spaces = spacesFn(conn, 0x7, arr) as? [Any] else { return false }
+        return !spaces.isEmpty
+    }
 
     /// 悬停预热目标窗的 `AXUIElement`（Dock hover / 切选窗时后台提前做完 `kAXWindowsAttribute` 扫描），
     /// 点击瞬间 `raiseWithinApp` 直接发 1 条 `kAXRaiseAction` IPC，跳过整套窗口枚举 ✓
