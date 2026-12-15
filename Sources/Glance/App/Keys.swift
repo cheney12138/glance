@@ -113,6 +113,9 @@ enum Keys {
     static let panelMoveFillMinRatio = "panel.moveFillMinRatio"
     /// `debug.trace`
     static let debugTrace = "debug.trace"
+    /// `debug.multitouchInProcess` —— 应急回退开关：关闭独立 `--multitouch-helper` 辅助进程隔离，
+    /// 回退为在主进程内直接加载并运行 `MultitouchSupport`。默认关（false）。
+    static let debugMultitouchInProcess = "debug.multitouchInProcess"
 
     // MARK: launch —— 启动环（未启动 App 名单）
 
@@ -165,6 +168,10 @@ enum Keys {
     static let pointerFourFingerTapLaunchRing = "pointer.fourFingerTapLaunchRing"
     /// `pointer.threeFingerTapPanel`
     static let pointerThreeFingerTapPanel = "pointer.threeFingerTapPanel"
+    /// `pointer.threeFingerDoubleTapSwitch`
+    static let pointerThreeFingerDoubleTapSwitch = "pointer.threeFingerDoubleTapSwitch"
+    /// `pointer.gestureBlacklist` —— 前景处于该名单中的 App 时忽略三指/四指多指手势
+    static let pointerGestureBlacklist = "pointer.gestureBlacklist"
 
     // MARK: switch —— 切换行为
 
@@ -179,6 +186,16 @@ enum Keys {
     static let hapticEnabled = HapticPolicy.defaultsKey
     /// 触感强度档("light"/"medium"/"strong";键名来源同样在 GlanceCore ✓)
     static let hapticStrength = HapticPolicy.strengthKey
+    /// `trackpad.perDeviceProfileEnabled` —— 是否按内建/外接触控板分别设置触感强度与点按灵敏度
+    static let trackpadPerDeviceEnabled = TrackpadProfileStore.perDeviceEnabledKey
+    /// `haptic.strength.builtIn` —— 内建触控板的触感强度档
+    static let hapticStrengthBuiltIn = TrackpadProfileStore.builtInHapticStrengthKey
+    /// `haptic.strength.external` —— 外接触控板的触感强度档
+    static let hapticStrengthExternal = TrackpadProfileStore.externalHapticStrengthKey
+    /// `tap.sensitivity.builtIn` —— 内建触控板的三指/四指点按灵敏度
+    static let tapSensitivityBuiltIn = TrackpadProfileStore.builtInSensitivityKey
+    /// `tap.sensitivity.external` —— 外接触控板的三指/四指点按灵敏度
+    static let tapSensitivityExternal = TrackpadProfileStore.externalSensitivityKey
     /// 接管系统 ⌘`(与 `trigger.takeoverSystemSwitcher` 同族:都是"接管一条系统快捷键")
     static let triggerTakeoverGraveCyclesWindows = "trigger.takeoverGraveCyclesWindows"
 
@@ -205,6 +222,9 @@ enum Keys {
     /// —— 与触发键同一套约定:Keys 只管键名,不抄默认值 ✗)
     static let moveWindowKeyCode = "moveWindow.keyCode"
     static let moveWindowModifier = "moveWindow.modifier"
+    /// **整组跨屏送窗**的快捷键（默认 ⌘⌥⇧M ⇒ 默认值住在 `GlanceCore.TriggerConfig.moveAppWindowsDefault` ✓）
+    static let moveAppWindowsKeyCode = "moveAppWindows.keyCode"
+    static let moveAppWindowsModifier = "moveAppWindows.modifier"
 
     // MARK: app —— 引导与生命周期
 
@@ -336,6 +356,11 @@ extension Keys {
         UserDefaults.standard.object(forKey: dockCenterTray) as? Bool ?? KeyDefaults.dockCenterTray
     }
 
+    /// 三指/四指手势黑名单（前台命中这些 bundle ID 时忽略多指轻点，避让 Figma/游戏/远程桌面）
+    static var gestureBlacklist: [String] {
+        UserDefaults.standard.stringArray(forKey: pointerGestureBlacklist) ?? KeyDefaults.gestureBlacklist
+    }
+
     /// 程序坞应用提醒微动效是否开启（默认开）
     static var isDockAttentionEnabled: Bool {
         UserDefaults.standard.object(forKey: dockAttentionEnabled) as? Bool ?? KeyDefaults.dockAttentionEnabled
@@ -401,8 +426,12 @@ enum KeyDefaults {
     /// 三指点按唤起面板。**开**(2026-09-22 用户裁定):这是本 App 的头号入口,
     /// 藏起来等于不存在 —— 新用户根本发现不了手势这条路 ✓(误触风险已由位移判据/落齐计时/截图让权兜住)
     static let threeFingerTapPanel = true
+    /// 三指双击直接切回上一个应用。**开**:需开启上方三指点按才生效
+    static let threeFingerDoubleTapSwitch = true
     /// 四指点按进未启动环。**开**:与三指同族(手势是一套语言),只开一个会让人以为四指不能用 ✓
     static let fourFingerTapLaunchRing = true
+    /// 默认不屏蔽任何 App 的多指手势（由用户按需添加到黑名单）
+    static let gestureBlacklist: [String] = []
     /// 会话内 `` ` `` 循环当前 App 的窗口。**开**:不开就永远不知道面板里能按 ` ✓(面板外不生效 ⇒ 无副作用)
     static let graveCyclesWindows = true
     /// 数字键 1…9 直接跳到环上第 N 个 App(⇧+数字仍是选第 N 扇窗 ✓)。**开**(2026-11-12):
@@ -419,6 +448,16 @@ enum KeyDefaults {
     static let doubleOptionJumps = true
     /// 悬浮触感。**开**:唯一保留的触感,回答"我到底换到下一格了吗" ✓(强度另有一档设置)
     static let haptic = true
+    /// 区分内建与外接触控板配置（默认关：共用统一触感强度与标准点按灵敏度）
+    static let trackpadPerDeviceEnabled = TrackpadProfileStore.perDeviceEnabledDefault
+    /// 内建触控板触感强度默认值
+    static let hapticStrengthBuiltIn = TrackpadProfileStore.builtInHapticStrengthDefault.rawValue
+    /// 外接触控板触感强度默认值
+    static let hapticStrengthExternal = TrackpadProfileStore.externalHapticStrengthDefault.rawValue
+    /// 内建触控板点按灵敏度默认值
+    static let tapSensitivityBuiltIn = TrackpadProfileStore.sensitivityDefault.rawValue
+    /// 外接触控板点按灵敏度默认值
+    static let tapSensitivityExternal = TrackpadProfileStore.sensitivityDefault.rawValue
     /// 强制完整动效。**关**(2026-09-22 改):它真正的含义是"**无视**系统的『减弱动态效果』" ⇒
     /// 无障碍上不该默认替用户做主 ✓(想要永远带动效的人自己开 ✓)
     static let alwaysAnimate = false

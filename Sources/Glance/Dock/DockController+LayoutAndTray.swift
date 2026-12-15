@@ -20,6 +20,7 @@ extension DockController {
         if changed {
             selectedWindowIndex = 0
             isSideChipStackExpanded = false
+            Haptics.fire(.hoverAppRow, trace: "程序坞App")
         }
 
         let group = groups[index]
@@ -80,6 +81,7 @@ extension DockController {
         let next = min(max(index, 0), group.windows.count - 1)
         if selectedWindowIndex != next {
             selectedWindowIndex = next
+            Haptics.fire(.hoverPreviewThumb, trace: "程序坞窗口")
             let target = group.windows[next]
             if !target.isMinimized {
                 WindowFocuser.prewarmAXElement(pid: target.pid, wid: target.wid)

@@ -1,0 +1,871 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Darwin
+import Foundation
+import GlanceCore
+
+/// 原生程序坞三层防钻出与卡死自愈守卫（见 ADR-0018）。
+///
+/// 职责边界：
+/// - 子系统 A（主动边缘压制）：通过仅监听移动/拖拽事件的 `CGEventTap` 拦截对侧停靠边缘的过度推入，
+///   消除屏边触碰与拖拽顶出原生 Dock 的机会（永不拦截点击、滚轮或键盘事件）；
+/// - 子系统 B（逃逸/卡死后台看门狗）：在独立串行后台队列巡检 `com.apple.dock` 的 `AXList` 帧位置，
+///   仅在确认越界入侵且非 Mission Control、非用户 `⌥⌘D` 主动放行时，先尝试无闪烁温和收起，
+///   连续两次确认仍卡住再触发 `NativeDockTakeover.forceRehideStuckDock`。
+@MainActor
+final class NativeDockGuard {
+    static let shared = NativeDockGuard()
+
+    private init() {}
+
+    // MARK: - 跨线程共享几何与控制状态（由 edgeLock 保护）
+
+    private nonisolated let edgeLock = NSLock()
+    private nonisolated(unsafe) var isGuardActive = false
+    private nonisolated(unsafe) var tapRunning = false
+    private nonisolated(unsafe) var keyTapRunning = false
+    private nonisolated(unsafe) var cachedEventTap: CFMachPort?
+    private nonisolated(unsafe) var cachedKeyTap: CFMachPort?
+    private nonisolated(unsafe) var cachedParkedEdge: ParkedDockEdge?
+    private nonisolated(unsafe) var cachedDisplayFrames: [CGRect] = []
+    private nonisolated(unsafe) var cachedParkedOrientation = ""
+    private nonisolated(unsafe) var cachedGlancePosition: DockPosition = .bottom
+    private nonisolated(unsafe) var guardGeneration: UInt64 = 0
+    private nonisolated(unsafe) var lastEdgeContactProbeTime: CFAbsoluteTime = 0
+
+    // MARK: - 主线程生命周期状态
+
+    private var isRunning = false
+    private var currentGlancePosition: DockPosition = .bottom
+    private var eventTap: CFMachPort?
+    private var tapSource: CFRunLoopSource?
+    private var keyTap: CFMachPort?
+    private var keyTapSource: CFRunLoopSource?
+    private var screenObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var observerProbeWorkItems: [DispatchWorkItem] = []
+
+    // MARK: - 后台巡检队列状态（仅在 probeQueue 上访问）
+
+    private nonisolated let probeQueue = DispatchQueue(label: "glance.dock.nativeGuard.probe", qos: .utility)
+    private nonisolated(unsafe) var safetyTimer: DispatchSourceTimer?
+    private nonisolated(unsafe) var edgeContactWorkItems: [DispatchWorkItem] = []
+    private nonisolated(unsafe) var gentleVerifyWorkItem: DispatchWorkItem?
+    private nonisolated(unsafe) var consecutiveIntrusionCount = 0
+    private nonisolated(unsafe) var lastRecoveryAt: Double?
+    private nonisolated(unsafe) var manualEscapeActive = false
+    private nonisolated(unsafe) var lastManualToggleAt: Double?
+    private nonisolated(unsafe) var lastAutoHideRestoreAt: Double?
+    private nonisolated(unsafe) var manualToggleConfirmWorkItem: DispatchWorkItem?
+    private nonisolated(unsafe) var autoHideRestoreVerifyWorkItem: DispatchWorkItem?
+    private nonisolated(unsafe) var missionControlWatchTimer: DispatchSourceTimer?
+    private nonisolated(unsafe) var missionControlWatchDeadline: CFAbsoluteTime = 0
+    private nonisolated(unsafe) var missionControlActiveSince: CFAbsoluteTime?
+    private nonisolated(unsafe) var wasInMissionControl = false
+    private nonisolated(unsafe) var postMissionControlWorkItems: [DispatchWorkItem] = []
+
+    private nonisolated static let safetyTimerIntervalSeconds: TimeInterval = 3.0
+    private nonisolated static let edgeContactThrottleSeconds: CFAbsoluteTime = 0.3
+    private nonisolated static let gentleVerifyDelaySeconds: TimeInterval = 0.35
+    private nonisolated static let manualToggleConfirmDelaySeconds: TimeInterval = 0.20
+    private nonisolated static let missionControlWatchIntervalSeconds: TimeInterval = 0.25
+    private nonisolated static let missionControlWatchGraceSeconds: CFAbsoluteTime = 2.5
+    private nonisolated static let missionControlWatchMaxDurationSeconds: CFAbsoluteTime = 120.0
+
+    // MARK: - 公开生命周期
+
+    func start(glancePosition: DockPosition) {
+        currentGlancePosition = glancePosition
+        refreshGeometry(glancePosition: glancePosition)
+
+        if isRunning {
+            if eventTap == nil {
+                installEventTap()
+            }
+            if keyTap == nil {
+                installKeyTap()
+            }
+            probeQueue.async { [weak self] in
+                self?.resetConsecutiveCountOnQueue()
+            }
+            return
+        }
+
+        isRunning = true
+        edgeLock.lock()
+        isGuardActive = true
+        guardGeneration &+= 1
+        let activeGeneration = guardGeneration
+        edgeLock.unlock()
+
+        installEventTap()
+        installKeyTap()
+        installObservers()
+        startSafetyTimer(generation: activeGeneration)
+    }
+
+    func stop() {
+        isRunning = false
+
+        edgeLock.lock()
+        isGuardActive = false
+        tapRunning = false
+        keyTapRunning = false
+        let tapToInvalidate = cachedEventTap
+        cachedEventTap = nil
+        let keyTapToInvalidate = cachedKeyTap
+        cachedKeyTap = nil
+        cachedParkedEdge = nil
+        cachedDisplayFrames = []
+        cachedParkedOrientation = ""
+        lastEdgeContactProbeTime = 0
+        guardGeneration &+= 1
+        edgeLock.unlock()
+
+        if let tap = tapToInvalidate ?? eventTap {
+            CFMachPortInvalidate(tap)
+        }
+        eventTap = nil
+
+        if let tapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), tapSource, .commonModes)
+            self.tapSource = nil
+        }
+
+        if let kTap = keyTapToInvalidate ?? keyTap {
+            CFMachPortInvalidate(kTap)
+        }
+        keyTap = nil
+
+        if let keyTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), keyTapSource, .commonModes)
+            self.keyTapSource = nil
+        }
+
+        removeObservers()
+        cancelObserverProbeWorkItems()
+
+        safetyTimer?.cancel()
+        safetyTimer = nil
+
+        probeQueue.async { [weak self] in
+            self?.resetProbeStateOnQueue()
+        }
+    }
+
+    /// 供多指滑动放行与调度中心快捷键监听通知：启动/续期短周期调度中心盯防。
+    nonisolated func notifySystemGesture(reason: String) {
+        edgeLock.lock()
+        let active = isGuardActive
+        let generation = guardGeneration
+        edgeLock.unlock()
+        guard active else { return }
+
+        probeQueue.async { [weak self] in
+            self?.startMissionControlWatchOnQueue(reason: reason, generation: generation)
+        }
+    }
+
+    // MARK: - 几何计算与同步
+
+    private func refreshGeometry(glancePosition: DockPosition) {
+        let frames = Self.currentQuartzDisplayFrames()
+        let orientation = DockTakeoverPlan.parkedNativeOrientation(for: glancePosition)
+        let edge = NativeDockGuardPolicy.parkedEdge(orientation: orientation, displayFrames: frames)
+
+        edgeLock.lock()
+        cachedDisplayFrames = frames
+        cachedParkedOrientation = orientation
+        cachedParkedEdge = edge
+        cachedGlancePosition = glancePosition
+        edgeLock.unlock()
+    }
+
+    private static func currentQuartzDisplayFrames() -> [CGRect] {
+        let screens = NSScreen.screens
+        guard let primaryHeight = (screens.first { $0.frame.origin == .zero } ?? screens.first)?.frame.height else {
+            return []
+        }
+        return screens.map { s in
+            let f = s.frame
+            return CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
+        }
+    }
+
+    // MARK: - 子系统 A：CGEventTap 边缘推入抑制
+
+    private func installEventTap() {
+        guard eventTap == nil else { return }
+        let eventTypes: [CGEventType] = [
+            .mouseMoved,
+            .leftMouseDragged,
+            .rightMouseDragged,
+            .otherMouseDragged,
+        ]
+        let mask = eventTypes.reduce(CGEventMask(0)) { $0 | CGEventMask(1 << $1.rawValue) }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: nativeDockGuardTapCallback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            glog("[Dock守卫] 创建边缘抑制 CGEventTap 失败（可能缺少辅助功能权限）")
+            return
+        }
+
+        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        if let source {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        CGEvent.tapEnable(tap: tap, enable: true)
+
+        eventTap = tap
+        tapSource = source
+
+        edgeLock.lock()
+        cachedEventTap = tap
+        tapRunning = true
+        edgeLock.unlock()
+    }
+
+    /// 只读键盘事件 tap（`.listenOnly`）：在 WindowServer 消费系统符号热键前被动观察
+    /// `⌥⌘D`（用户主动唤起原生 Dock）与 `⌃↑`/`⌃↓`/`F3`（调度中心快捷键），绝不阻塞或修改任何按键。
+    private func installKeyTap() {
+        guard keyTap == nil else { return }
+        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: nativeDockGuardKeyTapCallback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            return
+        }
+
+        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        if let source {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        CGEvent.tapEnable(tap: tap, enable: true)
+
+        keyTap = tap
+        keyTapSource = source
+
+        edgeLock.lock()
+        cachedKeyTap = tap
+        keyTapRunning = true
+        edgeLock.unlock()
+    }
+
+    fileprivate nonisolated func handleKeyTapEvent(type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            edgeLock.lock()
+            let shouldReenable = keyTapRunning
+            let tap = cachedKeyTap
+            edgeLock.unlock()
+            if shouldReenable, let tap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return
+        }
+        guard type == .keyDown else { return }
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        handleKeyDown(keyCode: keyCode, flags: event.flags)
+    }
+
+    fileprivate nonisolated func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            edgeLock.lock()
+            let shouldReenable = tapRunning
+            let tap = cachedEventTap
+            edgeLock.unlock()
+            if shouldReenable, let tap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        edgeLock.lock()
+        let active = isGuardActive
+        let edge = cachedParkedEdge
+        edgeLock.unlock()
+
+        guard active, let edge else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let loc = event.location
+        let dx = event.getDoubleValueField(.mouseEventDeltaX)
+        let dy = event.getDoubleValueField(.mouseEventDeltaY)
+
+        switch NativeDockGuardPolicy.evaluatePointerEvent(location: loc, deltaX: dx, deltaY: dy, edge: edge) {
+        case .passThrough:
+            if NativeDockGuardPolicy.isNearParkedEdge(location: loc, edge: edge) {
+                scheduleEdgeContactProbeThrottled()
+            }
+            return Unmanaged.passUnretained(event)
+
+        case .swallow:
+            scheduleEdgeContactProbeThrottled()
+            return nil
+
+        case .clamp(let safePoint, let zeroDX, let zeroDY):
+            scheduleEdgeContactProbeThrottled()
+            event.location = safePoint
+            if zeroDX {
+                event.setDoubleValueField(.mouseEventDeltaX, value: 0)
+            }
+            if zeroDY {
+                event.setDoubleValueField(.mouseEventDeltaY, value: 0)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+    }
+
+    private nonisolated func scheduleEdgeContactProbeThrottled() {
+        let now = CFAbsoluteTimeGetCurrent()
+        edgeLock.lock()
+        guard isGuardActive, now - lastEdgeContactProbeTime >= Self.edgeContactThrottleSeconds else {
+            edgeLock.unlock()
+            return
+        }
+        lastEdgeContactProbeTime = now
+        let generation = guardGeneration
+        edgeLock.unlock()
+
+        probeQueue.async { [weak self] in
+            self?.scheduleEdgeContactWorkItemsOnQueue(generation: generation)
+        }
+    }
+
+    // MARK: - 子系统 B：观察者、安全网定时器与后台探针
+
+    private func installObservers() {
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleEnvironmentChanged(reason: "屏幕参数变化")
+            }
+        }
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let wsNotifications: [(NSNotification.Name, String)] = [
+            (NSWorkspace.activeSpaceDidChangeNotification, "切换Space"),
+            (NSWorkspace.didWakeNotification, "系统唤醒"),
+            (NSWorkspace.screensDidWakeNotification, "屏幕唤醒"),
+        ]
+        workspaceObservers = wsNotifications.map { name, reason in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleEnvironmentChanged(reason: reason)
+                }
+            }
+        }
+    }
+
+    private func removeObservers() {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
+        if !workspaceObservers.isEmpty {
+            let wsCenter = NSWorkspace.shared.notificationCenter
+            for token in workspaceObservers {
+                wsCenter.removeObserver(token)
+            }
+            workspaceObservers.removeAll()
+        }
+    }
+
+    private nonisolated func handleKeyDown(keyCode: UInt16, flags: CGEventFlags) {
+        let cmd = flags.contains(.maskCommand)
+        let opt = flags.contains(.maskAlternate)
+        let ctrl = flags.contains(.maskControl)
+        let shift = flags.contains(.maskShift)
+
+        if NativeDockGuardPolicy.isNativeDockToggleShortcut(
+            keyCode: keyCode,
+            command: cmd,
+            option: opt,
+            control: ctrl,
+            shift: shift
+        ) {
+            let now = CFAbsoluteTimeGetCurrent()
+            edgeLock.lock()
+            let active = isGuardActive
+            let generation = guardGeneration
+            edgeLock.unlock()
+            guard active else { return }
+
+            probeQueue.async { [weak self] in
+                self?.recordManualToggleOnQueue(at: now, generation: generation)
+            }
+        } else if NativeDockGuardPolicy.isMissionControlShortcut(
+            keyCode: keyCode,
+            command: cmd,
+            option: opt,
+            control: ctrl,
+            shift: shift
+        ) {
+            notifySystemGesture(reason: "调度中心快捷键")
+        }
+    }
+
+    private func handleEnvironmentChanged(reason: String) {
+        guard isRunning else { return }
+        refreshGeometry(glancePosition: currentGlancePosition)
+
+        edgeLock.lock()
+        let generation = guardGeneration
+        edgeLock.unlock()
+
+        scheduleObserverProbes(reason: reason, generation: generation)
+    }
+
+    private func scheduleObserverProbes(reason: String, generation: UInt64) {
+        cancelObserverProbeWorkItems()
+        let delays: [TimeInterval] = [0.6, 1.6]
+        observerProbeWorkItems = delays.map { delay in
+            let item = DispatchWorkItem { [weak self] in
+                self?.runProbeOnQueue(reason: reason, generation: generation)
+            }
+            probeQueue.asyncAfter(deadline: .now() + delay, execute: item)
+            return item
+        }
+    }
+
+    private func cancelObserverProbeWorkItems() {
+        for item in observerProbeWorkItems {
+            item.cancel()
+        }
+        observerProbeWorkItems.removeAll()
+    }
+
+    private func startSafetyTimer(generation: UInt64) {
+        safetyTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: probeQueue)
+        timer.schedule(
+            deadline: .now() + Self.safetyTimerIntervalSeconds,
+            repeating: Self.safetyTimerIntervalSeconds,
+            leeway: .seconds(1)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.runProbeOnQueue(reason: "定时巡检", generation: generation)
+        }
+        safetyTimer = timer
+        timer.resume()
+    }
+
+    private nonisolated func scheduleEdgeContactWorkItemsOnQueue(generation: UInt64) {
+        for item in edgeContactWorkItems {
+            item.cancel()
+        }
+        edgeContactWorkItems.removeAll()
+
+        let delays: [TimeInterval] = [0.35, 1.0]
+        edgeContactWorkItems = delays.map { delay in
+            let item = DispatchWorkItem { [weak self] in
+                self?.runProbeOnQueue(reason: "边缘接触复核", generation: generation)
+            }
+            probeQueue.asyncAfter(deadline: .now() + delay, execute: item)
+            return item
+        }
+    }
+
+    private nonisolated func scheduleGentleVerifyProbeOnQueue(generation: UInt64) {
+        gentleVerifyWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.runProbeOnQueue(reason: "温和收起后复核", generation: generation)
+        }
+        gentleVerifyWorkItem = item
+        probeQueue.asyncAfter(deadline: .now() + Self.gentleVerifyDelaySeconds, execute: item)
+    }
+
+    private nonisolated func isActiveGeneration(_ generation: UInt64) -> Bool {
+        edgeLock.lock()
+        let active = isGuardActive && guardGeneration == generation
+        edgeLock.unlock()
+        return active
+    }
+
+    private nonisolated func recordManualToggleOnQueue(at now: Double, generation: UInt64) {
+        guard isActiveGeneration(generation) else { return }
+        lastManualToggleAt = now
+        manualToggleConfirmWorkItem?.cancel()
+        autoHideRestoreVerifyWorkItem?.cancel()
+        autoHideRestoreVerifyWorkItem = nil
+
+        let confirmItem = DispatchWorkItem { [weak self] in
+            guard let self, self.isActiveGeneration(generation) else { return }
+            let autohideEnabled = Self.readAutoHideEnabled()
+            if !autohideEnabled {
+                self.manualEscapeActive = true
+                self.consecutiveIntrusionCount = 0
+                glog("[Dock守卫] 检测到用户按下 ⌥⌘D，临时放行原生 Dock（再次按 ⌥⌘D 自动恢复拦截）")
+            } else {
+                self.manualEscapeActive = false
+                self.lastManualToggleAt = nil
+                self.consecutiveIntrusionCount = 0
+                if isTraceEnabled {
+                    glog("[Dock守卫] 检测到用户再次按 ⌥⌘D 收起原生 Dock，恢复守卫")
+                }
+            }
+        }
+        manualToggleConfirmWorkItem = confirmItem
+        probeQueue.asyncAfter(deadline: .now() + Self.manualToggleConfirmDelaySeconds, execute: confirmItem)
+    }
+
+    private nonisolated func startMissionControlWatchOnQueue(reason: String, generation: UInt64) {
+        guard isActiveGeneration(generation) else { return }
+        missionControlWatchDeadline = max(
+            missionControlWatchDeadline,
+            CFAbsoluteTimeGetCurrent() + Self.missionControlWatchGraceSeconds
+        )
+        guard missionControlWatchTimer == nil else { return }
+
+        let timer = DispatchSource.makeTimerSource(queue: probeQueue)
+        timer.schedule(
+            deadline: .now() + Self.missionControlWatchIntervalSeconds,
+            repeating: Self.missionControlWatchIntervalSeconds,
+            leeway: .milliseconds(50)
+        )
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            guard self.isActiveGeneration(generation) else {
+                self.stopMissionControlWatchOnQueue()
+                return
+            }
+            self.runProbeOnQueue(reason: "调度中心盯防(\(reason))", generation: generation)
+
+            let now = CFAbsoluteTimeGetCurrent()
+            if !self.wasInMissionControl && now >= self.missionControlWatchDeadline {
+                self.stopMissionControlWatchOnQueue()
+                return
+            }
+            if let activeSince = self.missionControlActiveSince,
+               now - activeSince >= Self.missionControlWatchMaxDurationSeconds {
+                self.stopMissionControlWatchOnQueue()
+            }
+        }
+        missionControlWatchTimer = timer
+        timer.resume()
+    }
+
+    private nonisolated func stopMissionControlWatchOnQueue() {
+        missionControlWatchTimer?.cancel()
+        missionControlWatchTimer = nil
+    }
+
+    private nonisolated func schedulePostMissionControlProbesOnQueue(generation: UInt64) {
+        for item in postMissionControlWorkItems {
+            item.cancel()
+        }
+        postMissionControlWorkItems.removeAll()
+
+        let delays: [TimeInterval] = [0.12, 0.38, 0.80]
+        postMissionControlWorkItems = delays.map { delay in
+            let item = DispatchWorkItem { [weak self] in
+                self?.runProbeOnQueue(reason: "退出调度中心复核", generation: generation)
+            }
+            probeQueue.asyncAfter(deadline: .now() + delay, execute: item)
+            return item
+        }
+    }
+
+    private nonisolated func resetConsecutiveCountOnQueue() {
+        consecutiveIntrusionCount = 0
+        gentleVerifyWorkItem?.cancel()
+        gentleVerifyWorkItem = nil
+    }
+
+    private nonisolated func resetProbeStateOnQueue() {
+        consecutiveIntrusionCount = 0
+        lastRecoveryAt = nil
+        manualEscapeActive = false
+        lastManualToggleAt = nil
+        lastAutoHideRestoreAt = nil
+        manualToggleConfirmWorkItem?.cancel()
+        manualToggleConfirmWorkItem = nil
+        autoHideRestoreVerifyWorkItem?.cancel()
+        autoHideRestoreVerifyWorkItem = nil
+        stopMissionControlWatchOnQueue()
+        missionControlWatchDeadline = 0
+        missionControlActiveSince = nil
+        wasInMissionControl = false
+        for item in postMissionControlWorkItems {
+            item.cancel()
+        }
+        postMissionControlWorkItems.removeAll()
+        for item in edgeContactWorkItems {
+            item.cancel()
+        }
+        edgeContactWorkItems.removeAll()
+        gentleVerifyWorkItem?.cancel()
+        gentleVerifyWorkItem = nil
+    }
+
+    private nonisolated func runProbeOnQueue(reason: String, generation: UInt64) {
+        edgeLock.lock()
+        let active = isGuardActive && guardGeneration == generation
+        let displayFrames = cachedDisplayFrames
+        let parkedOrientation = cachedParkedOrientation
+        let glancePos = cachedGlancePosition
+        edgeLock.unlock()
+
+        guard active, !displayFrames.isEmpty else { return }
+
+        guard let dockPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier else {
+            consecutiveIntrusionCount = 0
+            return
+        }
+
+        let inMissionControl = Self.detectMissionControlActive(dockPID: dockPID, displayFrames: displayFrames)
+        if inMissionControl {
+            consecutiveIntrusionCount = 0
+            if !wasInMissionControl {
+                wasInMissionControl = true
+                missionControlActiveSince = CFAbsoluteTimeGetCurrent()
+            }
+            missionControlWatchDeadline = CFAbsoluteTimeGetCurrent() + Self.missionControlWatchGraceSeconds
+            startMissionControlWatchOnQueue(reason: "调度中心活跃", generation: generation)
+            return
+        }
+
+        if wasInMissionControl && !inMissionControl {
+            wasInMissionControl = false
+            missionControlActiveSince = nil
+            schedulePostMissionControlProbesOnQueue(generation: generation)
+        }
+
+        let autohideEnabled = Self.readAutoHideEnabled()
+        let now = CFAbsoluteTimeGetCurrent()
+        switch NativeDockGuardPolicy.evaluateAutoHideState(
+            autohideEnabled: autohideEnabled,
+            manualEscapeActive: manualEscapeActive,
+            now: now,
+            lastManualToggleAt: lastManualToggleAt
+        ) {
+        case .healthy:
+            if lastManualToggleAt == nil || (now - lastManualToggleAt!) >= NativeDockGuardPolicy.manualToggleGraceSeconds {
+                manualEscapeActive = false
+                lastManualToggleAt = nil
+            }
+
+        case .allowManualEscape:
+            consecutiveIntrusionCount = 0
+            return
+
+        case .restoreAutoHide:
+            consecutiveIntrusionCount = 0
+            HIServicesDockBridge.setAutoHideEnabled?(true)
+            let cooldownElapsed = lastAutoHideRestoreAt.map {
+                now < $0 || now - $0 >= NativeDockGuardPolicy.recoveryCooldownSeconds
+            } ?? true
+            if cooldownElapsed {
+                lastAutoHideRestoreAt = now
+                glog("[Dock守卫] 检测到非 ⌥⌘D 导致的 autohide 漂移(\(reason)) ⇒ 自动拉回隐藏")
+                autoHideRestoreVerifyWorkItem?.cancel()
+                let verifyItem = DispatchWorkItem { [weak self] in
+                    guard let self, self.isActiveGeneration(generation) else { return }
+                    guard !Self.readAutoHideEnabled(), !self.manualEscapeActive else { return }
+                    if let lastToggle = self.lastManualToggleAt,
+                       CFAbsoluteTimeGetCurrent() - lastToggle < NativeDockGuardPolicy.manualToggleGraceSeconds {
+                        return
+                    }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isRunning else { return }
+                        NativeDockTakeover.verifyAndReapplyIfNeeded(glancePosition: glancePos)
+                    }
+                }
+                autoHideRestoreVerifyWorkItem = verifyItem
+                probeQueue.asyncAfter(deadline: .now() + Self.gentleVerifyDelaySeconds, execute: verifyItem)
+            }
+            return
+        }
+
+        guard let dockListFrame = Self.readDockListFrame(dockPID: dockPID) else {
+            consecutiveIntrusionCount = 0
+            return
+        }
+
+        let intruding = NativeDockGuardPolicy.isDockIntruding(
+            dockListFrame: dockListFrame,
+            displayFrames: displayFrames,
+            orientation: parkedOrientation
+        )
+        guard intruding else {
+            consecutiveIntrusionCount = 0
+            return
+        }
+
+        consecutiveIntrusionCount += 1
+
+        if consecutiveIntrusionCount == 1 {
+            HIServicesDockBridge.setAutoHideEnabled?(true)
+            scheduleGentleVerifyProbeOnQueue(generation: generation)
+            return
+        }
+
+        if NativeDockGuardPolicy.shouldRecoverStuckDock(
+            autohideEnabled: true,
+            inMissionControl: false,
+            isIntruding: true,
+            consecutiveIntrusionCount: consecutiveIntrusionCount,
+            now: now,
+            lastRecoveryAt: lastRecoveryAt
+        ) {
+            lastRecoveryAt = now
+            consecutiveIntrusionCount = 0
+            glog("[Dock守卫] 检测到原生 Dock 异常弹出/卡住(\(reason)): AXList=(\(Int(dockListFrame.minX)),\(Int(dockListFrame.minY)) \(Int(dockListFrame.width))x\(Int(dockListFrame.height))) parked=\(parkedOrientation) ⇒ 自动自愈收起")
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning else { return }
+                NativeDockTakeover.forceRehideStuckDock(glancePosition: glancePos)
+            }
+        }
+    }
+
+    // MARK: - HIServices / AX / CGWindow 查询辅助
+
+    private nonisolated static func readAutoHideEnabled() -> Bool {
+        if let fn = HIServicesDockBridge.getAutoHideEnabled {
+            return fn()
+        }
+        if let raw = CFPreferencesCopyAppValue("autohide" as CFString, "com.apple.dock" as CFString) {
+            if let value = raw as? Bool { return value }
+            if let number = raw as? NSNumber { return number.boolValue }
+        }
+        return true
+    }
+
+    private nonisolated static func readDockListFrame(dockPID: pid_t) -> CGRect? {
+        let dockApp = AXUIElementCreateApplication(dockPID)
+        AXUIElementSetMessagingTimeout(dockApp, 0.25)
+
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(dockApp, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else {
+            return nil
+        }
+
+        for child in children {
+            var roleRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
+                  (roleRef as? String) == "AXList" else {
+                continue
+            }
+            return readAXFrame(child)
+        }
+        return nil
+    }
+
+    private nonisolated static func readAXFrame(_ element: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posRef, let sizeRef,
+              CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
+            return nil
+        }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posRef as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size),
+              size.width > 0, size.height > 0 else {
+            return nil
+        }
+        return CGRect(origin: origin, size: size)
+    }
+
+    private nonisolated static func detectMissionControlActive(dockPID: pid_t, displayFrames: [CGRect]) -> Bool {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+
+        let fallbackMinArea = displayFrames.map { $0.width * $0.height }.min() ?? 1
+        for info in infoList {
+            guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID == dockPID else {
+                continue
+            }
+            guard let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  (18...20).contains(layer) else {
+                continue
+            }
+            let name = (info[kCGWindowName as String] as? String) ?? ""
+            if name.localizedCaseInsensitiveContains("Mission Control")
+                || name.localizedCaseInsensitiveContains("Spaces")
+                || name.localizedCaseInsensitiveContains("Exposé")
+                || name.localizedCaseInsensitiveContains("调度中心") {
+                return true
+            }
+            if name != "Dock",
+               let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+               let rect = CGRect(dictionaryRepresentation: boundsDict) {
+                let hostArea = displayFrames
+                    .first {
+                        let inter = $0.intersection(rect)
+                        return !inter.isNull && !inter.isEmpty
+                    }
+                    .map { $0.width * $0.height } ?? fallbackMinArea
+                if rect.width * rect.height >= hostArea * 0.45 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
+private enum HIServicesDockBridge {
+    typealias GetAutoHideFn = @convention(c) () -> Bool
+    typealias SetAutoHideFn = @convention(c) (Bool) -> Void
+
+    private static let handle: UnsafeMutableRawPointer? = dlopen(
+        "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/HIServices",
+        RTLD_LAZY
+    )
+
+    static let getAutoHideEnabled: GetAutoHideFn? = {
+        guard let handle, let sym = dlsym(handle, "CoreDockGetAutoHideEnabled") else { return nil }
+        return unsafeBitCast(sym, to: GetAutoHideFn.self)
+    }()
+
+    static let setAutoHideEnabled: SetAutoHideFn? = {
+        guard let handle, let sym = dlsym(handle, "CoreDockSetAutoHideEnabled") else { return nil }
+        return unsafeBitCast(sym, to: SetAutoHideFn.self)
+    }()
+}
+
+private func nativeDockGuardTapCallback(
+    proxy: CGEventTapProxy,
+    type: CGEventType,
+    event: CGEvent,
+    userInfo: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let userInfo else { return Unmanaged.passUnretained(event) }
+    let guardInstance = Unmanaged<NativeDockGuard>.fromOpaque(userInfo).takeUnretainedValue()
+    return guardInstance.handleTapEvent(type: type, event: event)
+}
+
+private func nativeDockGuardKeyTapCallback(
+    proxy: CGEventTapProxy,
+    type: CGEventType,
+    event: CGEvent,
+    userInfo: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let userInfo else { return Unmanaged.passUnretained(event) }
+    let guardInstance = Unmanaged<NativeDockGuard>.fromOpaque(userInfo).takeUnretainedValue()
+    guardInstance.handleKeyTapEvent(type: type, event: event)
+    return Unmanaged.passUnretained(event)
+}

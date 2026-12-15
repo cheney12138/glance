@@ -14,6 +14,8 @@
 | [live-preview-设计.md](live-preview-设计.md) | 实时流预览（ScreenCaptureKit）施工契约与 16 条实机病例 |
 | [存量面清单.md](存量面清单.md) | 改新功能前后的全量回归自检清单 |
 | [tasks.md](tasks.md) | 研发任务台账与历史里程碑决策细节 |
+| [roadmap.md](roadmap.md) | 免费期体验打磨清单、Pro 付费能力储备与商业化边界备忘 |
+| [free-polish-spec.md](free-polish-spec.md) | 免费期底座打磨（M1–M4）需求清单、开发任务书与验收台账 |
 
 ## 二、目录分类说明
 

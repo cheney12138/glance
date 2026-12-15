@@ -11,6 +11,9 @@ public struct DockPreferencesSnapshot: Codable, Equatable, Sendable {
     public let orientation: String?
     /// 标记快照是否已捕获 `orientation`（区分旧快照与支持对侧停靠的新快照）
     public let capturedOrientationKey: Bool?
+    public let autohideTimeModifier: Double?
+    /// 标记快照是否已捕获 `autohide-time-modifier`（区分旧快照与含显隐动画时长的新快照）
+    public let capturedTimeModifierKey: Bool?
 
     public init(
         autohide: Bool?,
@@ -19,7 +22,9 @@ public struct DockPreferencesSnapshot: Codable, Equatable, Sendable {
         noBouncing: Bool? = nil,
         capturedBounceKeys: Bool? = true,
         orientation: String? = nil,
-        capturedOrientationKey: Bool? = nil
+        capturedOrientationKey: Bool? = nil,
+        autohideTimeModifier: Double? = nil,
+        capturedTimeModifierKey: Bool? = nil
     ) {
         self.autohide = autohide
         self.autohideDelay = autohideDelay
@@ -28,6 +33,8 @@ public struct DockPreferencesSnapshot: Codable, Equatable, Sendable {
         self.capturedBounceKeys = capturedBounceKeys
         self.orientation = orientation
         self.capturedOrientationKey = capturedOrientationKey
+        self.autohideTimeModifier = autohideTimeModifier
+        self.capturedTimeModifierKey = capturedTimeModifierKey
     }
 }
 
@@ -41,14 +48,15 @@ public enum DockPreferenceMutation: Equatable, Sendable {
 
 /// 原生 Dock 接管与还原计划（纯逻辑，不触碰真实系统偏好）。
 public enum DockTakeoverPlan {
-    public static let hiddenAutohideDelay: Double = 1000.0
+    public static let hiddenAutohideDelay: Double = 1_000_000.0
+    public static let hiddenAutohideTimeModifier: Double = 0.0
 
     private static let autohideKey = "autohide"
     private static let autohideDelayKey = "autohide-delay"
+    private static let autohideTimeModifierKey = "autohide-time-modifier"
     private static let launchAnimKey = "launchanim"
     private static let noBouncingKey = "no-bouncing"
     private static let orientationKey = "orientation"
-    private static let delayMatchTolerance: Double = 0.01
 
     /// 原生 Dock 避让停靠方向：将其移至与 Glance 不同的屏幕侧边，防止全屏贴边推入/拖拽触边绕过 `autohide-delay` 滑出。
     public static func parkedNativeOrientation(for glancePosition: DockPosition) -> String {
@@ -60,13 +68,14 @@ public enum DockTakeoverPlan {
     }
 
     /// 需要接管时应写入的变更清单：
-    /// - `autohide = true` + `autohide-delay = 1000`：阻止鼠标贴边滑出原生程序坞；
+    /// - `autohide = true` + `autohide-delay = 1_000_000` + `autohide-time-modifier = 0`：阻止鼠标贴边滑出原生程序坞，并在系统触发自愈时瞬时隐藏；
     /// - `launchanim = false` + `no-bouncing = true`：阻止应用启动或请求关注时图标从屏边探头跳动；
     /// - `orientation`（当传入 `glancePosition` 时）：将原生程序坞停靠到对侧，彻底隔离同侧贴边触碰。
     public static func takeoverMutations(glancePosition: DockPosition? = nil) -> [DockPreferenceMutation] {
         var mutations: [DockPreferenceMutation] = [
             .setBool(autohideKey, true),
             .setDouble(autohideDelayKey, hiddenAutohideDelay),
+            .setDouble(autohideTimeModifierKey, hiddenAutohideTimeModifier),
             .setBool(launchAnimKey, false),
             .setBool(noBouncingKey, true),
         ]
@@ -120,12 +129,22 @@ public enum DockTakeoverPlan {
             mutations.append(orientationMutation)
         }
 
+        // 兼容未捕获 autohide-time-modifier 的旧快照；新快照精确还原或删除该键
+        if snapshot.capturedTimeModifierKey == true {
+            let timeModifierMutation: DockPreferenceMutation = if let timeModifier = snapshot.autohideTimeModifier {
+                .setDouble(autohideTimeModifierKey, timeModifier)
+            } else {
+                .remove(autohideTimeModifierKey)
+            }
+            mutations.append(timeModifierMutation)
+        }
+
         return mutations
     }
 
-    /// 判断当前读取到的系统值是否仍是“我们接管态”（防止二次覆盖原值快照！）
+    /// 判断当前读取到的系统值是否仍是“我们接管态”（防止二次覆盖原值快照！兼容旧版 1000.0 与新版 1_000_000.0）
     public static func looksLikeOurTakeover(autohide: Bool?, autohideDelay: Double?) -> Bool {
         guard autohide == true, let autohideDelay else { return false }
-        return abs(autohideDelay - hiddenAutohideDelay) < delayMatchTolerance
+        return autohideDelay >= 999.0
     }
 }

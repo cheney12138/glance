@@ -383,6 +383,161 @@ enum MoveFocusedWindowToNextScreen {
              + "\(Int(Keys.moveFillMinRatio * 100))%)")
         _ = await WindowFocuser.move(window: win, to: target, resize: fill)
     }
+
+    /// 面板内选中整组跨屏送窗：搬运指定 App 组在该屏的全部可见普通窗口，并在派发前同步回调已规划的 wid 集合。
+    @MainActor
+    @discardableResult
+    static func runForAppGroup(
+        pid: pid_t,
+        appName: String,
+        windows: [WindowRecord],
+        sourceScreen: NSScreen,
+        onDispatched: ((Set<CGWindowID>) -> Void)? = nil
+    ) async -> Bool {
+        guard !inFlight else {
+            glog("[搬窗] 上一局还在进行中,忽略本次连按")
+            return false
+        }
+        let screens = DisplayOrder.screens()
+        guard screens.count > 1 else {
+            glog("[T33] 只有一块屏 ⇒ 没有可搬的目的地")
+            return false
+        }
+        guard pid != ProcessInfo.processInfo.processIdentifier else {
+            glog("[T33] 选中项是本 App ⇒ 不搬自己")
+            return false
+        }
+        return await moveWindowBatchLocked(
+            pid: pid,
+            appName: appName,
+            windows: windows,
+            sourceScreen: sourceScreen,
+            screens: screens,
+            onDispatched: onDispatched
+        )
+    }
+
+    /// 全局整组跨屏送窗：搬运当前前台 App 在其所在屏上的全部可见普通窗口到下一块屏。
+    @MainActor
+    @discardableResult
+    static func runForFrontmostApp(onDispatched: ((Set<CGWindowID>) -> Void)? = nil) async -> Bool {
+        guard !inFlight else {
+            glog("[搬窗] 上一局还在进行中,忽略本次连按")
+            return false
+        }
+        let screens = DisplayOrder.screens()
+        guard screens.count > 1 else {
+            glog("[T33] 只有一块屏 ⇒ 没有可搬的目的地")
+            return false
+        }
+        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
+        if app.bundleIdentifier == Bundle.main.bundleIdentifier {
+            glog("[T33] 前台就是本 App ⇒ 不搬自己")
+            return false
+        }
+        let pid = app.processIdentifier
+        let name = app.localizedName ?? "?"
+        let snap = ScreenWindowIndex.snapshot()
+        let focused = WindowFocuser.focusedWindow(ofPID: pid)
+        let src: NSScreen?
+        if let focused, focused.bounds.width > 1, focused.bounds.height > 1,
+           let owning = screens.first(where: { WindowEnumerator.ownsByContextScreen(focused.bounds, contextScreen: $0) }) {
+            src = owning
+        } else if let firstRaw = snap.first(where: { $0.pid == pid }) {
+            src = ScreenWindowIndex.screen(owning: firstRaw.bounds)
+        } else {
+            src = nil
+        }
+        guard let src else {
+            glog("[T33] 取不到 \(name) 的所在屏 ⇒ 什么都不做")
+            return false
+        }
+        let raw = ScreenWindowIndex.windows(ofPID: pid, on: src, snapshot: snap)
+        let records = raw.map { r in
+            let title = (focused?.wid == r.wid && !(focused?.title.isEmpty ?? true)) ? focused!.title : ""
+            return WindowRecord(wid: r.wid, pid: pid, ownerName: name, title: title, bounds: r.bounds)
+        }
+        return await moveWindowBatchLocked(
+            pid: pid,
+            appName: name,
+            windows: records,
+            sourceScreen: src,
+            screens: screens,
+            onDispatched: onDispatched
+        )
+    }
+
+    @MainActor
+    private static func moveWindowBatchLocked(
+        pid: pid_t,
+        appName: String,
+        windows: [WindowRecord],
+        sourceScreen src: NSScreen,
+        screens: [NSScreen],
+        onDispatched: ((Set<CGWindowID>) -> Void)?
+    ) async -> Bool {
+        guard !inFlight else {
+            glog("[搬窗] 上一局还在进行中,忽略本次连按")
+            return false
+        }
+        inFlight = true
+        defer { inFlight = false }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        guard let srcIdx = DisplayOrder.index(of: src, in: screens),
+              let dstIdx = ScreenMovePolicy.nextScreenIndex(current: srcIdx, count: screens.count) else {
+            glog("[T33] 整组送屏认不出源屏或无法计算目标屏 ⇒ 什么都不做")
+            return false
+        }
+        let dst = screens[dstIdx]
+        var eligible: [WindowRecord] = []
+        for w in windows {
+            guard !w.isMinimized, w.bounds.width > 1, w.bounds.height > 1 else { continue }
+            if WindowFocuser.isFullScreen(pid: w.pid, wid: w.wid) {
+                glog("[T33] 整组送屏跳过原生全屏窗: \(appName) wid=\(w.wid)")
+                continue
+            }
+            eligible.append(w)
+        }
+        guard !eligible.isEmpty else {
+            glog("[T33] 整组送屏无可搬运的普通可见窗: \(appName)")
+            return false
+        }
+        let srcVisible = WindowEnumerator.quartzVisibleFrame(of: src)
+        let dstVisible = reservedVisibleFrameProvider?(dst) ?? WindowEnumerator.quartzVisibleFrame(of: dst)
+        let candidates = eligible.map {
+            ScreenMovePolicy.WindowMoveCandidate(id: $0.wid, bounds: $0.bounds, isMinimized: $0.isMinimized)
+        }
+        let planned = ScreenMovePolicy.planGroupMoves(
+            candidates: candidates,
+            sourceVisible: srcVisible,
+            targetVisible: dstVisible,
+            placement: ScreenMovePolicy.defaultPlacement,
+            landing: ScreenMovePolicy.defaultLanding,
+            fillMinRatio: Keys.moveFillMinRatio
+        )
+        guard !planned.isEmpty else {
+            glog("[T33] 整组送屏规划结果为空: \(appName)")
+            return false
+        }
+        let recordsByID = Dictionary(eligible.map { ($0.wid, $0) }, uniquingKeysWith: { first, _ in first })
+        glog("[T33] 整组送屏 第 \(srcIdx + 1)/\(screens.count) 块 → 第 \(dstIdx + 1)/\(screens.count) 块"
+             + "(\(src.localizedName) → \(dst.localizedName)):\(appName) 共 \(planned.count) 扇可见窗")
+        onDispatched?(Set(planned.map(\.id)))
+        let succeeded = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
+            for plan in planned {
+                guard let record = recordsByID[plan.id] else { continue }
+                group.addTask { @MainActor in
+                    await WindowFocuser.move(window: record, to: plan.targetFrame, resize: plan.resize)
+                }
+            }
+            var count = 0
+            for await ok in group where ok { count += 1 }
+            return count
+        }
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        glog(String(format: "[T33] 整组送屏完成 %d/%d 扇 耗时 %.1fms", succeeded, planned.count, ms))
+        return succeeded > 0
+    }
 }
 
 

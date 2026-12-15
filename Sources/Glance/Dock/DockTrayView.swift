@@ -285,6 +285,11 @@ private struct DockThumbCard: View {
         return LivePreviewPool.enabled ? liveBox.image : nil
     }
 
+    private var morphSourceCG: CGImage? {
+        if let liveFrame { return liveFrame }
+        return image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
     private var displayTitle: String {
         let raw = WindowTitle.display(raw: window.title, bundleID: bundleID)
         return WindowTitle.middleTruncate(raw, limit: metrics.titleCharLimit)
@@ -334,7 +339,7 @@ private struct DockThumbCard: View {
         .opacity(isActive ? 1.0 : 0.86)
         .saturation(window.isMinimized ? 0 : (isActive ? 1.0 : 0.90))
         .brightness(window.isMinimized ? -0.05 : 0)
-        .cardMorphBlur(morphBlur)
+        .cardMorphBlur(morphBlur, box: box)
         .frame(width: box.width, height: box.height)
         .clipped()
         .overlay(alignment: .topTrailing) {
@@ -372,7 +377,14 @@ private struct DockThumbCard: View {
         }
         .scaleEffect(isActive ? 1.02 : 0.98, anchor: .bottom)
         .animation(MotionPolicy.animation(.easeOut(duration: 0.14)), value: isActive)
-        .cardSizeMorph(box: box, wid: window.wid, sessionToken: sessionToken, anchor: .bottom, blurState: $morphBlur)
+        .cardSizeMorph(
+            box: box,
+            wid: window.wid,
+            sessionToken: sessionToken,
+            anchor: .bottom,
+            blurState: $morphBlur,
+            sourceImage: { morphSourceCG }
+        )
     }
 
     private var chipView: some View {

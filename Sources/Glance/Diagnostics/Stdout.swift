@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import GlanceCore
 
 /// 把 stdout 切成行缓冲 —— 必须在**进程最开始**做,晚一步就没意义。
 ///
@@ -25,11 +26,31 @@ private let glanceLogStart = CFAbsoluteTimeGetCurrent()
 /// 异步写日志的串行后台队列：避免 `debug.trace=1` 下主线程同步 `write()` 撞上 APFS/EDR 文件锁时
 /// 把整帧卡死 30–120ms（2026-12-03 实测：两条纯 `glog` 之间被阻塞 73ms，打出 +122.2ms 长帧）。
 private let glanceLogQueue = DispatchQueue(label: "com.cheney12138.glance.log", qos: .utility)
+nonisolated(unsafe) private var glanceTracePrimaryURL: URL?
+nonisolated(unsafe) private var glanceTraceBackupURL: URL?
+nonisolated(unsafe) private var glanceWritesSinceRotateCheck: Int = 0
+
+private func rotateRuntimeTraceLogIfNeededOnLogQueue() {
+    guard let primary = glanceTracePrimaryURL, let backup = glanceTraceBackupURL else { return }
+    glanceWritesSinceRotateCheck += 1
+    guard glanceWritesSinceRotateCheck >= LogRotationPolicy.checkIntervalWrites else { return }
+    glanceWritesSinceRotateCheck = 0
+    flockfile(stdout)
+    defer { funlockfile(stdout) }
+    fflush(stdout)
+    if LogRotationPolicy.rotateIfNeeded(primaryURL: primary, backupURL: backup),
+       freopen(primary.path, "a", stdout) != nil {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        fputs("──────── 日志满 5MB 已自动轮转至 \(LogRotationPolicy.backupFilename) ────────\n", stdout)
+        fflush(stdout)
+    }
+}
 
 func glog(_ line: String) {
     let tsMs = (CFAbsoluteTimeGetCurrent() - glanceLogStart) * 1000
     let t0 = traceCostProbe ? CFAbsoluteTimeGetCurrent() : 0
     glanceLogQueue.async {
+        rotateRuntimeTraceLogIfNeededOnLogQueue()
         let formatted = String(format: "[%7.0fms] %@\n", tsMs, line)
         fputs(formatted, stdout)
     }
@@ -64,25 +85,26 @@ private func glogCostAccumulate(_ dt: CFAbsoluteTime) {
 /// 于是干脆让进程自己写:只要 trace 开着,stdout 就重定向到
 /// `~/Library/Logs/Glance/trace.log`(追加),终端那边只留一行提示 —— 提示走 stderr,不进这个文件。
 ///
-/// 单文件上限 5MB:诊断日志是"最近一次测试"用的,不是档案
-/// (同机另一个调试日志长到 164MB,没人看得动)。
+/// 单文件上限 5MB：达到上限时自动轮转为 `trace.prev.log`（保留最近一份完整现场，而非直接删除）。
 func mirrorStdoutToLogFileIfTracing() {
     guard isTraceEnabled else { return }
     let dir = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/Glance", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let url = dir.appendingPathComponent("trace.log")
-    if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-       let size = attrs[.size] as? Int, size > 5_000_000 {
-        try? FileManager.default.removeItem(at: url)
-    }
+    let url = dir.appendingPathComponent(LogRotationPolicy.primaryFilename)
+    let backupURL = dir.appendingPathComponent(LogRotationPolicy.backupFilename)
+    let rotated = LogRotationPolicy.rotateIfNeeded(primaryURL: url, backupURL: backupURL)
+    glanceTracePrimaryURL = url
+    glanceTraceBackupURL = backupURL
+    glanceWritesSinceRotateCheck = 0
     freopen(url.path, "a", stdout)
     setvbuf(stdout, nil, _IOLBF, 0)
     // 本地时间:上一版直接打 `Date()`,机器上打出来是 **09:47** 而实际是 **17:47** ——
     // 读日志的人会怀疑自己看错了 ✗(日志是给人读的,时间的时区不能让人去换算)
     let fmt = DateFormatter()
     fmt.locale = Locale(identifier: "zh_CN"); fmt.dateFormat = "MM-dd HH:mm:ss"
-    print("──────── 新一次启动 \(fmt.string(from: Date())) \(TimeZone.current.identifier) ────────")
+    let rotateNote = rotated ? "（旧日志已轮转至 \(LogRotationPolicy.backupFilename)）" : ""
+    print("──────── 新一次启动 \(fmt.string(from: Date())) \(TimeZone.current.identifier)\(rotateNote) ────────")
     FileHandle.standardError.write("Glance trace 日志 → \(url.path)\n".data(using: .utf8)!)
 }
 

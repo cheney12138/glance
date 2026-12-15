@@ -163,4 +163,66 @@ public enum ScreenMovePolicy {
         guard count > 1, current >= 0, current < count else { return nil }
         return (current + 1) % count
     }
+
+    /// 批量跨屏搬窗候选窗口输入。
+    public struct WindowMoveCandidate: Equatable {
+        public var id: UInt32
+        public var bounds: CGRect
+        public var isMinimized: Bool
+
+        public init(id: UInt32, bounds: CGRect, isMinimized: Bool = false) {
+            self.id = id
+            self.bounds = bounds
+            self.isMinimized = isMinimized
+        }
+    }
+
+    /// 批量跨屏搬窗计划输出。
+    public struct PlannedWindowMove: Equatable {
+        public var id: UInt32
+        public var targetFrame: CGRect
+        public var resize: Bool
+
+        public init(id: UInt32, targetFrame: CGRect, resize: Bool) {
+            self.id = id
+            self.targetFrame = targetFrame
+            self.resize = resize
+        }
+    }
+
+    /// 为一组同 App 窗口规划跨屏落点与是否缩放，按输入顺序保留首见 `id` 并过滤最小化及退化窗口。
+    public static func planGroupMoves(
+        candidates: [WindowMoveCandidate],
+        sourceVisible: CGRect,
+        targetVisible: CGRect,
+        placement: Placement = defaultPlacement,
+        landing: Landing = defaultLanding,
+        fillMinRatio: Double = ScreenMovePolicy.fillMinRatio
+    ) -> [PlannedWindowMove] {
+        var seen = Set<UInt32>()
+        var planned: [PlannedWindowMove] = []
+        for c in candidates {
+            guard seen.insert(c.id).inserted else { continue }
+            guard !c.isMinimized, c.bounds.width > 1, c.bounds.height > 1 else { continue }
+            let resize: Bool
+            switch placement {
+            case .fillScreen:
+                resize = true
+            case .keepSize:
+                resize = false
+            case .adaptive:
+                resize = shouldFill(window: c.bounds.size, inVisible: sourceVisible.size, minRatio: fillMinRatio)
+            }
+            let frame = targetFrame(
+                current: c.bounds,
+                source: sourceVisible,
+                target: targetVisible,
+                placement: resize ? .fillScreen : .keepSize,
+                landing: landing,
+                fillMinRatio: fillMinRatio
+            )
+            planned.append(PlannedWindowMove(id: c.id, targetFrame: frame, resize: resize))
+        }
+        return planned
+    }
 }

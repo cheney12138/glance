@@ -147,6 +147,10 @@ enum AXWindowList {
     }
 
     struct WindowPresence: Sendable {
+        /// AX 明确认可的非最小化、非空壳真窗 ID（含原生全屏窗 `AXFullScreen == true`）
+        let realWIDs: Set<CGWindowID>
+        /// AX 明确处于原生全屏态（`AXFullScreen == true`）的窗口 ID
+        let fullscreenWIDs: Set<CGWindowID>
         let ghosts: Set<CGWindowID>
         let minimized: Set<CGWindowID>
         /// 是否存在至少一扇非最小化、非空壳的真窗口
@@ -155,7 +159,7 @@ enum AXWindowList {
         let hasFullscreenWindow: Bool
     }
 
-    /// 一次性返回某进程在 AX 侧的窗口事实：空壳窗、已最小化窗、是否仍有非最小化真窗及是否处于全屏态。
+    /// 一次性返回某进程在 AX 侧的窗口事实：真窗集合、全屏窗集合、空壳窗、已最小化窗、是否仍有非最小化真窗及是否处于全屏态。
     /// 若未授权或 `kAXWindowsAttribute` 查询失败/超时则返回 `nil`（调用方按保守语义处理）。
     static func windowPresence(ofPID pid: pid_t) -> WindowPresence? {
         guard AXIsProcessTrusted() else { return nil }
@@ -166,6 +170,8 @@ enum AXWindowList {
             return nil
         }
         let axWindows = (value as? [AXUIElement]) ?? []
+        var realWIDs = Set<CGWindowID>()
+        var fullscreenWIDs = Set<CGWindowID>()
         var ghosts = Set<CGWindowID>()
         var minimized = Set<CGWindowID>()
         var hasRealNonMinimizedWindow = false
@@ -180,6 +186,10 @@ enum AXWindowList {
             if bool(window, "AXFullScreen") == true {
                 hasFullscreenWindow = true
                 hasRealNonMinimizedWindow = true
+                if hasWID {
+                    fullscreenWIDs.insert(wid)
+                    realWIDs.insert(wid)
+                }
                 continue
             }
             let subrole = string(window, kAXSubroleAttribute)
@@ -189,9 +199,12 @@ enum AXWindowList {
                 if hasWID { ghosts.insert(wid) }
             } else {
                 hasRealNonMinimizedWindow = true
+                if hasWID { realWIDs.insert(wid) }
             }
         }
         return WindowPresence(
+            realWIDs: realWIDs,
+            fullscreenWIDs: fullscreenWIDs,
             ghosts: ghosts,
             minimized: minimized,
             hasRealNonMinimizedWindow: hasRealNonMinimizedWindow,

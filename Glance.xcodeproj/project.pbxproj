@@ -66,7 +66,12 @@
 		AA0000000000000000000D0B /* ZombieAppReaper.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000D0C /* ZombieAppReaper.swift */; };
 		AA0000000000000000000D0D /* FocusReturnOnWindowClose.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000D0E /* FocusReturnOnWindowClose.swift */; };
 		AA0000000000000000000D0F /* InteractionArbiter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000D10 /* InteractionArbiter.swift */; };
+		AA000000000000000000D201 /* QuickSettingsPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D202 /* QuickSettingsPopover.swift */; };
+		AA000000000000000000D203 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D204 /* main.swift */; };
+		AA000000000000000000D205 /* MultitouchHelperMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D206 /* MultitouchHelperMain.swift */; };
+		AA000000000000000000D207 /* MultitouchHelperClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D208 /* MultitouchHelperClient.swift */; };
 		AA000000000000000000D101 /* NativeDockTakeover.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D102 /* NativeDockTakeover.swift */; };
+		AA000000000000000000D209 /* NativeDockGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D20A /* NativeDockGuard.swift */; };
 		AA000000000000000000D103 /* DockEdgeSensor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D104 /* DockEdgeSensor.swift */; };
 		AA000000000000000000D105 /* DockMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D106 /* DockMetrics.swift */; };
 		AA000000000000000000D107 /* DockController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D108 /* DockController.swift */; };
@@ -140,7 +145,12 @@
 		AA0000000000000000000D0C /* ZombieAppReaper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZombieAppReaper.swift; sourceTree = "<group>"; };
 		AA0000000000000000000D0E /* FocusReturnOnWindowClose.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusReturnOnWindowClose.swift; sourceTree = "<group>"; };
 		AA0000000000000000000D10 /* InteractionArbiter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractionArbiter.swift; sourceTree = "<group>"; };
+		AA000000000000000000D202 /* QuickSettingsPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickSettingsPopover.swift; sourceTree = "<group>"; };
+		AA000000000000000000D204 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		AA000000000000000000D206 /* MultitouchHelperMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultitouchHelperMain.swift; sourceTree = "<group>"; };
+		AA000000000000000000D208 /* MultitouchHelperClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultitouchHelperClient.swift; sourceTree = "<group>"; };
 		AA000000000000000000D102 /* NativeDockTakeover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeDockTakeover.swift; sourceTree = "<group>"; };
+		AA000000000000000000D20A /* NativeDockGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeDockGuard.swift; sourceTree = "<group>"; };
 		AA000000000000000000D104 /* DockEdgeSensor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockEdgeSensor.swift; sourceTree = "<group>"; };
 		AA000000000000000000D106 /* DockMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockMetrics.swift; sourceTree = "<group>"; };
 		AA000000000000000000D108 /* DockController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockController.swift; sourceTree = "<group>"; };
@@ -217,10 +227,13 @@
 			children = (
 				5A0000000000000000000026 /* HotkeyTap.swift */,
 				AA0000000000000000000F31 /* ThreeFingerTap.swift */,
+				AA000000000000000000D206 /* MultitouchHelperMain.swift */,
+				AA000000000000000000D208 /* MultitouchHelperClient.swift */,
 				AA0000000000000000000F32 /* DoubleOptionTap.swift */,
 				5A0000000000000000000094 /* NativeHotkeyGuards.swift */,
 				AA0000000000000000000F11 /* CaptureSessionProbe.swift */,
 				AA000000000000000000D102 /* NativeDockTakeover.swift */,
+				AA000000000000000000D20A /* NativeDockGuard.swift */,
 				AA000000000000000000D104 /* DockEdgeSensor.swift */,
 			);
 			path = Trigger;
@@ -302,6 +315,7 @@
 		5A00000000000000000000A0 /* App */ = {
 			isa = PBXGroup;
 			children = (
+				AA000000000000000000D204 /* main.swift */,
 				5A0000000000000000000021 /* GlanceApp.swift */,
 				5A00000000000000000000C3 /* UpdateChecker.swift */,
 				AA0000000000000000000F04 /* SingleInstanceGuard.swift */,
@@ -312,6 +326,7 @@
 				AA0000000000000000000D0C /* ZombieAppReaper.swift */,
 				AA0000000000000000000D0E /* FocusReturnOnWindowClose.swift */,
 				AA0000000000000000000D10 /* InteractionArbiter.swift */,
+				AA000000000000000000D202 /* QuickSettingsPopover.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -419,6 +434,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				5A0000000000000000000011 /* GlanceApp.swift in Sources */,
+				AA000000000000000000D203 /* main.swift in Sources */,
+				AA000000000000000000D205 /* MultitouchHelperMain.swift in Sources */,
+				AA000000000000000000D207 /* MultitouchHelperClient.swift in Sources */,
 				5A00000000000000000000C4 /* UpdateChecker.swift in Sources */,
 				5A00000000000000000000D1 /* SessionMarks.swift in Sources */,
 				AA0000000000000000000F03 /* SingleInstanceGuard.swift in Sources */,
@@ -467,7 +485,9 @@
 				AA0000000000000000000D0B /* ZombieAppReaper.swift in Sources */,
 				AA0000000000000000000D0D /* FocusReturnOnWindowClose.swift in Sources */,
 				AA0000000000000000000D0F /* InteractionArbiter.swift in Sources */,
+				AA000000000000000000D201 /* QuickSettingsPopover.swift in Sources */,
 				AA000000000000000000D101 /* NativeDockTakeover.swift in Sources */,
+				AA000000000000000000D209 /* NativeDockGuard.swift in Sources */,
 				AA000000000000000000D103 /* DockEdgeSensor.swift in Sources */,
 				AA000000000000000000D105 /* DockMetrics.swift in Sources */,
 				AA000000000000000000D107 /* DockController.swift in Sources */,

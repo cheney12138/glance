@@ -120,15 +120,22 @@ struct SettingsView: View {
     /// 触感强度档("light"/"medium"/"strong")
     @AppStorage(Keys.hapticStrength) private var hapticStrength = "medium"
     @AppStorage(Keys.hapticEnabled) private var hapticEnabled = HapticPolicy.enabledDefault
+    @AppStorage(Keys.trackpadPerDeviceEnabled) private var trackpadPerDeviceEnabled = KeyDefaults.trackpadPerDeviceEnabled
+    @AppStorage(Keys.hapticStrengthBuiltIn) private var hapticStrengthBuiltIn = KeyDefaults.hapticStrengthBuiltIn
+    @AppStorage(Keys.hapticStrengthExternal) private var hapticStrengthExternal = KeyDefaults.hapticStrengthExternal
+    @AppStorage(Keys.tapSensitivityBuiltIn) private var tapSensitivityBuiltIn = KeyDefaults.tapSensitivityBuiltIn
+    @AppStorage(Keys.tapSensitivityExternal) private var tapSensitivityExternal = KeyDefaults.tapSensitivityExternal
+    @State private var activeTrackpadKind: TrackpadKind? = TrackpadProfileStore.lastActiveKind
 
     /// 实时预览档位(`live.previewTier` 是 **String** 型的既有键 ⇒ 这里换算,键名一个字不改 ✓)
+    @AppStorage(Keys.livePreviewTier) private var livePreviewTierRaw = "0"
     @State private var liveTier: Double = Double(LivePreviewPool.tierFps)
     private var tierBinding: Binding<Double> {
         Binding(get: { liveTier },
                 set: { newValue in
                     liveTier = newValue.rounded()
                     // 写回既有键(档位只在"起流/换档"时被读 ⇒ 下一次路过即生效 ✓ 不用重启 ✓)
-                    UserDefaults.standard.set(String(Int(liveTier)), forKey: Keys.livePreviewTier)
+                    livePreviewTierRaw = String(Int(liveTier))
                     LivePreviewPool.shared.tierChanged()   // ★ 面板开着也立刻生效(见池子的注释)
                 })
     }
@@ -144,6 +151,7 @@ struct SettingsView: View {
     }
     // 手势开关(2026-09-19 入 UI):键已存在于现网(此前只能 defaults write),默认关
     @AppStorage(Keys.pointerThreeFingerTapPanel) private var threeFingerTapPanel = KeyDefaults.threeFingerTapPanel
+    @AppStorage(Keys.pointerThreeFingerDoubleTapSwitch) private var threeFingerDoubleTapSwitch = KeyDefaults.threeFingerDoubleTapSwitch
     @AppStorage(Keys.pointerFourFingerTapLaunchRing) private var fourFingerTapLaunchRing = KeyDefaults.fourFingerTapLaunchRing
     /// 从上一个 App 滑过来(额外的一层入场动效;上浮是通用的那一层,永远在)
     /// 光效总闸:指针柔光 + 图标静态反光(默认开;开关是给不喜欢面板里有光的人)
@@ -192,7 +200,21 @@ struct SettingsView: View {
         .sheet(item: $launchEditor) { kind in
             LaunchListEditor(kind: kind)
         }
-        .onAppear { systemReduced = MotionPolicy.systemReduced }
+        .onAppear {
+            systemReduced = MotionPolicy.systemReduced
+            liveTier = Double(LivePreviewPool.tierFps)
+            activeTrackpadKind = TrackpadProfileStore.lastActiveKind
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            activeTrackpadKind = TrackpadProfileStore.lastActiveKind
+        }
+        .onReceive(NotificationCenter.default.publisher(for: TrackpadProfileStore.activeKindDidChangeNotification)) { _ in
+            activeTrackpadKind = TrackpadProfileStore.lastActiveKind
+        }
+        .onChange(of: livePreviewTierRaw) { _, raw in
+            let parsed = Double(max(0, Int(raw) ?? 0))
+            if liveTier != parsed { liveTier = parsed }
+        }
     }
 
     /// demo `.prism-edge`:窗顶唯一一道光谱(张力备案见 `SettingsTheme.prism`)
@@ -573,10 +595,20 @@ struct SettingsView: View {
                 // ★ 长解释搬进 hover(用户:「如果太长了就做成问号hover的表达吧」✓)
                 //   `.help` = macOS 原生的 tooltip ⇒ 鼠标停上去才展开 ✓ 小字保持一句话 ✓
                 .help(Self.threeFingerTapHelp)
+                SettingsRow(title: "三指双击快速切换",
+                            desc: "连续轻点两下三指，直接切回上一个应用（需开启上方三指点按）。") {
+                    BeamSwitch(isOn: $threeFingerDoubleTapSwitch)
+                }
+                .disabled(!threeFingerTapPanel)
+                .opacity(threeFingerTapPanel ? 1 : 0.45)
                 SettingsRow(title: "四指点按进未启动环",
-                            desc: "四指轻点触控板,唤起并直接进入未启动环。",
-                            hairline: false) {
+                            desc: "四指轻点触控板,唤起并直接进入未启动环。") {
                     BeamSwitch(isOn: $fourFingerTapLaunchRing)
+                }
+                SettingsRow(title: "禁用手势的应用",
+                            desc: "这些 App 在前台时忽略三指与四指点按，避免与画布、游戏或远程桌面手势冲突。",
+                            hairline: false) {
+                    listCountButton(.gestureBlacklist)
                 }
             }
 
@@ -587,26 +619,44 @@ struct SettingsView: View {
             //   ("指针挪到别的东西上了")⇒ 拆成两条只会让人多读一行 ✓(要拆随时说 ✓)
             SettingsGroup(label: "触感", icon: "waveform", anchor: Page.general.anchor("触感")) {
                 SettingsRow(title: "悬停触感",
-                            desc: "指针移到环上的 App、或托盘的窗口上时,触控板触发震动。") {
+                            desc: "指针移到切换器、程序坞的 App 或预览窗口上时，触控板触发震动。") {
                     BeamSwitch(isOn: $hapticEnabled)
                 }
-                // ★ 2026-09-22 用户报「没感受到震感, 是不是强度太低了」——
-                //   实话:触感 API **没有强度参数**,只有三档离散手感;而且**设备差异比档位差异还大**
-                //   (同一档:外接板很弱、内置板清晰)。所以把档位摆出来,你自己按手感和设备选 ✓
-                SettingsRow(title: "触感强度",
-                            // 小字里**明说**这层父子关系:置灰只表达"不能用",说不清"为什么" ✓
-                            desc: "先打开上面的「悬停触感」才能调。触感只有这三档(没有更细的强度可调);"
-                                + "设备不同,手感差别很大。",
-                            hairline: false) {
-                    // ★ 2026-09-22 用户实报:「视觉上看不出来是需要打开震动才能调整震动的这种父子逻辑,
-                    //   而且我现在关了震动, 震动等级还能勾选」⇒ 照本仓库既有约定
-                    //   (`滚动切换应用` → `切换速度` 滑杆就是这么做的)置灰 + 不可点 ✓
-                    //   注意是**置灰而不是隐藏** —— 隐藏等于把父子关系也藏了 ✗,灰着才看得出来"它得先开上面那个" ✓
-                    BeamSegmented(options: HapticStrength.allCases.map { .init(id: $0.rawValue, label: $0.label) },
-                                  value: $hapticStrength)
-                        .disabled(!hapticEnabled)
-                        .opacity(hapticEnabled ? 1 : 0.4)
-                        .animation(MotionPolicy.animation(SettingsMotion.status), value: hapticEnabled)
+                if !trackpadPerDeviceEnabled {
+                    // ★ 2026-09-22 用户报「没感受到震感, 是不是强度太低了」——
+                    //   实话:触感 API **没有强度参数**,只有三档离散手感;而且**设备差异比档位差异还大**
+                    //   (同一档:外接板很弱、内置板清晰)。所以把档位摆出来,你自己按手感和设备选 ✓
+                    SettingsRow(title: "触感强度",
+                                // 小字里**明说**这层父子关系:置灰只表达"不能用",说不清"为什么" ✓
+                                desc: "先打开上面的「悬停触感」才能调。触感只有这三档(没有更细的强度可调);"
+                                    + "设备不同,手感差别很大。") {
+                        // ★ 2026-09-22 用户实报:「视觉上看不出来是需要打开震动才能调整震动的这种父子逻辑,
+                        //   而且我现在关了震动, 震动等级还能勾选」⇒ 照本仓库既有约定
+                        //   (`滚动切换应用` → `切换速度` 滑杆就是这么做的)置灰 + 不可点 ✓
+                        //   注意是**置灰而不是隐藏** —— 隐藏等于把父子关系也藏了 ✗,灰着才看得出来"它得先开上面那个" ✓
+                        hapticStrengthSegmented($hapticStrength)
+                    }
+                }
+                SettingsRow(title: "区分内建与外接触控板",
+                            desc: trackpadPerDeviceEnabled && activeTrackpadKind != nil
+                                ? "当前使用：\(activeTrackpadKind!.label)。按活跃触控板自动切换触感强度与三指点按灵敏度。"
+                                : "按当前使用的触控板自动切换触感强度与三指点按灵敏度；关闭时所有设备共用上方强度与标准灵敏度。",
+                            hairline: trackpadPerDeviceEnabled) {
+                    BeamSwitch(isOn: $trackpadPerDeviceEnabled)
+                }
+                if trackpadPerDeviceEnabled {
+                    trackpadProfileRows(
+                        kind: .builtIn,
+                        strength: $hapticStrengthBuiltIn,
+                        sensitivity: $tapSensitivityBuiltIn,
+                        isLast: false
+                    )
+                    trackpadProfileRows(
+                        kind: .external,
+                        strength: $hapticStrengthExternal,
+                        sensitivity: $tapSensitivityExternal,
+                        isLast: true
+                    )
                 }
             }
             .onChange(of: hapticEnabled) { _, on in
@@ -614,6 +664,16 @@ struct SettingsView: View {
             }
             .onChange(of: hapticStrength) { _, _ in
                 if hapticEnabled { DispatchQueue.main.async { Haptics.fire(.hoverAppRow, trace: "切换强度试震") } }
+            }
+            .onChange(of: hapticStrengthBuiltIn) { _, _ in
+                if hapticEnabled {
+                    DispatchQueue.main.async { Haptics.fire(.hoverAppRow, deviceKind: .builtIn, trace: "切换内建触感强度试震") }
+                }
+            }
+            .onChange(of: hapticStrengthExternal) { _, _ in
+                if hapticEnabled {
+                    DispatchQueue.main.async { Haptics.fire(.hoverAppRow, deviceKind: .external, trace: "切换外接触感强度试震") }
+                }
             }
 
             // 原"未启动环名单"只装白/黑名单 ⇒ 而"哪些 App 会进环""Tab 能不能跨段"被拆在别的组 ✗
@@ -714,6 +774,30 @@ struct SettingsView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func hapticStrengthSegmented(_ value: Binding<String>) -> some View {
+        BeamSegmented(options: HapticStrength.allCases.map { .init(id: $0.rawValue, label: $0.label) },
+                      value: value)
+            .disabled(!hapticEnabled)
+            .opacity(hapticEnabled ? 1 : 0.4)
+            .animation(MotionPolicy.animation(SettingsMotion.status), value: hapticEnabled)
+    }
+
+    @ViewBuilder
+    private func trackpadProfileRows(
+        kind: TrackpadKind,
+        strength: Binding<String>,
+        sensitivity: Binding<String>,
+        isLast: Bool
+    ) -> some View {
+        SettingsRow(title: "\(kind.label) · 触感") {
+            hapticStrengthSegmented(strength)
+        }
+        SettingsRow(title: "\(kind.label) · 点按灵敏度", hairline: !isLast) {
+            BeamSegmented(options: TapSensitivity.allCases.map { .init(id: $0.rawValue, label: $0.label) },
+                          value: sensitivity)
         }
     }
 
@@ -841,11 +925,14 @@ private struct LaunchListEditor: View {
         /// 切换器黑名单(2026-10-28):管的是**运行中**的 App 进不进切换器,
         /// 与上面两个(未启动环)互相独立 —— 不参与互斥,选择器只排除它自己 ✓
         case ringBlacklist
+        /// 多指手势黑名单：前景命中这些 App 时忽略三指/四指点按（独立名单，不与未启动环互斥）
+        case gestureBlacklist
         var id: String { rawValue }
         var title: String {
             switch self {
             case .whitelist: "白名单"
             case .blacklist, .ringBlacklist: "黑名单"
+            case .gestureBlacklist: "禁用手势的应用"
             }
         }
         var desc: String {
@@ -853,6 +940,7 @@ private struct LaunchListEditor: View {
             case .whitelist: "这些 App 不在 Dock 常驻也会进未启动环。"
             case .blacklist: "这些 App 即使 Dock 常驻也不进未启动环。"
             case .ringBlacklist: "在运行的 App 只要在这里,即使有窗也不进切换器。"
+            case .gestureBlacklist: "这些 App 在前台时忽略三指与四指点按，避免与画布、游戏或远程桌面手势冲突。"
             }
         }
         var defaultsKey: String {
@@ -860,15 +948,17 @@ private struct LaunchListEditor: View {
             case .whitelist: "launch.whitelist"
             case .blacklist: "launch.blacklist"
             case .ringBlacklist: Keys.ringBlacklist
+            case .gestureBlacklist: Keys.pointerGestureBlacklist
             }
         }
         /// 对方名单的 key:选择器的排除集 = 两名单并集。
-        /// `ringBlacklist` 没有对方(与未启动环两名单独立)⇒ 给自己 = 排除集就是它自己 ✓
+        /// `ringBlacklist` / `gestureBlacklist` 没有对方(与未启动环两名单独立)⇒ 给自己 = 排除集就是它自己 ✓
         var otherKey: String {
             switch self {
             case .whitelist: "launch.blacklist"
             case .blacklist: "launch.whitelist"
             case .ringBlacklist: Keys.ringBlacklist
+            case .gestureBlacklist: Keys.pointerGestureBlacklist
             }
         }
     }
@@ -940,7 +1030,7 @@ private struct LaunchListEditor: View {
         .onAppear { ids = UserDefaults.standard.stringArray(forKey: kind.defaultsKey) ?? [] }
         .sheet(isPresented: $showingPicker) {
             AppPicker(exclude: Self.combinedIDs(except: kind),
-                      includeLaunchLists: kind != .ringBlacklist) { id in
+                      includeLaunchLists: kind == .whitelist || kind == .blacklist) { id in
                 ids.append(id)
                 save()
             }
@@ -1141,11 +1231,15 @@ struct ShortcutPane: View {
     @State private var monitor: Any?
     /// **跨屏送窗**的快捷键(脱面板 ✓ ADR-0016):默认 ⌘⇧M,可在这里重录 ✓
     @State private var moveConfig = TriggerConfig.loadMoveWindow()
+    /// **整组跨屏送窗**的快捷键（脱面板把当前前台 App 在本屏的全部可见窗口送往下一块屏；默认 ⌘⌥⇧M，可重录）
+    @State private var moveAllConfig = TriggerConfig.loadMoveAppWindows()
     /// 送窗后的撑满门槛(2026-09-25 用户裁定:「做成配置的, 放设置面板里, 让用户自己选择」):
     /// 窗口面积占**当前屏可见区** > 这个百分数 ⇒ 过去后撑满;否则保持原尺寸(按相对位置落)✓
     @AppStorage(Keys.panelMoveFillMinRatio) private var moveFillMinRatio = KeyDefaults.moveFillMinRatio
     @State private var recordingMove = false
     @State private var moveMonitor: Any?
+    @State private var recordingMoveAll = false
+    @State private var moveAllMonitor: Any?
     /// 唤起落点:true(默认,macOS 原生)= 直接切一次(上一个 App);false = 只定位到当前 App
     @AppStorage(Keys.switchAdvanceOnOpen) private var advanceOnOpen = KeyDefaults.advanceOnOpen
     /// 颜色外观:auto / light / dark(见 AppearancePreference)
@@ -1224,8 +1318,7 @@ struct ShortcutPane: View {
                 // ★ 2026-09-22 用户裁定:这条做成**快捷键**(不是手势),并放在设置面板里 ✓
                 //   默认 **⌘⇧M**("M = move")—— 出厂默认值住在 `TriggerConfig.moveWindowDefault` 一处 ✓
                 SettingsRow(title: "移动窗口到另一块屏幕",
-                            desc: "不用打开面板：直接把当前 App 正在用的那扇窗送到另一块屏。"
-                                + "点击右侧可重新录制。") {
+                            desc: "平时把台前应用正在用的那扇窗送到另一块屏；在切换器面板中按此键直接送走选中应用的全部可见窗。点击右侧可重新录制。") {
                     Button {
                         recordingMove ? stopRecordingMove() : startRecordingMove()
                     } label: {
@@ -1236,6 +1329,18 @@ struct ShortcutPane: View {
                     .buttonStyle(SettingsButtonStyle(cornerRadius: 6))
                     .focusEffectDisabled(!SettingsTheme.showsFocusRing)
                     .help(recordingMove ? "按 Esc 取消录制" : "点一下开始录制新的快捷键")
+                }
+                SettingsRow(title: "移动当前应用全部窗口到另一块屏幕",
+                            desc: "不用打开面板：一键把台前应用在当前屏的全部可见窗口送到另一块屏（不打扰最小化与全屏窗）。点击右侧可重新录制。") {
+                    Button {
+                        recordingMoveAll ? stopRecordingMoveAll() : startRecordingMoveAll()
+                    } label: {
+                        KeyChip(text: recordingMoveAll ? "按下新组合…" : chip(moveAllConfig),
+                                editable: true, highlighted: recordingMoveAll)
+                    }
+                    .buttonStyle(SettingsButtonStyle(cornerRadius: 6))
+                    .focusEffectDisabled(!SettingsTheme.showsFocusRing)
+                    .help(recordingMoveAll ? "按 Esc 取消录制" : "点一下开始录制新的快捷键")
                 }
                 // 主从档:上面那行的"送过去之后怎么办"(2026-09-25 用户口径:
                 // 「有的窗口不适合全屏…超过 1/2 原显示器占比的才全屏」⇒ 交给用户自己调 ✓)
@@ -1290,13 +1395,17 @@ struct ShortcutPane: View {
                 SettingsRow(title: "退出 App / 关窗 / 最小化", desc: "操作完成后面板保持打开；三指唤起需按 ⌘+对应键。") {
                     KeyCapCluster(spec: "⌘Q / ⌘W / ⌘M")
                 }
-                SettingsRow(title: "全屏 / 隐藏 App", desc: "隐藏后应用仍在列表中,但不再显示窗口预览。",
-                            hairline: false) {
+                SettingsRow(title: "全屏 / 隐藏 App", desc: "隐藏后应用仍在列表中,但不再显示窗口预览。") {
                     KeyCapCluster(spec: "⌘F / ⌘H")
+                }
+                SettingsRow(title: "移动选中 App 全部窗口",
+                            desc: "在面板中按此键，将选中应用在本屏的全部可见窗口送往另一块屏。",
+                            hairline: false) {
+                    KeyCapCluster(spec: chip(moveConfig))
                 }
             }
         }
-        .onDisappear { stopRecording(); stopRecordingMove() }
+        .onDisappear { stopRecording(); stopRecordingMove(); stopRecordingMoveAll() }
     }
 
     /// 触发键胶囊文案:demo 的键位块是"修饰键 + 空格 + 键名",`TriggerConfig.display` 是紧贴写法
@@ -1335,6 +1444,7 @@ struct ShortcutPane: View {
     }
 
     private func startRecording() {
+        stopAllRecordings()
         recording = true
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if event.keyCode == 0x35 { stopRecording(); return nil } // Esc 取消
@@ -1362,18 +1472,17 @@ struct ShortcutPane: View {
 
     /// 录制**送窗快捷键**(与触发键同一套交互 ✓,只是写到 `moveWindow.*` 两个键上)
     private func startRecordingMove() {
+        stopAllRecordings()
         recordingMove = true
-        moveMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == 0x35 { stopRecordingMove(); return nil }   // Esc 取消
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard let mod = allowedModifier(in: flags) else { return event }  // 没有合法修饰键 ⇒ 继续等
-            UserDefaults.standard.set(Int(event.keyCode), forKey: Keys.moveWindowKeyCode)
-            UserDefaults.standard.set(mod, forKey: Keys.moveWindowModifier)
-            moveConfig = TriggerConfig.loadMoveWindow()
-            print("[T33] 送窗快捷键改为: \(moveConfig.display)")
-            stopRecordingMove()
-            return nil
-        }
+        moveMonitor = installMoveKeyRecorder(
+            keyCodeKey: Keys.moveWindowKeyCode,
+            modifierKey: Keys.moveWindowModifier,
+            onCommit: {
+                moveConfig = TriggerConfig.loadMoveWindow()
+                print("[T33] 送窗快捷键改为: \(moveConfig.display)")
+            },
+            stop: stopRecordingMove
+        )
     }
 
     private func stopRecordingMove() {
@@ -1382,12 +1491,78 @@ struct ShortcutPane: View {
         recordingMove = false
     }
 
+    /// 录制**整组跨屏送窗快捷键**（写到 `moveAppWindows.*` 两个键上）
+    private func startRecordingMoveAll() {
+        stopAllRecordings()
+        recordingMoveAll = true
+        moveAllMonitor = installMoveKeyRecorder(
+            keyCodeKey: Keys.moveAppWindowsKeyCode,
+            modifierKey: Keys.moveAppWindowsModifier,
+            onCommit: {
+                moveAllConfig = TriggerConfig.loadMoveAppWindows()
+                print("[T33] 整组送窗快捷键改为: \(moveAllConfig.display)")
+            },
+            stop: stopRecordingMoveAll
+        )
+    }
+
+    private func stopRecordingMoveAll() {
+        if let moveAllMonitor { NSEvent.removeMonitor(moveAllMonitor) }
+        moveAllMonitor = nil
+        recordingMoveAll = false
+    }
+
+    private func stopAllRecordings() {
+        stopRecording()
+        stopRecordingMove()
+        stopRecordingMoveAll()
+    }
+
+    /// 共享送窗快捷键录制监听（单窗送窗与整组送窗共用同一套修饰键规则与 Esc 取消语义）
+    private func installMoveKeyRecorder(
+        keyCodeKey: String,
+        modifierKey: String,
+        onCommit: @escaping () -> Void,
+        stop: @escaping () -> Void
+    ) -> Any? {
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 0x35 { stop(); return nil }   // Esc 取消
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard let mod = allowedMoveModifier(in: flags) else { return event }  // 没有合法修饰键 ⇒ 继续等
+            UserDefaults.standard.set(Int(event.keyCode), forKey: keyCodeKey)
+            UserDefaults.standard.set(mod, forKey: modifierKey)
+            onCommit()
+            stop()
+            return nil
+        }
+    }
+
     private func allowedModifier(in flags: NSEvent.ModifierFlags) -> String? {
         // ★ 组合修饰键:⌘⇧(送窗的默认档 ✓)—— 必须在单键判断**之前**(否则会被当成 "command" ✗)
         if flags.contains(.command), flags.contains(.shift) { return "commandShift" }
         if flags.contains(.option) { return "option" }
         if flags.contains(.command) { return "command" }
         if flags.contains(.control) { return "control" }
+        return nil
+    }
+
+    private func allowedMoveModifier(in flags: NSEvent.ModifierFlags) -> String? {
+        // 必须按 3 修饰键 -> 2 修饰键 -> 1 修饰键顺序判定，避免多键组合被提前匹配成单键
+        let hasCmd = flags.contains(.command)
+        let hasOpt = flags.contains(.option)
+        let hasCtrl = flags.contains(.control)
+        let hasShift = flags.contains(.shift)
+
+        if hasCmd && hasOpt && hasShift { return "commandOptionShift" }
+        if hasCmd && hasCtrl && hasShift { return "commandControlShift" }
+        if hasCmd && hasShift { return "commandShift" }
+        if hasCmd && hasOpt { return "commandOption" }
+        if hasCmd && hasCtrl { return "commandControl" }
+        if hasCtrl && hasShift { return "controlShift" }
+        if hasOpt && hasShift { return "optionShift" }
+        if hasOpt { return "option" }
+        if hasCmd { return "command" }
+        if hasCtrl { return "control" }
         return nil
     }
 }

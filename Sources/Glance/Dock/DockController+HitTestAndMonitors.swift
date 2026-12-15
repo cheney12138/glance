@@ -449,6 +449,7 @@ extension DockController {
                     return
                 }
                 hoveredTailToggle = true
+                Haptics.fire(.hoverAppRow, trace: "程序坞未启动入口")
                 diagonalHoldStartedAt = nil
             }
         case .runningApp(let idx):
@@ -471,6 +472,7 @@ extension DockController {
             if hoveredTailToggle { hoveredTailToggle = false }
             if hoveredLaunchIndex != idx {
                 hoveredLaunchIndex = idx
+                Haptics.fire(.hoverAppRow, trace: "程序坞未启动App")
             }
         case .none:
             if hoveredTailToggle { hoveredTailToggle = false }

@@ -41,6 +41,7 @@ extension PanelController {
     }
 
     func moveApp(_ delta: Int) {
+        invalidateThreeFingerDoubleTapSession()
         guard !groups.isEmpty else { return }
         // ★ 键盘换选中也要打"选中变更"点(2026-09-21 修):原来只有指针 hover 会打 ⇒
         //   用户实报的复现是**「tab 切到大象那一拍掉帧」**,而这条路径**从不打点** ✗
@@ -162,6 +163,7 @@ extension PanelController {
     /// 为什么改:原来的 ←/→ 是"在当前 App 的窗口间移动",而这正是 ` 的职责 —— 功能重复;
     /// 走组的职责在 Tab。把 ←/→ 换成"跳到两端",是最便宜的一条效率提升(H/M/L 的心智)。
     func jumpToGroupEdge(_ target: Int) {
+        invalidateThreeFingerDoubleTapSession()
         // ★ ←/→ 的语义对两段一视同仁(用户 2026-09-18:「左右的语义不要只服务启动环」):
         //   跳的就是**当前正在看的那一段**的两端 —— 主环里跳最左/最右 App,
         //   未启动段里跳行内最左/最右。曾经的实现让段内的 ←/→ 出段回主环,已经推翻。
@@ -325,8 +327,6 @@ extension PanelController {
     }
 
     func hoverApp(_ i: Int, source: String = "指针 hover", strict: Bool = true) {
-        DispatchQueue.main.async { [weak self] in self?.logRowAlignment("换组") }
-        FrameProbe.lastHoverMark = CACurrentMediaTime()   // ★ 换 app 打点
         // ★ 热区内缩:指针只蹭到格子边缘 = "路过",不算选中(2026-09-19 用户裁定)。
         //   点按路径传 strict:false —— 点击目标仍是整格,精度要求不同
         if strict && !pointerInRingHotZone(i) { return }
@@ -335,6 +335,8 @@ extension PanelController {
         // 不能落到主环的 appIndex 上(那会把一套看不见的选中改掉)
         if entrySelected {
             guard hoverAllowedByGate(), launchables.indices.contains(i), i != launchIndex else { return }
+            FrameProbe.lastHoverMark = CACurrentMediaTime()
+            invalidateThreeFingerDoubleTapSession()
             launchIndex = i
             Haptics.fire(.hoverAppRow)       // ★ 悬停触感(设置里可关;策略层已把"只保留 hover"写死 ✓)
             trace("[T91] 启动选中(\(source)): [\(i + 1)/\(launchables.count)] \(launchables[i].name)")
@@ -344,6 +346,9 @@ extension PanelController {
         // (实机现形:日志被系统 QUARANTINED 截流)
         // entrySelected 也要放行:指针从启动区挪回主环,等于选回主环
         guard hoverAllowedByGate(), groups.indices.contains(i), i != appIndex || entrySelected else { return }
+        FrameProbe.lastHoverMark = CACurrentMediaTime()   // ★ 仅真正换组时打点，不让同格抖动污染探针
+        DispatchQueue.main.async { [weak self] in self?.logRowAlignment("换组") }
+        invalidateThreeFingerDoubleTapSession()
         // ★ 悬停触感:指针**换到另一个 App 格**上时震一下(用户 2026-09-22 要求 ✓)
         //   放在这道闸之后 ⇒ 每像素发声的 onHover 不会变成震动风暴 ✓(同格重复不进账 ✓)
         Haptics.fire(.hoverAppRow)

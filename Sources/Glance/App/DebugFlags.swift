@@ -171,6 +171,9 @@ enum DebugFlags {
     /// 把 AX 探针限定到某个 pid（值为 pid 字符串；空 = 不限）。用于定位"某 App 的窗口列不出来"。
     static var axprobePid: String? { UserDefaults.standard.string(forKey: Keys.debugAxprobePid) }
 
+    /// 应急回退开关：在主进程内直接运行 `MultitouchSupport`（关闭 `--multitouch-helper` 子进程隔离）。
+    static var multitouchInProcess: Bool { UserDefaults.standard.bool(forKey: Keys.debugMultitouchInProcess) }
+
     // MARK: 开机自报：**重型开关不允许静默开着**
 
     /// 每个重型开关的"代价"一句话（与实测数字挂钩）。
@@ -195,6 +198,7 @@ enum DebugFlags {
         ("debug.glassRimAlpha", glassRimAlpha != 0.48, "亮棱 α = \(glassRimAlpha)(默认 0.48 · 原生等值是 0.55)"),
         (Keys.debugTapGeometry, tapGeometry, "触点几何账:每轮一行(峰值速/抬手速/方向抖)—— 量完就关 ✓"),
         ("debug.autoOpenSettings", autoOpenSettings, "启动即弹设置窗"),
+        (Keys.debugMultitouchInProcess, multitouchInProcess, "回退为进程内 MultitouchSupport（关闭独立辅助进程隔离）"),
     ]
 
     /// 启动时叫一次（`GlanceApp.init`）：有重型开关开着就大声报出来。

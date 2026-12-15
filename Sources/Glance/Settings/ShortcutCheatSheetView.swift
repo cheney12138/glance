@@ -13,10 +13,12 @@ struct ShortcutCheatSheetView: View {
 
     @State private var trigger = TriggerConfig.load()
     @State private var moveWindow = TriggerConfig.loadMoveWindow()
+    @State private var moveAppWindows = TriggerConfig.loadMoveAppWindows()
     @State private var digitPicksApp = Keys.digitPicksApp
     @State private var graveTakeover = (UserDefaults.standard.object(forKey: Keys.triggerTakeoverGraveCyclesWindows) as? Bool) ?? KeyDefaults.takeoverGraveCyclesWindows
     @State private var tabEntersLaunch = (UserDefaults.standard.object(forKey: Keys.panelTabEntersLaunchSection) as? Bool) ?? KeyDefaults.tabEntersLaunchSection
     @State private var threeFinger = (UserDefaults.standard.object(forKey: Keys.pointerThreeFingerTapPanel) as? Bool) ?? KeyDefaults.threeFingerTapPanel
+    @State private var threeFingerDoubleTap = (UserDefaults.standard.object(forKey: Keys.pointerThreeFingerDoubleTapSwitch) as? Bool) ?? KeyDefaults.threeFingerDoubleTapSwitch
     @State private var fourFinger = (UserDefaults.standard.object(forKey: Keys.pointerFourFingerTapLaunchRing) as? Bool) ?? KeyDefaults.fourFingerTapLaunchRing
     @State private var doubleOption = (UserDefaults.standard.object(forKey: Keys.pointerDoubleOptionJumps) as? Bool) ?? KeyDefaults.doubleOptionJumps
     @State private var keyMonitor: Any?
@@ -68,9 +70,11 @@ struct ShortcutCheatSheetView: View {
                 column(title: "双环与多屏", items: [
                     .init(key: "↓ / ↑", label: "进 / 出未启动环"),
                     .init(key: "Tab", label: "走到底进未启动环", badge: tabEntersLaunch ? nil : "已关闭"),
-                    .init(key: moveWindow.display, label: "前台窗送去另一块屏"),
+                    .init(key: moveWindow.display, label: "台前单窗 / 面板整组送去另一屏"),
+                    .init(key: moveAppWindows.display, label: "台前应用全部窗送去另一屏"),
                     .init(key: "双击 ⌥", label: "指针与焦点跳到下一屏", badge: doubleOption ? nil : "已关闭"),
                     .init(key: "三指轻点", label: "唤起并保持面板打开", badge: threeFinger ? nil : "已关闭"),
+                    .init(key: "三指双击", label: "快速切回上一个 App", badge: (threeFinger && threeFingerDoubleTap) ? nil : "已关闭"),
                     .init(key: "四指轻点", label: "直接打开未启动环", badge: fourFinger ? nil : "已关闭"),
                     .init(key: "双指滑动", label: "在面板上横移选中"),
                 ])
@@ -153,10 +157,12 @@ struct ShortcutCheatSheetView: View {
         let ud = UserDefaults.standard
         trigger = TriggerConfig.load()
         moveWindow = TriggerConfig.loadMoveWindow()
+        moveAppWindows = TriggerConfig.loadMoveAppWindows()
         digitPicksApp = Keys.digitPicksApp
         graveTakeover = (ud.object(forKey: Keys.triggerTakeoverGraveCyclesWindows) as? Bool) ?? KeyDefaults.takeoverGraveCyclesWindows
         tabEntersLaunch = (ud.object(forKey: Keys.panelTabEntersLaunchSection) as? Bool) ?? KeyDefaults.tabEntersLaunchSection
         threeFinger = (ud.object(forKey: Keys.pointerThreeFingerTapPanel) as? Bool) ?? KeyDefaults.threeFingerTapPanel
+        threeFingerDoubleTap = (ud.object(forKey: Keys.pointerThreeFingerDoubleTapSwitch) as? Bool) ?? KeyDefaults.threeFingerDoubleTapSwitch
         fourFinger = (ud.object(forKey: Keys.pointerFourFingerTapLaunchRing) as? Bool) ?? KeyDefaults.fourFingerTapLaunchRing
         doubleOption = (ud.object(forKey: Keys.pointerDoubleOptionJumps) as? Bool) ?? KeyDefaults.doubleOptionJumps
     }

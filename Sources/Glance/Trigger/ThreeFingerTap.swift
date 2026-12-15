@@ -34,6 +34,14 @@ final class ThreeFingerTap {
         UserDefaults.standard.object(forKey: Self.defaultsKey) as? Bool ?? KeyDefaults.threeFingerTapPanel
     }
 
+    static let defaultsKeyDoubleTap = Keys.pointerThreeFingerDoubleTapSwitch
+    private var doubleTapEnabled: Bool {
+        enabled && (UserDefaults.standard.object(forKey: Self.defaultsKeyDoubleTap) as? Bool ?? KeyDefaults.threeFingerDoubleTapSwitch)
+    }
+
+    /// 供组装根判断当前是否启用了「三指双击快速切换」（决定是否启用短延迟上屏以实现零闪屏快切）
+    var isDoubleTapEnabled: Bool { doubleTapEnabled }
+
     /// 四指轻点(T91)= **直接进未启动环**。与三指那条同一条纪律:**默认关**
     /// (默认对齐 macOS:macOS 没有这个功能),而且**区分"没写过"与"写成 false"** ——
     /// `object(forKey:) as? Bool ?? false`:取不到 = 没写过 = 关,取到 false = 用户关掉了。
@@ -45,6 +53,10 @@ final class ThreeFingerTap {
     }
 
     var onFire: (() -> Void)?
+    /// 询问当前是否允许三指双击直接确认切换（主线程调用）
+    var canConfirmDoubleTap: (() -> Bool)?
+    /// 三指双击确认快速切回上一个应用（主线程调用）
+    var onDoubleTapConfirm: (() -> Void)?
     /// 四指的落点:唤起 + 直接切到未启动环。接线在 GlanceApp,与 onFire 并排
     var onFireFour: (() -> Void)?
 
@@ -155,14 +167,24 @@ final class ThreeFingerTap {
     static var maxDuration: Double { TapRound.Policy.standard.maxDuration }
 
     private var started = false
+    /// 当前是否由 `--multitouch-helper` 独立子进程承接多点触控采集。
+    private var usingHelperProcess = false
+    private var helperCallbacksConfigured = false
+    private let helperClient = MultitouchHelperClient()
     /// 供顶层诊断采集器读取多指通道是否在线。
-    var isDiagnosticActive: Bool { started }
+    var isDiagnosticActive: Bool {
+        feedLock.lock()
+        defer { feedLock.unlock() }
+        return started
+    }
     /// 睡醒/屏变化的重挂只装一次 ✓
     private var observing = false
     /// 真硬件触控板活动监听（滚动/压感/手势；仅用于 MT 投递死亡检测，彻底排除外接鼠与跨屏键鼠软件误判 ✓）
     private var trackpadActivityMonitor: Any?
     /// 上次挂设备的时刻(久闲后的第一次唤起会用它做自愈判据 ✓)
     private var lastAttachAt: CFAbsoluteTime = 0
+    /// 辅助进程最近一次重挂的原因（用于 `onDeviceSummary` 到来时更新 `reviveAttachAt`）
+    private var pendingHelperReviveReason: String?
     /// 上次发起"投递死亡"重挂的时刻(独立冷却 60s,不被睡醒/屏变/补挂阻塞 ✓)
     private var lastDeadReviveAttemptAt: CFAbsoluteTime = 0
 
@@ -317,7 +339,7 @@ final class ThreeFingerTap {
     ///      触控板手势，且 `eventSourceUnixProcessID == 0`）时才调用，对外接鼠与跨屏键鼠 0 误伤 ✓；
     ///      同时不再依赖 `frameAt > 0`（合盖启动后开盖首次用触控板也能兜底），且与睡醒/屏变/解锁重挂解耦冷却 ✓。
     func reviveIfFramesDead() {
-        guard started, enabled || enabledFour else { return }
+        guard isDiagnosticActive, enabled || enabledFour else { return }
         let now = CFAbsoluteTimeGetCurrent()
         feedLock.lock()
         let frameAt = lastFrameAt
@@ -350,6 +372,17 @@ final class ThreeFingerTap {
         let wakeGrace = now - lastWakeAt
         if revivedAt > 0, revivedAt >= frameAt, now - revivedAt >= 3.0,
            silence > 8.0, wakeGrace > 15 {
+            if usingHelperProcess {
+                feedLock.lock()
+                let shouldLog = !mtDeliveryDead
+                mtDeliveryDead = true
+                reviveAttachAt = 0
+                feedLock.unlock()
+                if shouldLog {
+                    glog("[指点按] ⚠️ 辅助进程重挂后 ≥3s 仍无触点帧（不重启主进程，60s 冷却后随下次触控板活动继续重试）")
+                }
+                return
+            }
             let uiOpen = Self.hasInteractiveWindowOpen()
             if uiOpen {
                 if !alreadyNoticed {
@@ -426,6 +459,8 @@ final class ThreeFingerTap {
     private var presses: [UInt64: Press] = [:]
     /// 把 `MTDeviceRef` 指针映射到稳定硬件 `Multitouch ID`,避免 120Hz 热路径每帧跨 C 查 ID
     private var devIDByPtr: [UInt: UInt64] = [:]
+    /// 把硬件 `Multitouch ID` 映射到触控板类型（内建 / 外接），同受 `feedLock` 保护
+    private var devKindByID: [UInt64: TrackpadKind] = [:]
     /// MT 回调的**串行闸**(2026-09-25 病例:进程 297% CPU 卡死):
     /// MultitouchSupport **每个设备一条回调线程**(`mt_ThreadedMTEntry`)—— 设备列表里
     /// 不只有内建板(鼠标设备也在 ✓ 外接板/睡醒后重建的设备同理)⇒ 同一时刻**两条线程**
@@ -446,9 +481,19 @@ final class ThreeFingerTap {
         defer { feedLock.unlock() }
         return presses[deviceKey]?.lastTouching ?? 0
     }
-    /// 上一次成功判卷的时刻。**0.35s 防抖**(LumaRing 同款):连击的第二发不重复动作 ——
-    /// 用户连着试几次的时候,面板被反复拆建,读起来就是"闪"
-    private var lastTapAt: CFAbsoluteTime = 0
+    /// 三指/四指冷却防抖与三指双击状态机（仅在主线程 `DispatchQueue.main.async` 中读写）
+    private var doubleTapMatcher = ThreeFingerDoubleTapMatcher()
+
+    /// 显式取消当前挂起的三指首击（例如拖拽误触撤销或会话结束时）
+    func resetDoubleTapPending() {
+        if Thread.isMainThread {
+            doubleTapMatcher.cancelPending()
+        } else {
+            DispatchQueue.main.async {
+                self.doubleTapMatcher.cancelPending()
+            }
+        }
+    }
 
     /// **一次按压**的账本 —— 判卷本身已经搬到 `GlanceCore.TapRound` ✓。
     ///
@@ -503,23 +548,16 @@ final class ThreeFingerTap {
         var heldTotal: Double { lastSnapshot.heldTotal }
         var pressFired: Bool { tracker.hasFired }
 
-        /// 喂一帧,返回"此刻在板上的真手指数"(0 = 全部离开 ⇒ 调用方去判卷 ✓)
-        mutating func feed(nFingers: Int, data: UnsafeMutableRawPointer?) -> Int {
-            let now = CFAbsoluteTimeGetCurrent()
+        /// 按触控板类型实时刷新判卷策略，确保设置页调整灵敏度后无需重启立即生效
+        mutating func applyPolicy(for kind: TrackpadKind) {
+            tracker.policy = TrackpadProfileStore.effectiveTapPolicy(base: DebugFlags.tapPolicy, kind: kind)
+        }
+
+        /// 喂一帧（由辅助进程或进程内解码共用）,返回"此刻在板上的真手指数"(0 = 全部离开 ⇒ 调用方去判卷 ✓)
+        mutating func feed(contacts: [TapRound.Contact], now: Double = CFAbsoluteTimeGetCurrent()) -> Int {
             let stale = tracker.resetIfStuck(now: now)
             if stale > 0 {
                 glog(String(format: "[指点按] 账本 %.1fs 未收口 ⇒ 强制重置(丢帧/幽灵触点自愈)", stale))
-            }
-            var contacts: [TapRound.Contact] = []
-            if let data, nFingers > 0 {
-                for i in 0..<nFingers {
-                    let f = data.assumingMemoryBound(to: Finger.self)[i]
-                    contacts.append(TapRound.Contact(
-                        id: f.identifier,
-                        normalized: TapRound.Point(Double(f.normalized.pos.x), Double(f.normalized.pos.y)),
-                        absolute: TapRound.Point(Double(f.absolute.pos.x), Double(f.absolute.pos.y)),
-                        size: f.size, majorAxis: f.majorAxis, state: f.state))
-                }
             }
             let n = tracker.feed(TapRound.Frame(contacts: contacts, time: now))
             lastTouching = n
@@ -528,6 +566,24 @@ final class ThreeFingerTap {
                 lastSnapshot = tracker.snapshot(now: now)
             }
             return n
+        }
+
+        /// 喂一帧原始 MultitouchSupport 触点缓冲区,解码后复用 `feed(contacts:now:)`
+        mutating func feed(nFingers: Int, data: UnsafeMutableRawPointer?) -> Int {
+            var contacts: [TapRound.Contact] = []
+            if let data, nFingers > 0 {
+                contacts.reserveCapacity(nFingers)
+                let ptr = data.assumingMemoryBound(to: Finger.self)
+                for i in 0..<nFingers {
+                    let f = ptr[i]
+                    contacts.append(TapRound.Contact(
+                        id: f.identifier,
+                        normalized: TapRound.Point(Double(f.normalized.pos.x), Double(f.normalized.pos.y)),
+                        absolute: TapRound.Point(Double(f.absolute.pos.x), Double(f.absolute.pos.y)),
+                        size: f.size, majorAxis: f.majorAxis, state: f.state))
+                }
+            }
+            return feed(contacts: contacts, now: CFAbsoluteTimeGetCurrent())
         }
 
         /// 判卷(**先判卷,再 `endRound()`** —— 顺序反了就是拿空账本判 ✗)。
@@ -552,11 +608,65 @@ final class ThreeFingerTap {
         mutating func markFired() { tracker.markFired() }
     }
     func start() {
-        guard !started else { return }   // 幂等:载库只做一次 ✓
+        feedLock.lock()
+        if started {
+            feedLock.unlock()
+            return
+        }
         started = true
+        feedLock.unlock()
+        if !DebugFlags.multitouchInProcess {
+            usingHelperProcess = true
+            configureHelperCallbacksIfNeeded()
+            attachStateLock.lock()
+            lastAttachAt = CFAbsoluteTimeGetCurrent()
+            pendingHelperReviveReason = nil
+            attachStateLock.unlock()
+            helperClient.start()
+            observeWakeAndScreenChanges()
+            return
+        }
+        usingHelperProcess = false
         guard Self.loadFramework() else { return }
         attachDevices(reason: "启动")
         observeWakeAndScreenChanges()
+    }
+
+    private func configureHelperCallbacksIfNeeded() {
+        guard !helperCallbacksConfigured else { return }
+        helperCallbacksConfigured = true
+        helperClient.onFrame = { [weak self] deviceKey, isBuiltIn, _, contacts in
+            guard let self else { return }
+            let kind: TrackpadKind = isBuiltIn ? .builtIn : .external
+            self.handleContactFrame(deviceKey: deviceKey, kind: kind, contacts: contacts)
+        }
+        helperClient.onDeviceSummary = { [weak self] total, builtIn, external in
+            guard let self else { return }
+            let completedAt = CFAbsoluteTimeGetCurrent()
+            self.attachStateLock.lock()
+            self.lastAttachAt = completedAt
+            self.attachSucceededAt = completedAt
+            let reviveReason = self.pendingHelperReviveReason
+            self.pendingHelperReviveReason = nil
+            self.attachStateLock.unlock()
+            if let reviveReason,
+               reviveReason.contains("投递死亡") || reviveReason.contains("重试") {
+                self.feedLock.lock()
+                self.reviveAttachAt = completedAt
+                self.feedLock.unlock()
+            }
+            glog("[指点按] 辅助进程挂载 \(total) 个设备(内建 \(builtIn) · 外接 \(external)) · 三指=\(self.enabled ? "开" : "关")"
+                 + " · 四指=\(self.enabledFour ? "开" : "关")")
+        }
+        helperClient.onFallbackToInProcess = { [weak self] reason in
+            DispatchQueue.main.async {
+                guard let self, self.isDiagnosticActive, self.usingHelperProcess else { return }
+                glog("[指点按] ⚠️ 辅助进程降级(\(reason)) ⇒ 回退为进程内 MultitouchSupport")
+                self.usingHelperProcess = false
+                guard Self.loadFramework() else { return }
+                self.attachDevices(reason: "辅助进程降级")
+            }
+        }
     }
 
     /// 权限门禁的另一半(2026-11-09):三指/四指走 MultitouchSupport 私有框架回调,
@@ -565,14 +675,31 @@ final class ThreeFingerTap {
     /// 全拆:注销回调 + 停设备 + 标记未启动(权限恢复后 start() 重新幂等装配)。
     /// ⚠️ 本机 MTDeviceStop 永不返回的病例(2026-10-13):拆设备要挪到后台队列,
     /// 不能堵主线程;unregister 回调本身是安全的。
-    func stop() {
-        guard started else { return }
-        started = false
-        glog("[指点按] 权限门禁:拆 Multitouch 通道(授权被删,唤起也是残的)")
+    func stop(reason: String = "权限门禁(授权被删,唤起也是残的)") {
         feedLock.lock()
+        guard started else {
+            feedLock.unlock()
+            return
+        }
+        started = false
         presses.removeAll()
         devIDByPtr.removeAll()
+        devKindByID.removeAll()
         feedLock.unlock()
+        glog("[指点按] 拆 Multitouch 通道(\(reason))")
+        DispatchQueue.main.async { [weak self] in
+            self?.doubleTapMatcher.cancelPending()
+        }
+        reviveVerifyWork?.cancel()
+        reviveVerifyWork = nil
+        if usingHelperProcess {
+            helperClient.stop()
+            usingHelperProcess = false
+            attachStateLock.lock()
+            pendingHelperReviveReason = nil
+            attachStateLock.unlock()
+            return
+        }
         let devices = attachedDevices
         attachedDevices = []
         let unregister = Self.symbols?.unregister
@@ -592,9 +719,11 @@ final class ThreeFingerTap {
     private typealias StartDevice = @convention(c) (UnsafeMutableRawPointer, Int32) -> Void
     private typealias StopDevice = @convention(c) (UnsafeMutableRawPointer) -> Void
     private typealias GetDeviceID = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<UInt64>) -> Int32
+    private typealias IsBuiltIn = @convention(c) (UnsafeMutableRawPointer) -> Bool
 
     private static var symbols: (list: CreateList, register: Register, unregister: Unregister?,
-                                 start: StartDevice, stop: StopDevice?, getID: GetDeviceID?)?
+                                 start: StartDevice, stop: StopDevice?, getID: GetDeviceID?,
+                                 isBuiltIn: IsBuiltIn?)?
 
     private static func loadFramework() -> Bool {
         guard symbols == nil else { return true }
@@ -611,7 +740,8 @@ final class ThreeFingerTap {
                    dlsym(lib, "MTUnregisterContactFrameCallback").map { unsafeBitCast($0, to: Unregister.self) },
                    unsafeBitCast(symStart, to: StartDevice.self),
                    dlsym(lib, "MTDeviceStop").map { unsafeBitCast($0, to: StopDevice.self) },
-                   dlsym(lib, "MTDeviceGetDeviceID").map { unsafeBitCast($0, to: GetDeviceID.self) })
+                   dlsym(lib, "MTDeviceGetDeviceID").map { unsafeBitCast($0, to: GetDeviceID.self) },
+                   dlsym(lib, "MTDeviceIsBuiltIn").map { unsafeBitCast($0, to: IsBuiltIn.self) })
         return true
     }
 
@@ -622,6 +752,14 @@ final class ThreeFingerTap {
             if getID(p, &id) == 0, id != 0 { return id }
         }
         return UInt64(UInt(bitPattern: p))
+    }
+
+    /// 判别设备属于内建还是外接触控板；符号不可用时回退 `.builtIn`
+    private static func trackpadKind(of p: UnsafeMutableRawPointer?) -> TrackpadKind {
+        if let p, let isBuiltIn = symbols?.isBuiltIn {
+            return isBuiltIn(p) ? .builtIn : .external
+        }
+        return .builtIn
     }
 
     /// **把当前设备重新挂一遍**(可重复调用 ✓)。
@@ -643,6 +781,32 @@ final class ThreeFingerTap {
     private var attachedDevices: [(ptr: UnsafeMutableRawPointer, id: UInt64)] = []
 
     private func attachDevices(reason: String) {
+        guard isDiagnosticActive else { return }
+        if usingHelperProcess {
+            let now = CFAbsoluteTimeGetCurrent()
+            feedLock.lock()
+            let frameAt = lastFrameAt
+            feedLock.unlock()
+            let recentlyActive = frameAt > 0 && (now - frameAt) <= 5.0
+            if reason.hasPrefix("睡醒补挂"), frameAt > lastWakeAt {
+                return
+            }
+            if (reason == "息屏唤醒" || reason == "会话解锁" || reason == "屏参数变化" || reason.hasPrefix("久闲"))
+                && recentlyActive {
+                return
+            }
+            let isDeadRevive = reason.contains("投递死亡")
+            attachStateLock.lock()
+            pendingHelperReviveReason = isDeadRevive ? reason : nil
+            lastAttachAt = now
+            attachStateLock.unlock()
+            feedLock.lock()
+            presses.removeAll()
+            feedLock.unlock()
+            glog("[指点按] 辅助进程热重启(\(reason))")
+            helperClient.restart(reason: reason)
+            return
+        }
         attachStateLock.lock()
         var wedged = false
         var gen = attachGeneration
@@ -712,6 +876,7 @@ final class ThreeFingerTap {
             attachedDevices.removeAll()
             feedLock.lock()
             devIDByPtr.removeAll()
+            devKindByID.removeAll()
             feedLock.unlock()
         }
         guard let devices = sym.list() else { return }
@@ -735,6 +900,7 @@ final class ThreeFingerTap {
             guard let raw = CFArrayGetValueAtIndex(devices, i) else { continue }
             let p = UnsafeMutableRawPointer(mutating: raw)
             let devID = Self.deviceID(of: p)
+            let devKind = Self.trackpadKind(of: p)
             if light, attachedDevices.contains(where: { $0.id == devID }) {
                 if !shouldRefreshExisting { continue }
                 for old in attachedDevices where old.id == devID {
@@ -750,6 +916,7 @@ final class ThreeFingerTap {
             attachedDevices.append((ptr: p, id: devID))
             feedLock.lock()
             devIDByPtr[UInt(bitPattern: p)] = devID
+            devKindByID[devID] = devKind
             feedLock.unlock()
             added += 1
         }
@@ -845,6 +1012,15 @@ final class ThreeFingerTap {
     ///   ⇒ 观感从"拖窗时面板一直挂着"✗ 变成"闪一下"✓(用户原话:点按误触我能理解 ✓);
     ///     代价诚实说:真轻点唤起后 0.3s 内如果**恰好**有拖拽在进行,这次唤起会被收掉 ✗。
     @MainActor
+    static var activeDragCancelCleanup: (() -> Void)?
+
+    @MainActor
+    static func cancelActiveDragWatch() {
+        activeDragCancelCleanup?()
+        activeDragCancelCleanup = nil
+    }
+
+    @MainActor
     static func cancelIfDragStarted(reason: String, deviceKey: UInt64) {
         // 判据演进(2026-09-22,用户三次实报"拖拽误触"):
         //   ① `pressedMouseButtons != 0` —— **错的信号** ✗(物理按键;三指拖移是系统**合成**的拖动 ⇒ 恒为 0)
@@ -853,15 +1029,32 @@ final class ThreeFingerTap {
         //   ③ 现在:**直接盯"系统在拖"这件事** —— 装一个短命全局监听收 `leftMouseDragged` ✓
         //      (三指拖移在系统里就是拖动 ⇒ 一定有 dragged 事件 ✓),窗口给 1.2s ✓;
         //      同时保留指针位移这条当兜底(便宜 ✓,窗口也拉长到 0.8s ✓)
+        cancelActiveDragWatch()
         let mask: NSEvent.EventTypeMask = [.leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
         var monitor: Any?
         var fired = false
+        var driftWork: DispatchWorkItem?
+        var cleanupWork: DispatchWorkItem?
+        activeDragCancelCleanup = {
+            fired = true
+            driftWork?.cancel()
+            driftWork = nil
+            cleanupWork?.cancel()
+            cleanupWork = nil
+            if let m = monitor { NSEvent.removeMonitor(m) }
+            monitor = nil
+        }
         func cancelOnce(how: String) {
             guard !fired else { return }
             fired = true
             glog("[指点按] ⚠️ \(reason) 之后系统在拖拽(\(how)) ⇒ **撤销这次唤起(拖拽误触)**")
-            if let monitor { NSEvent.removeMonitor(monitor) }
+            driftWork?.cancel()
+            driftWork = nil
+            cleanupWork?.cancel()
+            cleanupWork = nil
+            if let m = monitor { NSEvent.removeMonitor(m) }
             monitor = nil
+            activeDragCancelCleanup = nil
             DiagnosticRingBuffer.shared.recordThreeFingerDragCancel()
             onDragMisfire?()
         }
@@ -875,7 +1068,8 @@ final class ThreeFingerTap {
         //   ⇒ hover 选 App(手已离板)不会被误撤 —— 那正是这条逻辑以前被否掉的原因 ✓
         let p0 = NSEvent.mouseLocation
         let policy = DebugFlags.tapUndoPolicy
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        let dWork = DispatchWorkItem {
+            guard !fired else { return }
             let p1 = NSEvent.mouseLocation
             let drift = ((p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y)).squareRoot()
             let fingers = ThreeFingerTap.shared.touchingCount(for: deviceKey)
@@ -888,16 +1082,21 @@ final class ThreeFingerTap {
                 }
             }
         }
+        driftWork = dWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: dWork)
         // ⚠️ 2026-09-22 **删掉两条"指针位移"兜底** ✗ —— 它们误伤了**钉住的一局**:
         //   病例(用户实报):「三指唤起之后, 怎么 hover 选择 app 面板就会消失啊。不是说此局维持吗」✓
         //   hover 选 App 就是**挪指针**(动辄几百 pt ✗),与拖拽在"指针"这个量上完全分不出来 ✗
         //   ⇒ 真信号只能是"**系统在拖东西**"(= `*MouseDragged` 事件 ✓,hover 不会产生它 ✓),
         //     而不是"指针动了" ✗。位移那两条留在 `logPostFirePointerDrift`(只记日志 ✓)以便继续取证 ✓
         // 1.2s 后收工(不留监听 ✓)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            if !fired, let monitor { NSEvent.removeMonitor(monitor) }
+        let cWork = DispatchWorkItem {
+            if !fired, let m = monitor { NSEvent.removeMonitor(m) }
             monitor = nil
+            if !fired { activeDragCancelCleanup = nil }
         }
+        cleanupWork = cWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: cWork)
     }
 
     /// 撤销唤起(由 App 层装配到面板:收面板 ✓)
@@ -938,20 +1137,67 @@ final class ThreeFingerTap {
         return true
     }
 
-    /// C 回调:主线程之外也可能被调 ⇒ 只喂数据、只在抬手帧判卷,回主线程才动作。
-    /// ⚠️ "主线程之外"不是一条线程,是**每个设备一条**(见 `feedLock` 的病例)⇒ 整段进锁 ✓
+    /// 前景 App 命中多指手势黑名单时放行给该 App（如 Figma / 游戏 / 远程桌面）。
+    @MainActor
+    private static func gestureBlockedByFrontmostApp(_ what: String) -> Bool {
+        let list = UserDefaults.standard.stringArray(forKey: Keys.pointerGestureBlacklist)
+            ?? KeyDefaults.gestureBlacklist
+        guard !list.isEmpty else { return false }
+        let front = NSWorkspace.shared.frontmostApplication
+        let bundleID = front?.bundleIdentifier
+        guard GestureAppFilter.isBlocked(frontmostBundleID: bundleID, blacklist: list) else {
+            return false
+        }
+        glog("[指点按] 前景 App 在手势黑名单内(\(bundleID ?? "unknown")) → 忽略\(what)")
+        return true
+    }
+
+    /// C 回调:主线程之外也可能被调 ⇒ 解码触点数组后交给统一的 `handleContactFrame`。
     private static let contactFrame: ContactCallback = { device, data, nFingers, _, _ in
         let tap = ThreeFingerTap.shared
         let ptrKey = UInt(bitPattern: device)
         tap.feedLock.lock()
-        defer { tap.feedLock.unlock() }
         let devKey = tap.devIDByPtr[ptrKey] ?? ThreeFingerTap.deviceID(of: device)
-        tap.lastFrameAt = CFAbsoluteTimeGetCurrent()   // 给"久闲后自愈"当判据 ✓
-        tap.reviveAttachAt = 0
+        let kind = tap.devKindByID[devKey] ?? ThreeFingerTap.trackpadKind(of: device)
+        tap.devKindByID[devKey] = kind
+        tap.feedLock.unlock()
+
+        var contacts: [TapRound.Contact] = []
+        if let data, nFingers > 0 {
+            let count = Int(nFingers)
+            contacts.reserveCapacity(count)
+            let ptr = data.assumingMemoryBound(to: Finger.self)
+            for i in 0..<count {
+                let f = ptr[i]
+                contacts.append(TapRound.Contact(
+                    id: f.identifier,
+                    normalized: TapRound.Point(Double(f.normalized.pos.x), Double(f.normalized.pos.y)),
+                    absolute: TapRound.Point(Double(f.absolute.pos.x), Double(f.absolute.pos.y)),
+                    size: f.size, majorAxis: f.majorAxis, state: f.state))
+            }
+        }
+        tap.handleContactFrame(deviceKey: devKey, kind: kind, contacts: contacts)
+        return 0
+    }
+
+    /// 统一的触点帧处理入口（进程内回调与 `--multitouch-helper` 管道帧共用）。
+    /// ⚠️ "主线程之外"不是一条线程,是**每个设备一条**(见 `feedLock` 的病例)⇒ 整段进锁 ✓
+    private func handleContactFrame(deviceKey devKey: UInt64, kind: TrackpadKind, contacts: [TapRound.Contact]) {
+        feedLock.lock()
+        guard started else {
+            feedLock.unlock()
+            return
+        }
+        if !contacts.isEmpty {
+            TrackpadProfileStore.recordActive(kind)
+            presses[devKey, default: Press()].applyPolicy(for: kind)
+        }
+        lastFrameAt = CFAbsoluteTimeGetCurrent()   // 给"久闲后自愈"当判据 ✓
+        reviveAttachAt = 0
         // 帧又来了 ⇒ 说明投递活着 ⇒ 把"已判死 / 暂缓重启"的旗标放下(下次再死可以再判一次 ✓)
-        if tap.mtDeliveryDead { tap.mtDeliveryDead = false }
-        if tap.deferredRelaunchNotice { tap.deferredRelaunchNotice = false }
-        let touching = tap.presses[devKey, default: Press()].feed(nFingers: Int(nFingers), data: data)
+        if mtDeliveryDead { mtDeliveryDead = false }
+        if deferredRelaunchNotice { deferredRelaunchNotice = false }
+        let touching = presses[devKey, default: Press()].feed(contacts: contacts)
         if touching > 0 {
             // ★★ 2026-11-25 唤起延迟修复(根因与线程纪律见 `CaptureSessionProbe.prewarmAsync` 的头注):
             //   三指轻点从**按下**到**抬手**天然有 50–180ms 的窗口 —— 趁这段时间把截图裁决的证据
@@ -959,8 +1205,8 @@ final class ThreeFingerTap {
             //   (原先那一下是 5–40ms 的偶发卡顿,正好压在"抬手 → 面板上屏"那一拍上)✓
             // ⚠️ 每轮**只投一次**:触控帧 ~120Hz,不设闸门会把后台队列刷爆 ✓
             //   (`prewarmAsync` 自己也有一道节流,这里是第二道:按"哪一轮"记,而不是按帧)✓
-            if touching >= 3, tap.presses[devKey]?.didPrewarm == false {
-                tap.presses[devKey]?.markPrewarmed()
+            if touching >= 3, presses[devKey]?.didPrewarm == false {
+                presses[devKey]?.markPrewarmed()
                 CaptureSessionProbe.prewarmAsync()   // 只投递,不阻塞(feedLock 在外层持有;两把锁不交叉)✓
             }
             // ⚠️ 2026-09-22 这里原本有一条"**中途开火**":四指齐压满 0.25s 就当场生效(不必抬手)✗
@@ -968,7 +1214,8 @@ final class ThreeFingerTap {
             //   照 LumaRing 的做法:**只在全部手指离开那一帧判**(见下面的 `judge()` ✓)——
             //   "按住"这个意图改由时长窗口 `pressHoldRange` 在抬手时认领 ✓
             //   (LumaRing 的原文只剩一句:`if (!activeCount) { fire = matched && ... }` ✓)
-            return 0
+            feedLock.unlock()
+            return
         }
         // ★ **抬手帧**(全部手指都离开)⇒ 判卷 —— 照 LumaRing:只有这一帧才可能 fire ✓
         //   ⚠️ 恢复记录(2026-09-22):我删"中途开火"那一块时,**把这一段一起切掉了** ✗
@@ -980,56 +1227,80 @@ final class ThreeFingerTap {
         //   (用户实报「你治好什么了, 手势不生效了... 确实不会误触了」——
         //    "不误触"是因为**什么都不触发** ✗,日志:开火 0 / 不动作 0 / 账本 1.0s 未收口)
         //   ⇒ 恢复"抬手帧当场判" ✓;单指误触由**起点清 id**那条真修复挡着 ✓
-        let evidence = tap.dragEvidencePending()
+        let evidence = dragEvidencePending()
         // 拖后宽限:按压起点 = 此刻 − 整轮时长;鼠标刚抬起 + 本轮被系统抢过(证据)⇒ 宽门 ✓
         let now0 = CFAbsoluteTimeGetCurrent()
-        let heldTotal = tap.presses[devKey]?.heldTotal ?? 0
-        let grace = evidence && tap.postDragGracePending(pressStart: now0 - heldTotal)
-        let outcome = tap.presses[devKey]?.judge(dragEvidence: evidence, postDragGrace: grace) ?? .rejected("")   // 先判卷(要用账本 ✓)
+        let heldTotal = presses[devKey]?.heldTotal ?? 0
+        let grace = evidence && postDragGracePending(pressStart: now0 - heldTotal)
+        presses[devKey]?.applyPolicy(for: kind)
+        let outcome = presses[devKey]?.judge(dragEvidence: evidence, postDragGrace: grace) ?? .rejected("")   // 先判卷(要用账本 ✓)
         // 🔬 几何账(默认关 ✓):给"滑动尾巴 vs 点按"找新判据 —— 老两个量(时长/位移)分不开 ✗
-        if DebugFlags.tapGeometry, let line = tap.presses[devKey]?.geometryLine { glog("[几何] \(line) → \(outcome)") }
+        if DebugFlags.tapGeometry, let line = presses[devKey]?.geometryLine { glog("[几何] \(line) → \(outcome)") }
         // 仅开火路径消费 `states`;同时省掉空抬手帧的数组排序与无意义主线程派发 ✓
         let states: String
         switch outcome {
         case .fireThree, .fireFour:
-            states = (tap.presses[devKey]?.statesSeen ?? []).map(String.init).joined(separator: "/")
+            states = (presses[devKey]?.statesSeen ?? []).map(String.init).joined(separator: "/")
         case .slide, .rejected:
             states = ""
         }
-        tap.presses[devKey]?.endRound()          // 再清账(id 跨轮累计 ⇒ 手指数算成 11 ✗)
+        presses[devKey]?.endRound()          // 再清账(id 跨轮累计 ⇒ 手指数算成 11 ✗)
+        feedLock.unlock()
         if case .rejected(let reason) = outcome, reason.isEmpty {
-            return 0
+            return
         }
         let graceNote = grace ? "(拖后宽限)" : ""
         DispatchQueue.main.async {
             let tap = ThreeFingerTap.shared
+            guard tap.isDiagnosticActive else { return }
             let now = CFAbsoluteTimeGetCurrent()
             switch outcome {
             case let .fireThree(held, norm, absMove, maxSize, maxMajor):
-                guard now - tap.lastTapAt > 0.35 else {
-                    glog(String(format: "[指点按] 三指 %.0fms → 防抖(距上次 %.2fs),不重复动作", held, now - tap.lastTapAt))
+                let canConfirm = tap.canConfirmDoubleTap?() ?? false
+                switch tap.doubleTapMatcher.handleThreeFingerTap(
+                    at: now,
+                    deviceKey: devKey,
+                    doubleTapEnabled: tap.doubleTapEnabled,
+                    canConfirmPendingSession: canConfirm
+                ) {
+                case .debounced(let since):
+                    glog(String(format: "[指点按] 三指 %.0fms → 防抖(距上次 %.2fs),不重复动作", held, since))
                     return
+                case .fireDoubleTapConfirm(let interval):
+                    if ThreeFingerTap.gestureBlockedByCapture("三指双击")
+                        || ThreeFingerTap.gestureBlockedByFrontmostApp("三指双击") {
+                        tap.doubleTapMatcher.cancelPending()
+                        return
+                    }
+                    ThreeFingerTap.cancelActiveDragWatch()
+                    tap.onDoubleTapConfirm?()
+                    glog(String(format: "[指点按] 三指双击 %.0fms(间隔 %.0fms) → 快速切换上一应用", held, interval * 1000))
+                    Haptics.fire(.summonThreeFinger)
+                case .fireSingleTap:
+                    if ThreeFingerTap.gestureBlockedByCapture("三指点按")
+                        || ThreeFingerTap.gestureBlockedByFrontmostApp("三指点按") {
+                        tap.doubleTapMatcher.cancelPending()
+                        return
+                    }
+                    if tap.enabled {
+                        DiagnosticRingBuffer.shared.recordThreeFingerFire(fourFinger: false)
+                        tap.onFire?()
+                    }
+                    // ★ 2026-11-25:日志**挪到唤起之后** —— `glog` 是同步 stdout 写(可能几毫秒),
+                    //   放在 `onFire?()` 之前会直接拖慢面板首帧。判卷本身已经在上面了(不影响可观测性)✓
+                    glog(String(format: "[指点按] 三指 %.0fms[state %@] 位移 norm=%.4f abs=%.1f size=%.1f major=%.1f → 唤起(钉住)%@",
+                                held, states, norm, absMove, maxSize, maxMajor, graceNote))
+                    Haptics.fire(.summonThreeFinger)
+                    ThreeFingerTap.logPostFirePointerDrift("三指点按")
+                    ThreeFingerTap.cancelIfDragStarted(reason: "三指点按", deviceKey: devKey)
                 }
-                tap.lastTapAt = now
-                if ThreeFingerTap.gestureBlockedByCapture("三指点按") { return }
-                if tap.enabled {
-                    DiagnosticRingBuffer.shared.recordThreeFingerFire(fourFinger: false)
-                    tap.onFire?()
-                }
-                // ★ 2026-11-25:日志**挪到唤起之后** —— `glog` 是同步 stdout 写(可能几毫秒),
-                //   放在 `onFire?()` 之前会直接拖慢面板首帧。判卷本身已经在上面了(不影响可观测性)✓
-                glog(String(format: "[指点按] 三指 %.0fms[state %@] 位移 norm=%.4f abs=%.1f size=%.1f major=%.1f → 唤起(钉住)%@",
-                            held, states, norm, absMove, maxSize, maxMajor, graceNote))
-                Haptics.fire(.summonThreeFinger)
-                ThreeFingerTap.logPostFirePointerDrift("三指点按")
-                ThreeFingerTap.cancelIfDragStarted(reason: "三指点按", deviceKey: devKey)
             case let .fireFour(held, norm, absMove, maxSize, maxMajor):
-                guard now - tap.lastTapAt > 0.35 else {
-                    glog(String(format: "[指点按] 四指 %.0fms → 防抖(距上次 %.2fs),不重复动作", held, now - tap.lastTapAt))
+                guard tap.doubleTapMatcher.handleFourFingerTap(at: now) else {
+                    glog(String(format: "[指点按] 四指 %.0fms → 防抖冷却中,不重复动作", held))
                     return
                 }
-                tap.lastTapAt = now
-                if ThreeFingerTap.gestureBlockedByCapture("四指点按") { return }
+                if ThreeFingerTap.gestureBlockedByCapture("四指点按")
+                    || ThreeFingerTap.gestureBlockedByFrontmostApp("四指点按") { return }
                 if tap.enabledFour {
                     DiagnosticRingBuffer.shared.recordThreeFingerFire(fourFinger: true)
                     tap.onFireFour?()
@@ -1043,10 +1314,10 @@ final class ThreeFingerTap {
             case let .slide(norm):
                 glog(String(format: "[指点按] 滑动(位移 norm=%.3f > %.2f)→ 让给系统,不动作",
                             norm, ThreeFingerTap.maxMove))
+                NativeDockGuard.shared.notifySystemGesture(reason: "多指滑动")
             case let .rejected(reason):
                 if !reason.isEmpty { glog("[指点按] \(reason)") }
             }
         }
-        return 0
     }
 }

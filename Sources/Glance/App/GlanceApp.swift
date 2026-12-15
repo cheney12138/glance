@@ -24,6 +24,11 @@ final class GlanceAppDelegate: NSObject, NSApplicationDelegate {
         triggerIfNeeded()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        ThreeFingerTap.shared.stop(reason: "应用退出")
+        NativeDockGuard.shared.stop()
+    }
+
     private func triggerIfNeeded() {
         guard didFinishLaunching, !didTrigger, let onDidFinishLaunching else { return }
         didTrigger = true
@@ -36,6 +41,7 @@ private final class LaunchGate {
     var didSetup = false
     var didScheduleWarmup = false
     var interactionArbiter: InteractionArbiter?
+    var statusBarController: StatusBarPopoverController?
     var wakeObservers: [NSObjectProtocol] = []
     var wakeVerifyWorkItem: DispatchWorkItem?
 }
@@ -43,7 +49,7 @@ private final class LaunchGate {
 // Glance 入口。T1 范围:菜单栏图标 + 设置占位 + 退出。
 // T2 追加:权限门禁——缺权限时启动即弹引导窗,菜单栏图标带警示态,菜单第一行实时报门禁。
 // 结构备忘:MenuBarExtra 取代 AppDelegate+StatusBarController;T9 设置面板同样走 openWindow。
-@main
+// Glance 入口由 `main.swift` 早分支分派，保证 `--multitouch-helper` 子进程不触及 AppKit/SwiftUI。
 struct GlanceApp: App {
     @NSApplicationDelegateAdaptor(GlanceAppDelegate.self) private var appDelegate
     private let launchGate = LaunchGate()
@@ -108,68 +114,12 @@ struct GlanceApp: App {
             }
         }()
 
-        MenuBarExtra {
-            // 权限行只在缺权时出现——授权完成后日日看它 = 视觉纳税(用户评审拍板)
-            if !permissions.allGranted {
-                Button(permissions.statusLine) { showPermissions() }
-                Divider()
-            }
-            QuickSettingsMenu()          // ★ 2026-09-22:菜单里也能调(见类型注释里的取舍)
-            Button("快捷键速查…") { showCheatSheet() }
-            Button("设置…") { showSettings() }
-            Divider()
-            Button("检查更新…") { UpdateChecker.checkForUpdates() }
-            Divider()
-            Button("退出 Glance") {
-                NSApplication.shared.terminate(nil)
-            }
+        // 占位空场景：保留 MenuBarExtra 作为首 Scene，防止 SwiftUI 冷启动自动弹出
+        // 第一个 Window("Glance 权限")；真实状态栏图标与居中浮窗由 StatusBarPopoverController 管理。
+        MenuBarExtra(isInserted: .constant(false)) {
+            EmptyView()
         } label: {
-            // 自绘菜单栏图(Assets 里的 MenuBarIcon,按 template 渲染:形状定 / 颜色系统给)。
-            // 权限缺失时仍回退到系统符号,警示语义不让位
-            //
-            // ★ 两格走的是**两个不同的构造器**,不能合并成三元表达式:
-            //   · `Image(_ name:)` —— 只查 asset catalog("MenuBarIcon" 在里面);
-            //   · `Image(systemName:)` —— 只查 SF Symbols("exclamationmark.triangle" 在里面)。
-            //   2026-09-14 真机日志连报两行
-            //   “No image named 'exclamationmark.triangle' found in asset catalog” ——
-            //   合并写法把 SF Symbol 名喂给了 asset catalog,查不到就画一个**空图**,
-            //   于是“缺权限”这件事在菜单栏上其实一直**没有可见信号**(日志之外无人知晓)。
-            Group {
-                if permissions.allGranted {
-                    Image("MenuBarIcon")
-                } else {
-                    Image(systemName: "exclamationmark.triangle")
-                }
-            }
-            .id(permissions.allGranted)
-            .onAppear {
-                performLaunchSetupIfNeeded()
-            }
-        }
-        .menuBarExtraStyle(.menu)
-        // 门禁从缺到齐的那一瞬,触发层上线(首次启动已齐则靠 performLaunchSetupIfNeeded)
-        // 挂在 Scene 上而非 label 上,避免 MenuBarExtra.label 在重启后延迟挂载导致漏触发
-        .onChange(of: permissions.allGranted) { _, granted in
-            if granted {
-                hotkeys.start(); scheduleWarmup()
-                // 门禁关过 = MT 通道被拆过(started 已复位)⇒ 重新装配(start 幂等 ✓)
-                ThreeFingerTap.shared.start()
-            }
-            // ★ 权限被删(2026-11-05 死机病例):拆 tap + 拒重开,否则吞键 tap 的
-            //   「系统停 → 我们重开」循环会冻死全系统事件(能点状态栏但哪都点不了)
-            else { hotkeys.closePermissionGate() }
-            syncDockSubsystem(permissionsGranted: granted)
-        }
-        // ★ 冷启动 TCC 暖机复核**落定**那一拍收口(审查 P2)。
-        //   复核在途时 `syncDockSubsystem` 只敢停自家传感器,**不动原生 Dock**(见那里的注释);
-        //   落定后两种结局:
-        //   · 权限其实齐着 ⇒ `allGranted` false→true 已经走上面那条 onChange 接管过了,
-        //     这里 `guard !permissions.allGranted` 拦住,不重复下发 ✓
-        //   · 权限**确实没给** ⇒ `allGranted` 一直是 false、那条 onChange 永远不会来
-        //     ⇒ 必须在这里补一刀,否则原生 Dock 永远停在"没还原"的状态 ✗
-        .onChange(of: permissions.isLaunchRechecking) { _, rechecking in
-            guard !rechecking, !permissions.allGranted else { return }
-            syncDockSubsystem(permissionsGranted: false)
+            EmptyView()
         }
 
         Window("Glance 权限", id: "permissions") {
@@ -186,23 +136,31 @@ struct GlanceApp: App {
         .defaultPosition(.center)
         // 权限窗与设置窗同一张纸(纸色当窗口底,红绿灯浮在左上角) —— 两窗一个语言 ✓
         .windowStyle(.hiddenTitleBar)
-        // ★ 缺权自动弹引导。⚠️ 三条路径,各自的坑都有病例:
-        //   · initial:true 读未刷新的初值 false ⇒ 权限齐着也弹「全部就绪」的窗
-        //     (2026-11-09 用户实报「每次启动都弹,烦死了」)⇒ 已废,initial 去掉 ✓
-        //   · 冷启动真缺权:false→false 无变化,onChange 不触发 ⇒ 由 launchGuideNeeded
-        //     (首次 refresh 缺权时 false→true)驱动,见下 ✓
-        //   · 运行中删权:allGranted true→false ⇒ 本 onChange 的 else 分支 ✓
+        // ★ 权限门禁 + 缺权自动弹引导统一挂在持久 Window Scene 上收口：
+        //   · 门禁从缺到齐：上线热键 / 三指手势 / 同步 Dock；
+        //   · 运行中删权：拆 tap + 拒重开（防 2026-11-05 死机病例）并弹权限窗；
+        //   · 冷启动真缺权由下方 launchGuideNeeded 驱动，不靠 initial:true 读未刷新初值。
         .onChange(of: permissions.allGranted) { _, granted in
             if granted {
-                // 老用户已完成引导 ⇒ 权限齐了直接收掉权限窗；
-                // 首次安装新用户 ⇒ 保留同一扇窗原地切入 3 步轻引导（不二次弹窗）。
+                hotkeys.start(); scheduleWarmup()
+                ThreeFingerTap.shared.start()
                 if self.permissionWindowShown && Keys.onboardingCompleted {
                     dismissWindow(id: "permissions")
                     self.permissionWindowShown = false
                 }
-            } else if permissions.hasCheckedSinceLaunch {
-                showPermissions()   // 运行中删权(已真正查过权限,不是初值)
+            } else {
+                hotkeys.closePermissionGate()
+                if permissions.hasCheckedSinceLaunch {
+                    showPermissions()
+                }
             }
+            syncDockSubsystem(permissionsGranted: granted)
+        }
+        // ★ 冷启动 TCC 暖机复核落定那一拍收口：复核期间若一直缺权，allGranted false→false
+        //   不会触发上面的 onChange，必须在这里把原生 Dock 还原。
+        .onChange(of: permissions.isLaunchRechecking) { _, rechecking in
+            guard !rechecking, !permissions.allGranted else { return }
+            syncDockSubsystem(permissionsGranted: false)
         }
         // 冷启动缺权:首次 refresh 后 launchGuideNeeded 翻 true ⇒ 这里弹
         .onChange(of: permissions.launchGuideNeeded) { _, needed in
@@ -309,6 +267,18 @@ struct GlanceApp: App {
         guard !launchGate.didSetup else { return }
         launchGate.didSetup = true
 
+        launchGate.statusBarController = StatusBarPopoverController(
+            permissions: permissions,
+            onOpenPermissions: { showPermissions() },
+            onOpenCheatSheet: { showCheatSheet() },
+            onOpenSettings: { showSettings() },
+            onCheckForUpdates: { UpdateChecker.checkForUpdates() },
+            onDockConfigChanged: {
+                syncDockSubsystem(permissionsGranted: permissions.allGranted, dismissIfVisible: true)
+            },
+            onQuit: { NSApplication.shared.terminate(nil) }
+        )
+
         // 恢复守卫 + 启动自愈要先装:上一次运行如果被 SIGKILL,原生 ⌘Tab 会一直死着
         // (见 NativeSwitcherHotkeys),这件事与权限是否齐备无关
         NativeHotkeyGuards.install()
@@ -366,10 +336,40 @@ struct GlanceApp: App {
         DoubleOptionTap.shared.start()
         // ★ 双击 ⌥ 的"跳屏 + 落焦"整件事在 App 层(Trigger 只报"发生了" ✓)
         DoubleOptionTap.shared.onJumpToNextDisplay = { DoubleOptionJump.jumpToNextDisplay() }
-        // 跨屏送窗(ADR-0016):走**独立注册的快捷键**(默认 ⌘⇧M,可在设置里录 ✓)
-        // —— 脱面板:和面板开没开、选中哪一格都无关 ✓
-        // ★ 2026-11-12 三修改 async(搬窗要等一拍再设尺寸,见 WindowFocuser.move 的病例注释)⇒ Task 托管 ✓
-        hotkeys.onMoveWindowToNextScreen = { Task { @MainActor in await MoveFocusedWindowToNextScreen.run() } }
+        // 跨屏送窗(ADR-0016):走**独立注册的快捷键**(默认 ⌘⇧M,可在设置里录 ✓)；
+        // 面板打开时若选中了有效 App 组，按 ⌘⇧M 或 ⌘⌥⇧M 均整组送该 App 的全部可见窗到下一屏，并乐观收缩面板；
+        // 面板未打开时：⌘⇧M 送当前落焦单窗，⌘⌥⇧M 送前台 App 在当前屏的全部可见窗 ✓
+        let moveSelectedPanelGroupOr: (@escaping @MainActor () async -> Void) -> Void = { [weak panelController] fallback in
+            Task { @MainActor in
+                if panelController?.isVisible == true {
+                    if let target = panelController?.selectedAppGroupForScreenMove() {
+                        var didDispatch = false
+                        await MoveFocusedWindowToNextScreen.runForAppGroup(
+                            pid: target.pid,
+                            appName: target.appName,
+                            windows: target.windows,
+                            sourceScreen: target.screen,
+                            onDispatched: { movedWIDs in
+                                didDispatch = true
+                                panelController?.applyOptimisticAppGroupMoved(pid: target.pid, movedWIDs: movedWIDs)
+                            }
+                        )
+                        if didDispatch {
+                            panelController?.reconcileAfterScreenMove()
+                        }
+                    }
+                    return
+                }
+                await fallback()
+                panelController?.invalidateWarmScreenCaches()
+            }
+        }
+        hotkeys.onMoveWindowToNextScreen = {
+            moveSelectedPanelGroupOr { await MoveFocusedWindowToNextScreen.run() }
+        }
+        hotkeys.onMoveAppWindowsToNextScreen = {
+            moveSelectedPanelGroupOr { _ = await MoveFocusedWindowToNextScreen.runForFrontmostApp() }
+        }
         // ★ 常驻程序坞 + 跨屏送窗的**留白**接线(ADR-0018):目标屏若有常驻条带占位,
         //   "撑满屏幕"要按 `DockController` 算出的剩余可见区算,
         //   否则窗口正好压在条带上(底部那条被遮)。没占位 ⇒ 返回 nil ⇒ 退回系统可见区 ✓
@@ -378,13 +378,27 @@ struct GlanceApp: App {
         }
         // 三指点按 = 唤起面板且**这一局不散场**(见 ThreeFingerTap:原始触摸只在私有框架里)。
         // 默认关;开着三指拖移也能共存 —— 判据是"恰好三指且 ≤0.3s"
-        ThreeFingerTap.shared.onFire = {
+        ThreeFingerTap.shared.onFire = { [weak panelController] in
             yieldDockForSwitcher(reason: "三指唤起互斥")
-            hotkeys.beginPinnedSession()
+            if ThreeFingerTap.shared.isDoubleTapEnabled {
+                panelController?.armThreeFingerDoubleTapRevealDelay(ms: 165)
+            }
+            if hotkeys.beginPinnedSession() {
+                panelController?.markThreeFingerSingleTapSession()
+            } else {
+                panelController?.clearPendingRevealDelayOverride()
+            }
+        }
+        ThreeFingerTap.shared.canConfirmDoubleTap = { [weak panelController] in
+            panelController?.canConfirmThreeFingerDoubleTap ?? false
+        }
+        ThreeFingerTap.shared.onDoubleTapConfirm = { [weak panelController] in
+            panelController?.confirmThreeFingerDoubleTap()
         }
         // ★ 三指/四指轻点与"三指起拖"分不开(拖移锁定时更是如此 ✗)⇒
         //   生效后 0.3s 若系统真在拖拽,就撤销这次唤起(见 cancelIfDragStarted ✓)
         ThreeFingerTap.onDragMisfire = { [weak panelController] in
+            ThreeFingerTap.shared.resetDoubleTapPending()
             panelController?.dismissAfterGestureMisfire()
         }
         // 四指轻点(T91)= **唤起并直接进未启动环**。同一枚检测器,手指越多越具体:
@@ -393,6 +407,7 @@ struct GlanceApp: App {
         ThreeFingerTap.shared.onFireFour = { [weak panelController] in
             yieldDockForSwitcher(reason: "四指唤起互斥")
             hotkeys.beginPinnedSession()
+            panelController?.invalidateThreeFingerDoubleTapSession()
             panelController?.requestLaunchRing()   // ⚠️ 只记意图:此刻 launchables 还是上一局的
         }
         // ★ 门禁(2026-11-09 用户实报「没给权限三指也能唤起」):三指/四指走
@@ -483,6 +498,7 @@ struct GlanceApp: App {
         if !shouldRun && permissions.isLaunchRechecking {
             dockEdgeSensor.stop()
             dockEdgeSensor.ignoredDisplayID = nil
+            NativeDockGuard.shared.stop()
             if dockController.isAlwaysOnActive {
                 dockController.setAlwaysOnMode(false)
             } else if dockController.isVisible {
@@ -492,6 +508,7 @@ struct GlanceApp: App {
         }
         if shouldRun {
             NativeDockTakeover.apply(enabled: true, glancePosition: Keys.currentDockPosition)
+            NativeDockGuard.shared.start(glancePosition: Keys.currentDockPosition)
             dockController.setAttentionMonitoringEnabled(Keys.isDockAttentionEnabled)
             if Keys.isDockAlwaysOn {
                 if dockController.isAlwaysOnActive {
@@ -512,6 +529,7 @@ struct GlanceApp: App {
         } else {
             dockEdgeSensor.stop()
             dockEdgeSensor.ignoredDisplayID = nil
+            NativeDockGuard.shared.stop()
             dockController.setAttentionMonitoringEnabled(false)
             if dockController.isAlwaysOnActive {
                 dockController.setAlwaysOnMode(false)
@@ -526,6 +544,7 @@ struct GlanceApp: App {
     private func restoreNativeDockManually() {
         dockEdgeSensor.stop()
         dockEdgeSensor.ignoredDisplayID = nil
+        NativeDockGuard.shared.stop()
         if dockController.isAlwaysOnActive {
             dockController.setAlwaysOnMode(false)
         } else if dockController.isVisible {
@@ -583,68 +602,6 @@ struct GlanceApp: App {
                         print("[AX探针]   - \(t as? String ?? "(无题)")")
                     }
                 }
-            }
-        }
-    }
-}
-
-/// 菜单栏里的**快速设置**(2026-09-22 用户要求:「哪些设置适合这里也放一份,
-/// 不需要用户到设置面板里调整」)。
-///
-/// 选进来的四条,判据是**"你多久动一次"**:
-///   · 实时预览档位 —— 唯一一个会"边看面板边调"的(性能与观感只能在现场判 ✓)
-///   · 悬停触感 + 强度 —— 手感必须在面板前判断 ✓
-///   · 保持面板打开 —— 纯**会话级**行为("今天想钉住就钉住" ✓)
-///   · 高光效果 —— 一眼可判的外观 ✓
-/// **没**选进来的:接管系统 ⌘Tab / ⌘`(一次误点就把系统快捷键抢了 ✗)、
-///   三指/四指手势(设一次就不再动)、登录项与名单(属"管理")、
-///   间距与切换速度(**连续量**:菜单里只能拆档,拆粗丢手感、拆细菜单爆长 ✗)
-///
-/// 两条实现上的实话:
-///   · 与设置面板读**同一个键**(`Keys.*`)⇒ 两边永远同步、改完立刻生效 ✓
-///   · 菜单里**没有滑杆** ✗ ⇒ 连续量只能档位化,所以梯子是**一把**
-///     (`LivePreviewPool.tiers` ✓,设置面板的滑杆也从它推范围与步长 ✓)
-private struct QuickSettingsMenu: View {
-    @AppStorage(Keys.hapticEnabled) private var haptic = HapticPolicy.enabledDefault
-    @AppStorage(Keys.hapticStrength) private var strength = HapticStrength.medium.rawValue
-    @AppStorage(Keys.panelPinOnRelease) private var pin = KeyDefaults.pinOnRelease
-    @AppStorage(Keys.panelSheen) private var sheen = KeyDefaults.sheen
-
-    var body: some View {
-        // ★ 2026-09-22 用户反馈:「三级菜单的选项收到二级菜单实现, 操作路径太长了」——
-        //   原来 `快速设置 ▸ 实时预览 ▸ 10 fps` 要两个 hover 才到底 ✗
-        //   现在档位**摊在同一层**(用分组标题分开)⇒ 一个 hover + 一次点击 ✓
-        //   ⚠️ 菜单里**没有滑杆** ✗ ⇒ 档位只能这样一行一个,靠打勾表示当前档 ✓
-        Menu("快速设置") {
-            Section("实时预览") {
-                ForEach(LivePreviewPool.tiers, id: \.self) { v in
-                    // 一组互斥的勾选行:`get` 比当前档、`set` 只认"选中"(点已选中的不动 ✓)
-                    Toggle(LivePreviewPool.tierLabel(v), isOn: Binding(
-                        get: { LivePreviewPool.tierFps == v },
-                        set: { if $0 {
-                            UserDefaults.standard.set(String(v), forKey: Keys.livePreviewTier)
-                            LivePreviewPool.shared.tierChanged()   // ★ 立刻重排,不等下一次 sync ✓
-                        } }))
-                }
-            }
-            Section {
-                Toggle("悬停触感", isOn: $haptic)
-            }
-            // ★ 2026-09-22 用户实报:「关了震动, 震动等级还能勾选」+「看不出来是父子逻辑」——
-            //   菜单里没有"压暗"这种手段 ⇒ 用 `.disabled`(系统会把它画成灰的、点不动 ✓):
-            //   灰着但**仍在原位** ⇒ 一眼看出"它得先开上面那个" ✓
-            //   (值本身保留:把总开关重新打开,还是你上次选的那一档 ✓)
-            Section("触感强度") {
-                ForEach(HapticStrength.allCases, id: \.self) { s in
-                    Toggle(s.label, isOn: Binding(
-                        get: { strength == s.rawValue },
-                        set: { if $0 { UserDefaults.standard.set(s.rawValue, forKey: Keys.hapticStrength) } }))
-                        .disabled(!haptic)      // ← 父开关关掉 ⇒ 三个档位置灰、点不动 ✓
-                }
-            }
-            Section {
-                Toggle("保持面板打开", isOn: $pin)
-                Toggle("高光效果", isOn: $sheen)
             }
         }
     }

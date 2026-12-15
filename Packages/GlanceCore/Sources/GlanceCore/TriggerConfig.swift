@@ -48,18 +48,14 @@ public struct TriggerConfig: Equatable {
     public static func load() -> TriggerConfig { load(from: .standard) }
 
     public static func load(from d: UserDefaults) -> TriggerConfig {
-        guard d.object(forKey: "trigger.keyCode") != nil,
-              let mod = d.string(forKey: "trigger.modifier") else { return .default }
-        return make(keyCode: Int64(d.integer(forKey: "trigger.keyCode")), modifier: mod) ?? .default
+        load(from: d, keyCodeKey: "trigger.keyCode", modifierKey: "trigger.modifier", fallback: .default)
     }
 
     /// **跨屏送窗**的快捷键（脱面板的全局动作 ✓，ADR-0016）。
     /// 默认 **⌘⇧M**（用户 2026-09-22 口径:「快捷键用 cmd + shift默认」）——
     /// 出厂默认值就写在这里一处 ✓（`Keys` 只管键名，不抄默认值 ✗）
     public static func loadMoveWindow(from d: UserDefaults = .standard) -> TriggerConfig {
-        guard d.object(forKey: "moveWindow.keyCode") != nil,
-              let mod = d.string(forKey: "moveWindow.modifier") else { return moveWindowDefault }
-        return make(keyCode: Int64(d.integer(forKey: "moveWindow.keyCode")), modifier: mod) ?? moveWindowDefault
+        load(from: d, keyCodeKey: "moveWindow.keyCode", modifierKey: "moveWindow.modifier", fallback: moveWindowDefault)
     }
 
     public static let moveWindowDefault = TriggerConfig(
@@ -67,25 +63,53 @@ public struct TriggerConfig: Equatable {
         modifierKeyCodes: [0x37, 0x36, 0x38, 0x3C], modifierSymbol: "⌘⇧", keyName: "M"
     )
 
+    /// **跨屏送出当前 App 全部可见窗口**的快捷键（默认 **⌘⌥⇧M**）。
+    public static func loadMoveAppWindows(from d: UserDefaults = .standard) -> TriggerConfig {
+        load(from: d, keyCodeKey: "moveAppWindows.keyCode", modifierKey: "moveAppWindows.modifier", fallback: moveAppWindowsDefault)
+    }
+
+    public static let moveAppWindowsDefault = TriggerConfig(
+        keyCode: 0x2E,
+        modifierMask: [.maskCommand, .maskAlternate, .maskShift],
+        modifierKeyCodes: [0x37, 0x36, 0x3A, 0x3D, 0x38, 0x3C],
+        modifierSymbol: "⌘⌥⇧",
+        keyName: "M"
+    )
+
+    private static func load(
+        from d: UserDefaults,
+        keyCodeKey: String,
+        modifierKey: String,
+        fallback: TriggerConfig
+    ) -> TriggerConfig {
+        guard d.object(forKey: keyCodeKey) != nil,
+              let mod = d.string(forKey: modifierKey) else { return fallback }
+        return make(keyCode: Int64(d.integer(forKey: keyCodeKey)), modifier: mod) ?? fallback
+    }
+
+    private static let modifierSpecs: [String: (mask: CGEventFlags, keyCodes: Set<Int64>, symbol: String)] = [
+        "command": (.maskCommand, [0x37, 0x36], "⌘"),
+        "control": (.maskControl, [0x3B, 0x3E], "⌃"),
+        "option": (.maskAlternate, [0x3A, 0x3D], "⌥"),
+        "commandShift": ([.maskCommand, .maskShift], [0x37, 0x36, 0x38, 0x3C], "⌘⇧"),
+        "commandOptionShift": ([.maskCommand, .maskAlternate, .maskShift], [0x37, 0x36, 0x3A, 0x3D, 0x38, 0x3C], "⌘⌥⇧"),
+        "commandControlShift": ([.maskCommand, .maskControl, .maskShift], [0x37, 0x36, 0x3B, 0x3E, 0x38, 0x3C], "⌘⌃⇧"),
+        "commandOption": ([.maskCommand, .maskAlternate], [0x37, 0x36, 0x3A, 0x3D], "⌘⌥"),
+        "commandControl": ([.maskCommand, .maskControl], [0x37, 0x36, 0x3B, 0x3E], "⌘⌃"),
+        "controlShift": ([.maskControl, .maskShift], [0x3B, 0x3E, 0x38, 0x3C], "⌃⇧"),
+        "optionShift": ([.maskAlternate, .maskShift], [0x3A, 0x3D, 0x38, 0x3C], "⌥⇧"),
+    ]
+
     /// 键 + 修饰键名 ⇒ 配置（**唯一一处**解析修饰键名 ✓；送窗与触发键共用 ✓）
     public static func make(keyCode: Int64, modifier: String) -> TriggerConfig? {
-        switch modifier {
-        case "command":
-            return TriggerConfig(keyCode: keyCode, modifierMask: .maskCommand,
-                                 modifierKeyCodes: [0x37, 0x36], modifierSymbol: "⌘", keyName: keyName(of: keyCode))
-        case "control":
-            return TriggerConfig(keyCode: keyCode, modifierMask: .maskControl,
-                                 modifierKeyCodes: [0x3B, 0x3E], modifierSymbol: "⌃", keyName: keyName(of: keyCode))
-        case "option":
-            return TriggerConfig(keyCode: keyCode, modifierMask: .maskAlternate,
-                                 modifierKeyCodes: [0x3A, 0x3D], modifierSymbol: "⌥", keyName: keyName(of: keyCode))
-        case "commandShift":
-            return TriggerConfig(keyCode: keyCode, modifierMask: [.maskCommand, .maskShift],
-                                 modifierKeyCodes: [0x37, 0x36, 0x38, 0x3C],
-                                 modifierSymbol: "⌘⇧", keyName: keyName(of: keyCode))
-        default:
-            return nil
-        }
+        guard let spec = modifierSpecs[modifier] else { return nil }
+        return TriggerConfig(
+            keyCode: keyCode,
+            modifierMask: spec.mask,
+            modifierKeyCodes: spec.keyCodes,
+            modifierSymbol: spec.symbol,
+            keyName: keyName(of: keyCode)
+        )
     }
 
     /// 展示用的键名(够用即可,不追求全键盘表)

@@ -78,6 +78,8 @@ final class HotkeyTapCenter {
     /// **跨屏送窗**的快捷键(默认 ⌘⇧M,可在设置里录 ✓)—— 脱面板的全局动作(ADR-0016 ✓)。
     /// 与触发键同一套 Carbon 注册(不吞键盘事件流,也不依赖面板 ✓)
     var onMoveWindowToNextScreen: (() -> Void)?
+    /// **整组跨屏送窗**（默认 ⌘⌥⇧M 全局，或在面板打开时按 ⌘⇧M / ⌘⌥⇧M 直接搬选中 App 组全部可见窗）。
+    var onMoveAppWindowsToNextScreen: (() -> Void)?
 
     private var flagsTap: CFMachPort?
     private var mouseTap: CFMachPort?
@@ -86,14 +88,17 @@ final class HotkeyTapCenter {
     private var reverseHotKeyRef: EventHotKeyRef?
     /// 跨屏送窗(ADR-0016)的注册句柄
     private var moveWindowHotKeyRef: EventHotKeyRef?
+    private var moveAppWindowsHotKeyRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?
     private var appliedTrigger: TriggerConfig?
     private var appliedTakeover = false
+    private var appliedMoveWindow: TriggerConfig?
+    private var appliedMoveAppWindows: TriggerConfig?
     private var defaultsObserver: NSObjectProtocol?
 
     /// 自家 Carbon 热键的签名与 id(签名用来挡住别人的热键事件串门)
     private static let hotKeySignature = OSType(0x676C6E63) // 'glnc'
-    private enum HotKeyId: UInt32 { case forward = 1, reverse = 2, moveWindow = 3 }
+    private enum HotKeyId: UInt32 { case forward = 1, reverse = 2, moveWindow = 3, moveAppWindows = 4 }
 
     /// 1…9:直接跳到**当前 App 的第 N 扇窗**(数字 = 跳,与 ` 的"走"并存,CONTEXT.md「走 / 跳」)。
     /// **主键盘与小键盘都收**:用户原话"有时候不想用小数字键盘选窗口"——
@@ -340,16 +345,18 @@ final class HotkeyTapCenter {
 
     /// 三指点按的入口:没有触发键的按下,所以直接进导航态。
     /// 已在跑就不重开(手势抖动不产生第二局;面板窗口复用,重开只会把状态搅乱)。
-    func beginPinnedSession() {
+    @discardableResult
+    func beginPinnedSession() -> Bool {
         // ⚠️ 2026-10-26 病例(用户实报「不唤起面板时 ⌘` 失灵」):
         //   触发键本身就是 ⌘ ⇒ 按下 ⌘` 的**第一拍**状态已经是 `.armed`(修饰键按住的待命态),
         //   而这里原来只放行 `.idle` ⇒ **什么都不做,但 ⌘` 已经被吞掉** = 完全失灵 ✗
         //   (日志:`[热键] tap 看见 \` state=armed takeover=true tapEnabled=true` 之后一行都没有)
         //   ⇒ `.armed` 也是合法起点 ✓
-        guard state == .idle || state == .armed else { return }
+        guard state == .idle || state == .armed else { return false }
         pinnedSession = true
         setState(.navigating)
         emit(.begin)
+        return true
     }
 
     // MARK: - Carbon 热键(触发键)
@@ -374,8 +381,22 @@ final class HotkeyTapCenter {
         let moveCfg = TriggerConfig.loadMoveWindow()
         moveWindowHotKeyRef = registerHotKey(moveCfg, extras: [], id: .moveWindow)
         glog("[热键] 送窗键注册 = \(moveCfg.display)")
+        let moveAllCfg = TriggerConfig.loadMoveAppWindows()
+        let collidesWithTrigger = moveAllCfg.keyCode == config.keyCode
+            && (moveAllCfg.modifierMask == config.modifierMask
+                || moveAllCfg.modifierMask == config.modifierMask.union(.maskShift))
+        let collidesWithMoveWindow = moveAllCfg.keyCode == moveCfg.keyCode
+            && moveAllCfg.modifierMask == moveCfg.modifierMask
+        if collidesWithTrigger || collidesWithMoveWindow {
+            glog("[热键] 整组送窗键 \(moveAllCfg.display) 与触发/单窗送窗键冲突，跳过 Carbon 注册")
+        } else {
+            moveAppWindowsHotKeyRef = registerHotKey(moveAllCfg, extras: [], id: .moveAppWindows)
+            glog("[热键] 整组送窗键注册 = \(moveAllCfg.display)")
+        }
         appliedTrigger = config
         appliedTakeover = TriggerConfig.takeoverEnabled
+        appliedMoveWindow = moveCfg
+        appliedMoveAppWindows = moveAllCfg
         let take = NativeHotkeys.plan(for: config, takeover: appliedTakeover).disable.isEmpty ? "否" : "是"
         print("[T13] 触发键注册:\(config.display)(+ ⇧ 反向);接管原生 = \(take)")
         // ★ 2026-09-22 加:这条原来只 print 到 stdout ⇒ trace.log 里**看不到** ✗
@@ -400,9 +421,11 @@ final class HotkeyTapCenter {
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
         if let reverseHotKeyRef { UnregisterEventHotKey(reverseHotKeyRef) }
         if let moveWindowHotKeyRef { UnregisterEventHotKey(moveWindowHotKeyRef) }
+        if let moveAppWindowsHotKeyRef { UnregisterEventHotKey(moveAppWindowsHotKeyRef) }
         hotKeyRef = nil
         reverseHotKeyRef = nil
         moveWindowHotKeyRef = nil
+        moveAppWindowsHotKeyRef = nil
     }
 
     private static func carbonModifiers(_ flags: CGEventFlags) -> UInt32 {
@@ -433,7 +456,7 @@ final class HotkeyTapCenter {
     fileprivate func handleHotKey(_ id: UInt32, pressed: Bool) {
         guard let hotKey = HotKeyId(rawValue: id) else { return }
         if !pressed {
-            guard hotKey != .moveWindow else { return }
+            guard hotKey != .moveWindow && hotKey != .moveAppWindows else { return }
             if HotkeySessionRule.shouldReconcileConfirmWhileNavigating(
                 isNavigating: state == .navigating,
                 modifierCurrentlyHeld: isTriggerModifierCurrentlyHeld(),
@@ -452,6 +475,11 @@ final class HotkeyTapCenter {
         if hotKey == .moveWindow {
             glog("[热键] \(TriggerConfig.loadMoveWindow().display) → 送窗")
             onMoveWindowToNextScreen?()
+            return
+        }
+        if hotKey == .moveAppWindows {
+            glog("[热键] \(TriggerConfig.loadMoveAppWindows().display) → 整组送窗")
+            onMoveAppWindowsToNextScreen?()
             return
         }
         // ★ 久闲后的第一发触发键:先问一句"多指设备还活着吗"——
@@ -734,6 +762,14 @@ final class HotkeyTapCenter {
         // ★ 全匹配的 ⌘ 动作键(见 cmdActionKeys 的病例):先于"修饰键门禁"判定。
         //   修饰键集合**必须恰好等于** {⌘} —— 多一个都算别人的快捷键 ⇒ 放行走下面的门禁。
         let modSet = event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
+        let moveCfg = TriggerConfig.loadMoveWindow()
+        let moveAllCfg = TriggerConfig.loadMoveAppWindows()
+        if (keyCode == moveCfg.keyCode && modSet == moveCfg.modifierMask)
+            || (keyCode == moveAllCfg.keyCode && modSet == moveAllCfg.modifierMask) {
+            trace("navKey(moveAppGroup) kc=\(keyCode)")
+            onMoveAppWindowsToNextScreen?()
+            return true
+        }
         if modSet == [.maskCommand], let act = Self.cmdActionKeys[keyCode] {
             trace("navKey(cmd) kc=\(keyCode)")
             emit(act)
@@ -916,9 +952,15 @@ final class HotkeyTapCenter {
     func reloadTriggerIfChanged() {
         let config = TriggerConfig.load()
         let takeover = TriggerConfig.takeoverEnabled
-        guard config != appliedTrigger || takeover != appliedTakeover else { return }
+        let moveCfg = TriggerConfig.loadMoveWindow()
+        let moveAllCfg = TriggerConfig.loadMoveAppWindows()
+        let triggerChanged = config != appliedTrigger || takeover != appliedTakeover
+        let moveChanged = moveCfg != appliedMoveWindow || moveAllCfg != appliedMoveAppWindows
+        guard triggerChanged || moveChanged else { return }
         registerTrigger(config)
-        NativeHotkeys.apply(trigger: config, takeover: takeover)
+        if triggerChanged {
+            NativeHotkeys.apply(trigger: config, takeover: takeover)
+        }
     }
 
     // MARK: - 事件级 trace(设 GLANCE_TRACE=1 才输出)

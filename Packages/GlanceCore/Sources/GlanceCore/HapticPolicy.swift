@@ -99,7 +99,8 @@ public enum HapticPolicy {
     /// 刻意**不覆盖**的动作:导航键逐格移动(⌥ 松开前的每次方向键)。
     /// 那是"连续移动",每按一下震一下会变成噪声 —— 与"点按一次"不是同类动作。
     public static func pattern(for event: HapticEvent,
-                              enabled: Bool = HapticPolicy.enabled) -> HapticPattern {
+                               enabled: Bool = HapticPolicy.enabled,
+                               deviceKind: TrackpadKind? = TrackpadProfileStore.lastActiveKind) -> HapticPattern {
         guard enabled else { return .none }
         // ★ 2026-09-20 用户裁定:「三指四指 / 点按的震动不要了,只保留 hover 的。」
         // 原因链(踩过的都留着,免得以后又加回来):
@@ -119,7 +120,8 @@ public enum HapticPolicy {
         switch event {
         // ★ 2026-09-22:两个 hover 事件的强弱**交给设置**(用户实报"轻档感觉不到" ✓)
         //   其余事件仍按下面那套固定阶梯(它们现在都被上面的滤网挡掉了 ⇒ 保留只为记档 ✓)
-        case .hoverAppRow, .hoverPreviewThumb: return strength.pattern
+        case .hoverAppRow, .hoverPreviewThumb:
+            return TrackpadProfileStore.effectiveHapticStrength(for: deviceKind).pattern
         case .summonThreeFinger: return .levelChange
         case .clickAppRow:       return .levelChange
         case .clickPreviewThumb: return .levelChange

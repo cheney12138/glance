@@ -14,11 +14,12 @@ private let dockDomain = "com.apple.dock" as CFString
 private let appDomain = "com.cheney12138.macswitcher" as CFString
 private let autohideKey = "autohide" as CFString
 private let autohideDelayKey = "autohide-delay" as CFString
+private let autohideTimeModifierKey = "autohide-time-modifier" as CFString
 private let launchAnimKey = "launchanim" as CFString
 private let noBouncingKey = "no-bouncing" as CFString
 private let orientationKey = "orientation" as CFString
 private let snapshotKey = "dock.nativeSnapshot" as CFString
-private let takeoverDelaySeconds: Double = 1000.0
+private let takeoverDelaySeconds: Double = 1_000_000.0
 
 private struct DockSnapshot: Codable {
     let autohide: Bool?
@@ -28,6 +29,8 @@ private struct DockSnapshot: Codable {
     let capturedBounceKeys: Bool?
     let orientation: String?
     let capturedOrientationKey: Bool?
+    let autohideTimeModifier: Double?
+    let capturedTimeModifierKey: Bool?
 }
 
 private func readDockAutohide() -> Bool? {
@@ -77,6 +80,7 @@ private func readDockString(_ key: CFString) -> String? {
 private func printStatus() {
     let autohide = readDockAutohide()
     let delay = readDockAutohideDelay()
+    let timeModifier = (CFPreferencesCopyAppValue(autohideTimeModifierKey, dockDomain) as? NSNumber)?.doubleValue
     let launchAnim = readDockBool(launchAnimKey)
     let noBouncing = readDockBool(noBouncingKey)
     let orientation = readDockString(orientationKey)
@@ -84,11 +88,12 @@ private func printStatus() {
     let looksTakenOver = (autohide == true) && ((delay ?? 0) >= 999.0)
 
     print("com.apple.dock 当前状态:")
-    print("  autohide       = \(formatOptional(autohide))")
-    print("  autohide-delay = \(formatOptional(delay))")
-    print("  launchanim     = \(formatOptional(launchAnim))")
-    print("  no-bouncing    = \(formatOptional(noBouncing))")
-    print("  orientation    = \(formatOptional(orientation))")
+    print("  autohide               = \(formatOptional(autohide))")
+    print("  autohide-delay         = \(formatOptional(delay))")
+    print("  autohide-time-modifier = \(formatOptional(timeModifier))")
+    print("  launchanim             = \(formatOptional(launchAnim))")
+    print("  no-bouncing            = \(formatOptional(noBouncing))")
+    print("  orientation            = \(formatOptional(orientation))")
     print("  接管态判定     = \(looksTakenOver ? "疑似已被 Glance 接管隐藏" : "正常")")
     if let snapshot {
         print("  备份快照       = 存在 (autohide=\(formatOptional(snapshot.autohide)), autohideDelay=\(formatOptional(snapshot.autohideDelay)), orientation=\(formatOptional(snapshot.orientation)), capturedOrientationKey=\(formatOptional(snapshot.capturedOrientationKey)))")
@@ -146,6 +151,13 @@ private func restoreDock() {
                 CFPreferencesSetAppValue(orientationKey, nil, dockDomain)
             }
         }
+        if snapshot.capturedTimeModifierKey == true {
+            if let mod = snapshot.autohideTimeModifier {
+                CFPreferencesSetAppValue(autohideTimeModifierKey, NSNumber(value: mod), dockDomain)
+            } else {
+                CFPreferencesSetAppValue(autohideTimeModifierKey, nil, dockDomain)
+            }
+        }
         CFPreferencesAppSynchronize(dockDomain)
         CFPreferencesSetAppValue(snapshotKey, nil, appDomain)
         CFPreferencesAppSynchronize(appDomain)
@@ -159,6 +171,7 @@ private func restoreDock() {
             fputs("警告: 发现 dock.nativeSnapshot 但无法解码，改用默认恢复策略。\n", stderr)
         }
         CFPreferencesSetAppValue(autohideDelayKey, nil, dockDomain)
+        CFPreferencesSetAppValue(autohideTimeModifierKey, nil, dockDomain)
         CFPreferencesSetAppValue(autohideKey, kCFBooleanFalse, dockDomain)
         CFPreferencesSetAppValue(launchAnimKey, nil, dockDomain)
         CFPreferencesSetAppValue(noBouncingKey, nil, dockDomain)

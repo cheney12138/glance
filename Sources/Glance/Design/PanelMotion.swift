@@ -249,20 +249,20 @@ enum PanelMotion {
 enum Haptics {
     private static var lastFiredAt: Date?
 
-    static func fire(_ event: HapticEvent, trace: String = "") {
+    static func fire(_ event: HapticEvent, deviceKind: TrackpadKind? = nil, trace: String = "") {
         // ⚠️ 2026-09-20 病例:日志里每一次都发了(63 行),但用户一次震感都没有。
         // 一个嫌疑:ThreeFingerTap 的回调跑在 **CGEvent tap 自己的线程**上,
         // 而 AppKit 的触感在主线程之外调用不可靠(可能被静默丢弃)。
         // ⇒ 统一 hop 到主线程再发。去重也放在主线程里做,避免两处竞态各震一次。
         if Thread.isMainThread {
-            perform(event, trace: trace)
+            perform(event, deviceKind: deviceKind, trace: trace)
         } else {
-            DispatchQueue.main.async { perform(event, trace: trace) }
+            DispatchQueue.main.async { perform(event, deviceKind: deviceKind, trace: trace) }
         }
     }
 
-    private static func perform(_ event: HapticEvent, trace: String) {
-        let pattern = HapticPolicy.pattern(for: event)
+    private static func perform(_ event: HapticEvent, deviceKind: TrackpadKind?, trace: String) {
+        let pattern = HapticPolicy.pattern(for: event, deviceKind: deviceKind ?? TrackpadProfileStore.lastActiveKind)
         guard pattern != .none else { return }
         let now = Date()
         // 同一瞬间只震一次:三指与 ⌥Tab 撞车时"双响"读起来像故障

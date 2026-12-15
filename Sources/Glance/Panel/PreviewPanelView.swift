@@ -815,7 +815,7 @@ private struct WindowThumb<Overlay: View>: View {
         .onChange(of: record.wid) { _, _ in
             landDim()
             let sizeMorphed = lastSettleBox.width > 1 && lastSettleBox.height > 1
-                && (abs(lastSettleBox.width - box.width) >= 2 || abs(lastSettleBox.height - box.height) >= 2)
+                && (abs(lastSettleBox.width - box.width) >= 10 || abs(lastSettleBox.height - box.height) >= 10)
             lastSettleBox = box
             // 尺寸真有变化（如 Sublime 窄窗 ↔ 宽窗）：由纯 GPU `cardSizeMorph` 承接形变，避免叠加 CPU 定时缩放 ✓
             // 同尺寸换窗（如 IDEA 两扇全屏窗）：保持原有 0.97 → 1 轻放反馈 ✓
@@ -965,7 +965,7 @@ private struct WindowThumb<Overlay: View>: View {
         .brightness(record.isMinimized ? -0.05 : 0)
         .animation(fadeMotion, value: dim)      // 只认 dim(现在它真的只影响绘制 ✓)
         .animation(fadeMotion, value: blurFade)
-        .cardMorphBlur(morphBlur)
+        .cardMorphBlur(morphBlur, box: box)
         .frame(width: box.width, height: box.height)
         // ★ demo `.win:not(.sel) .thumb{filter:brightness(.72) saturate(.88)}`(2026-10-19)
         //   旧口径是"整卡压到 30% 不透明度"—— 未选中的卡几乎塌成一块灰,用户读作
@@ -1086,7 +1086,26 @@ private struct WindowThumb<Overlay: View>: View {
         //   连按 Tab 换选中时几次过冲叠在一起 = 弹跳感;鼠标一格一格挪时看不出来
         //   ⇒ 与环/阴影同一条 easeOut 0.3s ⇒ 键盘与鼠标**完全同一种动效** ✓
         .animation(selMotion, value: selected)
-        .cardSizeMorph(box: box, wid: record.wid, sessionToken: entryTick, anchor: .bottom, blurState: $morphBlur)
+        .cardSizeMorph(
+            box: box,
+            wid: record.wid,
+            sessionToken: entryTick,
+            anchor: .bottom,
+            blurState: $morphBlur,
+            sourceImage: { morphSourceCG }
+        )
+    }
+
+    /// 供 `CardMorphSoftFocus` 在真正触发形变时按需取图（同尺寸切换零调用）。
+    private var morphSourceCG: CGImage? {
+        if let liveFrame { return liveFrame }
+        if let image {
+            if let prepared = CardImageCache.shared.image(wid: record.wid, source: image, target: imageBox) {
+                return prepared.cg
+            }
+            return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
+        return nil
     }
 
     /// 窗口名**芯片**(2026-09-24 按「预览容器整体设计 Demo」重塑):
@@ -1508,14 +1527,13 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
             //     会话中段 hover 换窗**仍然推迟 150ms** ✓(2026-09-21 那条丢帧病例没变 ✓)
             // ⚠️ 第一版写成"整个池子空" ✗ ⇒ 实测几乎不触发(收场时**帧保留**、常留下一条流 ✓)
             //   ⇒ 判据改成:**当前这几张卡一张流都没有**(pending 也算"有" ✓)= 这一屏的第一次填充 ✓
-            let coldOpen = items.allSatisfy {
-                self.handles[$0.wid] == nil && !self.pending.contains($0.wid)
-            }
-            // ★ 轨道版式:整池只有 1 条流(选中那张)⇒ 换选中**立即起流**,
-            //   不付 150ms 推迟的代价 —— 那 150ms 里卡在图标兜底,
-            //   live 首帧(134-177ms 实测)一到就"小图标→满卡"跳一下 = 用户说的落位形变 ✗
-            //   row 版式维持 150ms(2026-09-21 hover 丢帧病例没变)✓
-            let startDelay = (coldOpen || WindowLayout.current == .rail) ? 0.01 : 0.15
+            // ★★ 2026-12-11 hover 掉帧根治（日志实锤：轨道版式此前写成 `|| WindowLayout.current == .rail` → 10ms 起流）：
+            //   鼠标快速横扫 App（每格停留 60–90ms）时，10ms 延迟导致每掠过一格就立刻向 WindowServer
+            //   新建一条 15fps SCStream（池内飙至 4 条并发流，单帧暴掉至 33–60ms ✗）。
+            //   静态热缓存早已覆盖瞬时预览，故仅在整池全空（首开第一屏）用 50ms 快速起流；
+            //   会话中段无论 row 还是 rail 统一走 180ms 稳定驻留防抖，横扫 0 条多余流创建 ✓
+            let firstStreamInPool = self.handles.isEmpty && self.pending.isEmpty
+            let startDelay = firstStreamInPool ? 0.05 : 0.18
             self.queue.asyncAfter(deadline: .now() + startDelay, execute: work)
         }
     }
@@ -1655,10 +1673,9 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
                                           idleSince: idleSince,
                                           tierFps: Self.tierFps,
                                           lowFps: Self.lowFps,
-                                          // ★ 上限必须 ≥ 1 + 宽限条数:第一版写成 `max(1, count)`
-                                          //   ⇒ 策略的"超限淘汰"每拍把上一条宽限流抢跑掉 ⇒ 宽限形同虚设,
-                                          //   每次换选中都重起流(日志实证:同一 wid 反复起停,首帧 72–171ms ✗)
-                                          maxStreams: max(1, liveItems.count) + 3,
+                                          // ★ 限制并发流上限 = 当前选中 + 最多 1 条宽限保活（2026-12-11：+3 允许 4 条
+                                          //   15fps SCStream 同时在 60Hz 外接屏压榨 WindowServer，导致 hover 连续掉帧 ✓）
+                                          maxStreams: max(1, liveItems.count) + 1,
                                           keepAlive: Self.keepAliveSelectedOnly,
                                           allowStart: starts)
         // ① 记闲置(不立刻停 —— 见 keepAlive)

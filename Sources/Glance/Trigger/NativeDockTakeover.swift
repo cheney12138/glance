@@ -15,6 +15,7 @@ enum NativeDockTakeover {
     private nonisolated static let dockDomain = "com.apple.dock" as CFString
     private nonisolated static let autohideKey = "autohide" as CFString
     private nonisolated static let autohideDelayKey = "autohide-delay" as CFString
+    private nonisolated static let autohideTimeModifierKey = "autohide-time-modifier" as CFString
     private nonisolated static let launchAnimKey = "launchanim" as CFString
     private nonisolated static let noBouncingKey = "no-bouncing" as CFString
     private nonisolated static let orientationKey = "orientation" as CFString
@@ -56,7 +57,7 @@ enum NativeDockTakeover {
         let mutations = DockTakeoverPlan.takeoverMutations(glancePosition: glancePosition)
         let snapshot = loadSnapshotLocked()
         let needsSnapshotUpgrade = snapshot.map {
-            $0.capturedBounceKeys != true || $0.capturedOrientationKey != true
+            $0.capturedBounceKeys != true || $0.capturedOrientationKey != true || $0.capturedTimeModifierKey != true
         } ?? false
         guard !markerExistsLocked() || !hasRawSnapshotLocked() || needsSnapshotUpgrade || mutations.contains(where: needsWriteLocked) else {
             return
@@ -98,6 +99,7 @@ enum NativeDockTakeover {
         glog("[Dock接管] 崩溃兜底未取到锁（崩溃发生在持锁瞬间），改走无锁硬恢复")
         CFPreferencesSetAppValue(autohideKey, kCFBooleanFalse, dockDomain)
         CFPreferencesSetAppValue(autohideDelayKey, nil, dockDomain)
+        CFPreferencesSetAppValue(autohideTimeModifierKey, nil, dockDomain)
         CFPreferencesSetAppValue(launchAnimKey, nil, dockDomain)
         CFPreferencesSetAppValue(noBouncingKey, nil, dockDomain)
         _ = CFPreferencesAppSynchronize(dockDomain)
@@ -137,6 +139,33 @@ enum NativeDockTakeover {
         restoreLocked(forceDefaultIfMissing: true, waitForExit: false)
     }
 
+    /// 当原生 Dock 绕过 `autohide-delay` 弹出并卡在屏边时，确保接管偏好无漂移并强制重载 Dock 使其立刻退回屏外。
+    static func forceRehideStuckDock(glancePosition: DockPosition = Keys.currentDockPosition) {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = CFPreferencesAppSynchronize(dockDomain)
+        let mutations = DockTakeoverPlan.takeoverMutations(glancePosition: glancePosition)
+        var changed = false
+        for mutation in mutations where needsWriteLocked(mutation) {
+            switch mutation {
+            case .setBool(let key, let value):
+                CFPreferencesSetAppValue(key as CFString, value ? kCFBooleanTrue : kCFBooleanFalse, dockDomain)
+            case .setDouble(let key, let value):
+                CFPreferencesSetAppValue(key as CFString, NSNumber(value: value), dockDomain)
+            case .setString(let key, let value):
+                CFPreferencesSetAppValue(key as CFString, value as CFString, dockDomain)
+            case .remove(let key):
+                CFPreferencesSetAppValue(key as CFString, nil, dockDomain)
+            }
+            changed = true
+        }
+        if changed {
+            _ = CFPreferencesAppSynchronize(dockDomain)
+        }
+        glog("[Dock接管] 强制自愈收起异常弹出/卡住的原生 Dock (parked=\(DockTakeoverPlan.parkedNativeOrientation(for: glancePosition)))")
+        reloadDockProcess(waitForExit: false)
+    }
+
     // MARK: - 内部实现（需在 lock 内调用）
 
     private nonisolated static func applyTakeoverLocked(glancePosition: DockPosition, waitForExit: Bool) {
@@ -151,6 +180,7 @@ enum NativeDockTakeover {
            let existing = loadSnapshotLocked(),
            existing.capturedBounceKeys == true,
            existing.capturedOrientationKey == true,
+           existing.capturedTimeModifierKey == true,
            !mutations.contains(where: needsWriteLocked) {
             return
         }
@@ -158,12 +188,13 @@ enum NativeDockTakeover {
         _ = CFPreferencesAppSynchronize(dockDomain)
         let currentAutohide = readDockAutohideLocked()
         let currentDelay = readDockAutohideDelayLocked()
+        let currentTimeModifier = readDockAutohideTimeModifierLocked()
         let currentLaunchAnim = readDockLaunchAnimLocked()
         let currentNoBouncing = readDockNoBouncingLocked()
         let currentOrientation = readDockOrientationLocked()
 
         // 仅在尚未保存原始快照、且当前系统值不是“我们接管态”时才记录快照，防二次接管覆盖原始值。
-        // 若存在旧快照（未记录 bounce 键或 orientation 键），在覆盖前把当前系统对应原值补进快照。
+        // 若存在旧快照（未记录 bounce 键、orientation 键或 time-modifier 键），在覆盖前把当前系统对应原值补进快照。
         if !hasRawSnapshotLocked(),
            !DockTakeoverPlan.looksLikeOurTakeover(autohide: currentAutohide, autohideDelay: currentDelay) {
             let snapshot = DockPreferencesSnapshot(
@@ -173,11 +204,13 @@ enum NativeDockTakeover {
                 noBouncing: currentNoBouncing,
                 capturedBounceKeys: true,
                 orientation: currentOrientation,
-                capturedOrientationKey: true
+                capturedOrientationKey: true,
+                autohideTimeModifier: currentTimeModifier,
+                capturedTimeModifierKey: true
             )
             saveSnapshotLocked(snapshot)
         } else if let existing = loadSnapshotLocked(),
-                  existing.capturedBounceKeys != true || existing.capturedOrientationKey != true {
+                  existing.capturedBounceKeys != true || existing.capturedOrientationKey != true || existing.capturedTimeModifierKey != true {
             let upgraded = DockPreferencesSnapshot(
                 autohide: existing.autohide,
                 autohideDelay: existing.autohideDelay,
@@ -185,7 +218,9 @@ enum NativeDockTakeover {
                 noBouncing: existing.capturedBounceKeys == true ? existing.noBouncing : currentNoBouncing,
                 capturedBounceKeys: true,
                 orientation: existing.capturedOrientationKey == true ? existing.orientation : currentOrientation,
-                capturedOrientationKey: true
+                capturedOrientationKey: true,
+                autohideTimeModifier: existing.capturedTimeModifierKey == true ? existing.autohideTimeModifier : currentTimeModifier,
+                capturedTimeModifierKey: true
             )
             saveSnapshotLocked(upgraded)
         }
@@ -228,7 +263,11 @@ enum NativeDockTakeover {
                 autohideDelay: nil,
                 launchAnim: nil,
                 noBouncing: nil,
-                capturedBounceKeys: true
+                capturedBounceKeys: true,
+                orientation: nil,
+                capturedOrientationKey: nil,
+                autohideTimeModifier: nil,
+                capturedTimeModifierKey: true
             )
             mutations = DockTakeoverPlan.restoreMutations(from: fallback)
         } else {
@@ -326,6 +365,10 @@ enum NativeDockTakeover {
 
     private nonisolated static func readDockAutohideDelayLocked() -> Double? {
         readDoubleLocked(key: autohideDelayKey)
+    }
+
+    private nonisolated static func readDockAutohideTimeModifierLocked() -> Double? {
+        readDoubleLocked(key: autohideTimeModifierKey)
     }
 
     private nonisolated static func readDockLaunchAnimLocked() -> Bool? {

@@ -244,6 +244,8 @@ final class ThumbnailRefresher {
 
     /// 冷启动预拍只发一次:onAppear 在 SwiftUI 里可能不止跑一遍,重复 sweep = 全量白拍一遍
     private var didColdStartSweep = false
+    /// 单飞防重入门禁：避免短时间内多趟全屏枚举与截屏并发抢占 AX IPC / WindowServer
+    private var sweepInFlight = false
 
     /// 把**每一块屏**都枚举一遍,所有本屏窗交给预截(TTL 过滤,谁的图新谁不拍)。
     ///
@@ -293,10 +295,29 @@ final class ThumbnailRefresher {
             // ★ 先拿便宜指纹(不碰 AX ✓):窗口集合 + 位置尺寸都没变 ⇒ 这一趟没必要跑 ✓
             //   (至少每 30s 还是会完整走一趟 —— TTL 刷新那条路不断 ✓)
             let signature = Self.windowSignature()
-            let (lastSignature, idle) = await MainActor.run { (self.lastSweepSignature, CFAbsoluteTimeGetCurrent() - self.lastSweepAt) }
+            let (lastSignature, idle, alreadyInFlight) = await MainActor.run {
+                (self.lastSweepSignature, CFAbsoluteTimeGetCurrent() - self.lastSweepAt, self.sweepInFlight)
+            }
+            if alreadyInFlight {
+                if isTraceEnabled { glog("[保温] \(reason) 跳过:上一趟全屏预拍仍在途") }
+                return
+            }
             if reason == "开窗拍", !signature.isEmpty, signature == lastSignature, idle < 30 {
                 if isTraceEnabled { glog("[保温] \(reason) 跳过:窗口集合没变(省掉一次 ~90ms 的枚举 ✓)") }
                 return
+            }
+            if reason == "关面板预拍", idle < 5.0 {
+                if isTraceEnabled { glog("[保温] \(reason) 跳过:距上次全量预拍不足 5s，避免连切抢占 AX") }
+                return
+            }
+            let acquired = await MainActor.run { () -> Bool in
+                guard !self.sweepInFlight else { return false }
+                self.sweepInFlight = true
+                return true
+            }
+            guard acquired else { return }
+            defer {
+                Task { @MainActor in self.sweepInFlight = false }
             }
             let beganAt = CFAbsoluteTimeGetCurrent()
             // 单趟全屏枚举(2026-11-20):避免双屏循环两次 CGWindowList + AX ✗

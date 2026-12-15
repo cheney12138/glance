@@ -21,6 +21,45 @@ extension PanelController {
     func minimizeWindowClicked(_ wid: CGWindowID) { trafficOp(wid, .minimize) }
     func zoomWindowClicked(_ wid: CGWindowID) { trafficOp(wid, .zoom) }
 
+    /// 跨屏送整组时取面板当前选中的 App 组与可见窗快照；非普通环（如启动环）/自身/无可见窗时返回 nil。
+    func selectedAppGroupForScreenMove() -> (pid: pid_t, appName: String, windows: [WindowRecord], screen: NSScreen)? {
+        guard isVisible, !entrySelected, groups.indices.contains(appIndex), let screen = contextScreen else {
+            return nil
+        }
+        let g = groups[appIndex]
+        guard g.pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        let visible = g.windows.filter { !$0.isMinimized && $0.bounds.width > 1 && $0.bounds.height > 1 }
+        guard !visible.isEmpty else { return nil }
+        return (pid: g.pid, appName: g.appName, windows: visible, screen: screen)
+    }
+
+    /// 整组送屏派发后立即乐观移除已搬走的窗口（整组搬空则摘掉该组，与 ⌘Q 同款平滑收窄），并失效多屏热缓存。
+    func applyOptimisticAppGroupMoved(pid: pid_t, movedWIDs: Set<CGWindowID>) {
+        invalidateWarmScreenCaches()
+        guard isVisible, !movedWIDs.isEmpty else { return }
+        var next: [AppGroup] = []
+        for group in groups {
+            guard group.pid == pid else { next.append(group); continue }
+            let remaining = group.windows.filter { !movedWIDs.contains($0.wid) }
+            if !remaining.isEmpty {
+                next.append(AppGroup(pid: group.pid, appName: group.appName,
+                                     bundleID: group.bundleID, windows: remaining))
+            }
+        }
+        let before = groups.reduce(0) { $0 + $1.windows.count }
+        let after = next.reduce(0) { $0 + $1.windows.count }
+        guard next.count != groups.count || after != before else { return }
+        applyList(next, keepPID: nil, keepWin: 0, forceReshoot: false, resizeWindow: false)
+    }
+
+    /// 整组送屏落地后失效热缓存；若面板仍可见则异步重枚举对账。
+    func reconcileAfterScreenMove() {
+        invalidateWarmScreenCaches()
+        if isVisible {
+            refreshAfterAction(delay: 0.15, resizeWindow: false)
+        }
+    }
+
     /// **乐观本地摘除** —— 这一条是病例逼出来的,别删:
     ///
     /// 病例(2026-09-14,用户报 H):"隐藏之后 App 还在 Switcher 栏上,松开 ⌥ 就把选中那个又唤起来了"。
@@ -711,6 +750,7 @@ extension PanelController {
     /// 新顺序:先 `orderOut`(啪一下就没 —— 与"取消淡出"那次的用户口径一致 ✓),**之后再聚焦** ✓
     /// 代价:旧 App 会露出来几十毫秒 —— 那正是原生切换器的观感,也是用户要的"跟手" ✓
     func confirmSelection() {
+        threeFingerDoubleTapSessionGen = nil
         finishRingFlip()   // 同上:点击/回车都可能在翻牌途中到(判定按目标环 ✓)
         // 启动区(方案 E):入口槽选中 = 没有可生效之物(它在等用户进到某格),no-op;
         // 启动图标选中 = **启动并激活**,面板即关(与「确认」的"生效即散场"同款)。
@@ -747,6 +787,13 @@ extension PanelController {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
             trace("[T6] 确认(名单未到 ⇒ 记下意图,等枚举落地就兑现)")
             return
+        }
+        if doubleTapForceAdvance {
+            doubleTapForceAdvance = false
+            if appIndex == 0 && groups.count >= 2 {
+                winIndex = 0
+                appIndex = 1
+            }
         }
         guard groups.indices.contains(appIndex) else {
             dismiss(reason: "确认(空列表)")

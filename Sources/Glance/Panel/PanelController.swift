@@ -399,11 +399,20 @@ final class PanelController: ObservableObject {
         case .prev: moveApp(-1)
         case .firstGroup: jumpToGroupEdge(0)
         case .lastGroup: jumpToGroupEdge(groups.count - 1)
-        case .enterLaunchRing: enterLaunchRing()
-        case .leaveLaunchRing: leaveLaunchRing()
-        case .cycleWindowPrev: moveWindow(-1)   // ` 循环窗口(与 ←/→ 分家)
-        case .cycleWindowNext: moveWindow(1)
+        case .enterLaunchRing:
+            invalidateThreeFingerDoubleTapSession()
+            enterLaunchRing()
+        case .leaveLaunchRing:
+            invalidateThreeFingerDoubleTapSession()
+            leaveLaunchRing()
+        case .cycleWindowPrev:
+            invalidateThreeFingerDoubleTapSession()
+            moveWindow(-1)   // ` 循环窗口(与 ←/→ 分家)
+        case .cycleWindowNext:
+            invalidateThreeFingerDoubleTapSession()
+            moveWindow(1)
         case .pickApp(let n):
+            invalidateThreeFingerDoubleTapSession()
             // ★ 2026-11-12(用户:「按数字键选中的app"):数字 = 跳到环上第 N 个 App。
             //   两个段一视同仁(与 ←→ 的口径同源 ✓):主环选第 N 个组,启动环选第 N 个未启动 App;
             //   越界/已选中 = 夹住不动,不做环绕(与「两端夹住、不环绕」同一条纪律 ✓)
@@ -425,6 +434,7 @@ final class PanelController: ObservableObject {
             traceCost("  ↳拍图") { refreshSnapshotForSelection() }
             traceCost("  ↳托盘更新") { updatePreview() }
         case .pickWindow(let n):
+            invalidateThreeFingerDoubleTapSession()
             // 只在"当前 App 的窗口范围"内生效:越界 = 什么都不做
             // (跳到不存在的地方不该有副作用 —— 与"两端夹住、不环绕"同一个道理)
             // 启动区里数字键无语义(没有窗可选),静默吞掉
@@ -443,11 +453,21 @@ final class PanelController: ObservableObject {
         // 语义上它就是"放弃"(不生效),但理由不同 —— 用户不是不要了,是那一发回车归截图工具,
         // 所以日志里必须分得清这两件事(否则复盘时会把"截图让权"读成"用户反悔")
         case .yieldToCapture: dismiss(reason: "截图会话让权")
-        case .quitApp: destructive(.quit)
-        case .closeWindow: destructive(.close)
-        case .minimizeWindow: destructive(.minimize)
-        case .toggleFullscreen: destructive(.fullscreen)
-        case .hideApp: destructive(.hide)
+        case .quitApp:
+            invalidateThreeFingerDoubleTapSession()
+            destructive(.quit)
+        case .closeWindow:
+            invalidateThreeFingerDoubleTapSession()
+            destructive(.close)
+        case .minimizeWindow:
+            invalidateThreeFingerDoubleTapSession()
+            destructive(.minimize)
+        case .toggleFullscreen:
+            invalidateThreeFingerDoubleTapSession()
+            destructive(.fullscreen)
+        case .hideApp:
+            invalidateThreeFingerDoubleTapSession()
+            destructive(.hide)
         case .openCheatSheet:
             dismiss(reason: "打开快捷键速查")
             onOpenCheatSheet?()
@@ -577,8 +597,56 @@ final class PanelController: ObservableObject {
         return true
     }
 
+    // MARK: - 三指双击快切会话门控
+
+    /// 开启「三指双击快速切换」时，为紧接着的三指单击预设短延迟上屏（默认 165ms，覆盖实测 135–166ms 双击间隔），
+    /// 让双击全程走 `revealDeferred` 静默切焦，零建窗、零玻璃合成、零掉帧 ✓
+    func armThreeFingerDoubleTapRevealDelay(ms: Int = 165) {
+        pendingRevealDelayOverrideMs = max(0, ms)
+    }
+
+    func clearPendingRevealDelayOverride() {
+        pendingRevealDelayOverrideMs = nil
+    }
+
+    func markThreeFingerSingleTapSession() {
+        guard !entrySelected, !windowsOnly, hintText == nil else {
+            threeFingerDoubleTapSessionGen = nil
+            return
+        }
+        threeFingerDoubleTapSessionGen = beginGeneration
+    }
+
+    func invalidateThreeFingerDoubleTapSession() {
+        threeFingerDoubleTapSessionGen = nil
+        doubleTapForceAdvance = false
+    }
+
+    var canConfirmThreeFingerDoubleTap: Bool {
+        threeFingerDoubleTapSessionGen == beginGeneration
+            && !entrySelected
+            && !windowsOnly
+            && hintText == nil
+            && (isVisible || revealDeferred || !listReady)
+    }
+
+    func confirmThreeFingerDoubleTap() {
+        guard canConfirmThreeFingerDoubleTap else { return }
+        threeFingerDoubleTapSessionGen = nil
+        if listReady {
+            if appIndex == 0 && groups.count >= 2 {
+                winIndex = 0
+                appIndex = 1
+            }
+        } else {
+            doubleTapForceAdvance = true
+        }
+        confirmSelection()
+    }
 
     private func begin(reverse: Bool) {
+        threeFingerDoubleTapSessionGen = nil
+        doubleTapForceAdvance = false
         // ★ 后台续鲜与热唤起枚举**不许打架**(三指唤起"偶发延迟"的一条真因):
         //   面板外那一发 `refreshStaleListSoon` 若正好在唤起这一拍落地,它会和本局的
         //   `WindowEnumerator.rawGroups` 抢同一份 WindowServer / AX IPC(实测单个 App 的 AX 调用
@@ -656,14 +724,19 @@ final class PanelController: ObservableObject {
         // · 按键→立即在后台枚举（~30ms 就位），面板窗口先不创建、不上屏；
         // · 若在阈值内松开修饰键（<130ms 超快切换）⇒ 直接静默切焦，零弹窗、零残帧；
         // · 若长按超过阈值，或途中再按一次 Tab/方向键 ⇒ 立即用已就位的最新名单上屏（不卡手）✓
-        let revealDelayMs = DebugFlags.summonRevealDelayMs
+        let overrideDelayMs = pendingRevealDelayOverrideMs
+        pendingRevealDelayOverrideMs = nil
+        let revealDelayMs = overrideDelayMs ?? DebugFlags.summonRevealDelayMs
         let advanceOnOpen = UserDefaults.standard.object(forKey: Keys.switchAdvanceOnOpen) as? Bool ?? KeyDefaults.advanceOnOpen
-        // ★ 阈值延迟只服务于「按住触发键、松开即确认」的键盘会话:
-        //   · 三指/四指手势会话(`isPinnedSession == true`)或开启「松开保持面板打开」(`pinPanel == true`)一律当拍上屏 ✓;
-        //   · 常规 ⌘Tab 会话不再读瞬时 `NSEvent.modifierFlags` 充当 `modHeld` —— 超快点按(≤5ms 松开 ⌘)时
-        //     实时修饰键已清空,旧版把 `useRevealDelay` 误判为 false 反而触发 0ms 陈旧名单抢先弹面板 ✗。
+        // ★ 阈值延迟默认服务于「按住触发键、松开即确认」的键盘会话；
+        //   开启「三指双击快速切换」时，三指单击通过 `overrideDelayMs`（185ms）借用同一静默延迟通道：
+        //   · 185ms 内迎来第 2 下三指 ⇒ 零建窗/零玻璃合成直接静默切走（消灭 67ms 建窗拆窗掉帧）；
+        //   · 185ms 未迎第 2 下 ⇒ 直接用已枚举就位的最新名单一步上屏（同时省去陈旧名单二次重绘）；
+        //   · 其余路径（四指、关闭三指双击时的三指、`pinPanel`）仍保持 0ms 当拍上屏 ✓
         let holdToConfirm = !(isPinnedSession?() ?? false) && !pinPanel
-        let useRevealDelay = revealDelayMs > 0 && advanceOnOpen && holdToConfirm
+        let useRevealDelay = overrideDelayMs != nil
+            ? (revealDelayMs > 0)
+            : (revealDelayMs > 0 && advanceOnOpen && holdToConfirm)
         cancelPendingReveal()
         sessionBeginReverse = reverse
         sessionAppliedStale = false
@@ -792,6 +865,14 @@ final class PanelController: ObservableObject {
         warmGroupsByDisplay[did] = fullGroups
         lastSessionGroups = fullGroups
         lastSessionScreenID = did
+    }
+
+    /// 清空全显示器热名单与上一局缓存（跨屏送窗后调用，防止源屏/目标屏后续唤起吃到过期缓存）。
+    func invalidateWarmScreenCaches() {
+        lastSessionGroups = []
+        lastSessionScreenID = nil
+        warmGroupsByDisplay.removeAll()
+        markStaleCacheDirty()
     }
 
     private func canUseStaleList(on screen: NSScreen?) -> Bool {
@@ -1109,6 +1190,13 @@ final class PanelController: ObservableObject {
             confirmWaitWork?.cancel(); confirmWaitWork = nil
             let waited = (CFAbsoluteTimeGetCurrent() - beganAt) * 1000
             glog(String(format: "[T6] 名单晚到(等了 %.0fms)⇒ 兑现刚才那一次确认", waited))
+            if doubleTapForceAdvance {
+                doubleTapForceAdvance = false
+                if appIndex == 0 && groups.count >= 2 {
+                    winIndex = 0
+                    appIndex = 1
+                }
+            }
             confirmSelection()
             return
         }
@@ -1142,6 +1230,7 @@ final class PanelController: ObservableObject {
         // 判据:这一次带着"换环意图",而名单是空的 ⇒ 没有可换之物 ⇒ 只说话。
         if pendingLaunchRing, launchables.isEmpty {
             pendingLaunchRing = false
+            invalidateThreeFingerDoubleTapSession()
             showHint("没有未启动的 App")
         }
         // ★ 四指**直入**未启动段(2026-09-18 用户裁定:「期望直接展示未启动环, 没有动效」):
@@ -1152,6 +1241,7 @@ final class PanelController: ObservableObject {
         // 状态,让 showPanel 的首次落位自己算对尺寸,天然零动效。
         if pendingLaunchRing {
             pendingLaunchRing = false
+            invalidateThreeFingerDoubleTapSession()
             let age = CFAbsoluteTimeGetCurrent() - pendingLaunchAt
             // 只兑现"刚发生"的意图。老到 1.5s 以上 = 它不可能是"比枚举先到"那一发
             // ⇒ 是漏清 ⇒ **丢掉**,面板留在主环(宁可这次不换环,也不接受"莫名其妙落在启动环")
@@ -1729,13 +1819,14 @@ final class PanelController: ObservableObject {
     /// 触发层改为在生效后 0.3s 看一眼鼠标键 —— 真在拖东西就调这里收面板 ✓
     /// (与 `dismissForOutsideInput` 分开:日志里要能分清"用户点了别处"和"其实是拖动误触" ✓)
     func dismissAfterGestureMisfire() {
-        guard isVisible else { return }
+        invalidateThreeFingerDoubleTapSession()
+        guard isVisible || revealDeferred else { return }
         trace("[指点按] 起拖撤销 ⇒ 收面板(这次唤起是拖拽误触)")
         dismiss(reason: "拖拽误触")
     }
 
     func dismissForOutsideInput() {
-        guard isVisible else { return }
+        guard isVisible || revealDeferred else { return }
         trace("[T91] 别处有输入 → 收面板(表一 ⑤)")
         dismiss(reason: "别处输入")
     }
@@ -1749,6 +1840,7 @@ final class PanelController: ObservableObject {
     }
 
     func dismiss(reason: String) {
+        invalidateThreeFingerDoubleTapSession()
         cancelPendingReveal()
         postRevealHeavyWork?.cancel()
         postRevealHeavyWork = nil
@@ -1836,10 +1928,10 @@ final class PanelController: ObservableObject {
         if didShow {
             FrameProbe.shared.stop() // 面板退场 = 本轮采样结束,直接打一行帧间隔结论
             trace("[T6] 收场:环 visible=\(panel?.isVisible ?? false) · 托 visible=\(previewPanel?.isVisible ?? false)")
-            // ★ 残帧根治(2026-11-22 & Case #21):macOS 26 的 WindowServer 按 CGWindowID 缓存后备存储与
-            //   NSGlassEffectView(.clear) 背景门户；复用旧窗会在显影或高负载长帧下吐出上一局像素/空坦克框 ✗。
-            //   收场时同步压 alpha=0 + orderOut + close() + CATransaction.flush() 彻底销毁本局两扇 NSPanel，
-            //   并在空闲拍(+60ms)离屏预建全新未上屏空窗 —— 保住 0ms 开窗速度的同时物理根除残帧 ✓
+            // ★ 残帧根治 + 零切焦阻塞（2026-12-11 病例：WindowServer 高负载下同步 close()+flush() 卡死主线程 1.7s，
+            //   把紧随其后的 WindowFocuser.focus 堵死 1.72s）：
+            //   ① 同步段只做亚毫秒级 alpha=0 + orderOut + 立即解绑指针（确保下一局绝不复用旧 CGWindowID，0 残帧）；
+            //   ② 重型 close() 销毁挪到 +30ms 异步主线程执行，绝不阻塞本拍切焦 ✓
             let retiredPanel = panel
             let retiredPreview = previewPanel
             CATransaction.begin()
@@ -1847,32 +1939,36 @@ final class PanelController: ObservableObject {
             retiredPanel?.alphaValue = 0
             retiredPanel?.ignoresMouseEvents = true
             retiredPanel?.orderOut(nil)
-            retiredPanel?.close()
             glog("[窗口] 收场后 环 isVisible=\(retiredPanel?.isVisible ?? false) alpha=\(retiredPanel?.alphaValue ?? -1)")
             trayChrome?.teardown()                       // 真的收窗 + 清账(与 place 配对)
-            retiredPreview?.close()
             CATransaction.commit()
-            CATransaction.flush()
             panel = nil
             hostingView = nil
             previewPanel = nil
             previewHostingView = nil
             trayChrome = nil
-            // ★ 兜底:0.25s 后再确认一次已退役的两扇窗真从 WindowServer 撤下 ✓
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak retiredPanel, weak retiredPreview] in
+            // 切焦落地后再异步销毁退役窗体（释放 NSGlassEffectView / SwiftUI 宿主，不堵切焦主链路 ✓）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                retiredPreview?.alphaValue = 0
+                retiredPreview?.orderOut(nil)
+                retiredPreview?.close()
+                retiredPanel?.alphaValue = 0
+                retiredPanel?.orderOut(nil)
+                retiredPanel?.close()
+            }
+            // ★ 兜底:0.30s 后再确认一次已退役的两扇窗真从 WindowServer 撤下 ✓
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak retiredPanel, weak retiredPreview] in
                 if let retiredPreview, retiredPreview.isVisible {
                     glog("[T6] ⚠️ 收场后托盘窗还在台上 ⇒ 强制收掉(兜底)")
                     retiredPreview.alphaValue = 0
                     retiredPreview.orderOut(nil)
                     retiredPreview.close()
-                    CATransaction.flush()
                 }
                 if let retiredPanel, retiredPanel.isVisible {
                     glog("[T6] ⚠️ 收场后主面板还在台上 ⇒ 强制收掉(兜底)")
                     retiredPanel.alphaValue = 0
                     retiredPanel.orderOut(nil)
                     retiredPanel.close()
-                    CATransaction.flush()
                 }
             }
         } else {
@@ -1890,7 +1986,7 @@ final class PanelController: ObservableObject {
         teardown = nil
         onSessionEnd?()
         if didShow {
-            // 空闲预建下一局的洁净空窗（只建 SwiftUI 宿主，绝不 orderFront —— 不分配脏门户、不采样屏幕像素 ✓）
+            // 空闲预建下一局的洁净空窗（晚于 +30ms 异步销毁，只建 SwiftUI 宿主绝不 orderFront ✓）
             prebuildPanelWork?.cancel()
             let prebuild = DispatchWorkItem { [weak self] in
                 guard let self, !self.isVisible else { return }
@@ -1899,19 +1995,19 @@ final class PanelController: ObservableObject {
                 self.buildPreviewPanelIfNeeded()
             }
             prebuildPanelWork = prebuild
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: prebuild)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: prebuild)
+
+            // **关面板预拍**(T86):仅在面板真正展示过时补鲜；静默快切不触发全量扫屏，
+            // 避免连续快切在高负载下反复全量枚举 13+ 窗抢占 AX 与 WindowServer ✓
+            closeSweepWork?.cancel()
+            let sweep = DispatchWorkItem { [weak self] in
+                guard let self, !self.isVisible else { return }
+                self.closeSweepWork = nil
+                ThumbnailRefresher.shared.sweepAllScreens(reason: "关面板预拍")
+            }
+            closeSweepWork = sweep
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: sweep)
         }
-        // **关面板预拍**(T86):窗一拆完,把当前屏幕状态全量拍一遍(TTL 过滤,谁新谁不拍)。
-        // 此刻屏幕上就是用户刚看到的内容,拍的图对下一次唤起 100% 新鲜 —— 下次唤起第一帧
-        // 全走缓存。延 0.25s 让拆窗收尾先落地;挂可取消句柄,快速连按重开时立即撤单不叠发 ✓
-        closeSweepWork?.cancel()
-        let sweep = DispatchWorkItem { [weak self] in
-            guard let self, !self.isVisible else { return }
-            self.closeSweepWork = nil
-            ThumbnailRefresher.shared.sweepAllScreens(reason: "关面板预拍")
-        }
-        closeSweepWork = sweep
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: sweep)
     }
 
     /// contextScreen 可视区正中出现(自家窗口的锚定纪律与引导窗一致)
@@ -2391,6 +2487,12 @@ final class PanelController: ObservableObject {
     var listReady = false
     /// 等名单的兜底闹钟(见 `confirmBeforeList`)
     var confirmWaitWork: DispatchWorkItem?
+    /// 三指单击唤起后挂起的「可双击快切」会话代次
+    var threeFingerDoubleTapSessionGen: Int?
+    /// 名单尚未落地时收到三指双击确认，落账后若仍停在第 0 格则强制推进到上一个 App
+    var doubleTapForceAdvance = false
+    /// 紧接下一局 `begin` 的延迟上屏覆写（毫秒，仅三指双击开启时由组装根武装，进入 `begin` 立即消费清零）
+    private var pendingRevealDelayOverrideMs: Int?
     /// 处决后异步重枚举的防抖任务（新一次处决/即时退出收窄到来时取消旧定时，避免半途截断平滑收窄动画）
     var refreshAfterActionWork: DispatchWorkItem?
     /// 段切换的行进方向(见 `SegmentTravel`)。PanelView 靠它挑过渡:

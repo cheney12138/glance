@@ -18,7 +18,9 @@ private typealias SLPSPostEventFn = @convention(c) (
     UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>
 ) -> CGError
 private typealias CGSMainConnectionIDFn = @convention(c) () -> UInt32
-private typealias CGSCopySpacesForWindowsFn = @convention(c) (UInt32, Int32, CFArray) -> CFArray?
+private typealias CGSCopySpacesForWindowsFn = @convention(c) (UInt32, Int32, CFArray) -> Unmanaged<CFArray>?
+private typealias CGSGetActiveSpaceFn = @convention(c) (UInt32) -> UInt64
+private typealias CGSSpaceGetTypeFn = @convention(c) (UInt32, UInt64) -> Int32
 
 private enum SLPS {
     /// _SLPSSetFrontProcessWithOptions:前置进程 + 只前置指定窗口
@@ -30,6 +32,10 @@ private enum SLPS {
     /// 与「已销毁或 orderOut: 的窗口（所属 Space 集合为空）」。符号缺席时安全降级返回 nil。
     static let mainConnectionID: CGSMainConnectionIDFn? = lookup("CGSMainConnectionID")
     static let copySpacesForWindows: CGSCopySpacesForWindowsFn? = lookup("CGSCopySpacesForWindows")
+    static let activeSpace: CGSGetActiveSpaceFn? = lookup("CGSGetActiveSpace")
+    static let spaceGetType: CGSSpaceGetTypeFn? = lookup("CGSSpaceGetType")
+    /// `kCGSSpaceFullscreen`
+    static let fullscreenSpaceType: Int32 = 4
 
     private static func lookup<T>(_ name: String, as: T.Type = T.self) -> T? {
         guard let sym = dlsym(dlopen(nil, RTLD_LAZY), name) else { return nil }
@@ -74,20 +80,46 @@ enum WindowFocuser {
     private nonisolated(unsafe) static var axElementCache: [CGWindowID: CachedAXWindow] = [:]
     private nonisolated(unsafe) static var axPrewarmInFlight: Set<CGWindowID> = []
 
-    /// 判断给定窗口 ID 集合中，是否仍有至少一扇挂在某个活用户 Space（含当前 Space、其他桌面及原生全屏 Space）上。
+    /// 判断给定窗口 ID 集合中，是否仍有至少一扇挂在某个活 Space（含当前 Space、其他桌面、原生全屏及过渡/系统 Space）上。
     /// - 跨 Space 全屏进出动画期间，窗口虽暂离当前 Space 的 `.optionOnScreenOnly` 与 `kAXWindowsAttribute`，
     ///   但仍归属其原/目标 Space（返回 `true`）；
-    /// - 真正被关闭或 `orderOut:`（如微信 `⌘W`）的窗口会脱离全部 Space（返回 `false`）。
+    /// - 真正被关闭或 `orderOut:`（如微信 `⌘W`）的窗口会脱离全部 Space（包括 `0xF` 掩码，已在 macOS 26 实测确认严格返回 `[]` / `false`）。
     /// 私有符号若在未来系统版本不可用，安全降级返回 `false`。
     nonisolated static func anyWindowHasLiveSpace(_ wids: Set<CGWindowID>) -> Bool {
         guard !wids.isEmpty,
               let connFn = SLPS.mainConnectionID,
               let spacesFn = SLPS.copySpacesForWindows else { return false }
         let conn = connFn()
+        // 0xF = kCGSSpaceIncludesCurrent (0x1) | kCGSSpaceIncludesOthers (0x2) | kCGSSpaceIncludesUser (0x4) | kCGSSpaceIncludesOS (0x8)
+        let arr = wids.map { NSNumber(value: $0) } as CFArray
+        guard let spaces = spacesFn(conn, 0xF, arr)?.takeRetainedValue() as? [Any] else { return false }
+        return !spaces.isEmpty
+    }
+
+    /// 判断当前活跃 Space 是否为系统原生全屏 Space（`kCGSSpaceFullscreen == 4`）。
+    /// 私有符号若在未来系统版本不可用或返回异常，安全降级返回 `false`。
+    nonisolated static func isActiveSpaceFullscreen() -> Bool {
+        guard let connFn = SLPS.mainConnectionID,
+              let activeSpaceFn = SLPS.activeSpace,
+              let spaceTypeFn = SLPS.spaceGetType else { return false }
+        let conn = connFn()
+        let sid = activeSpaceFn(conn)
+        guard sid != 0 else { return false }
+        return spaceTypeFn(conn, sid) == SLPS.fullscreenSpaceType
+    }
+
+    /// 判断给定窗口 ID 集合中，是否仍有至少一扇位于系统原生全屏 Space（`kCGSSpaceFullscreen == 4`）上。
+    /// 仅命中原生全屏 Space，绝不误伤普通桌面 Space 的隐藏辅助窗；私有符号不可用时安全降级返回 `false`。
+    nonisolated static func anyWindowOnFullscreenSpace(_ wids: Set<CGWindowID>) -> Bool {
+        guard !wids.isEmpty,
+              let connFn = SLPS.mainConnectionID,
+              let spacesFn = SLPS.copySpacesForWindows,
+              let spaceTypeFn = SLPS.spaceGetType else { return false }
+        let conn = connFn()
         // 0x7 = kCGSSpaceIncludesCurrent (0x1) | kCGSSpaceIncludesOthers (0x2) | kCGSSpaceIncludesUser (0x4)
         let arr = wids.map { NSNumber(value: $0) } as CFArray
-        guard let spaces = spacesFn(conn, 0x7, arr) as? [Any] else { return false }
-        return !spaces.isEmpty
+        guard let spaces = spacesFn(conn, 0x7, arr)?.takeRetainedValue() as? [NSNumber] else { return false }
+        return spaces.contains { spaceTypeFn(conn, $0.uint64Value) == SLPS.fullscreenSpaceType }
     }
 
     /// 悬停预热目标窗的 `AXUIElement`（Dock hover / 切选窗时后台提前做完 `kAXWindowsAttribute` 扫描），
@@ -99,7 +131,7 @@ enum WindowFocuser {
         let inserted = axPrewarmInFlight.insert(wid).inserted
         axCacheLock.unlock()
         guard inserted else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .utility).async {
             defer {
                 axCacheLock.lock()
                 axPrewarmInFlight.remove(wid)
@@ -596,6 +628,16 @@ enum WindowFocuser {
         let isFullscreen = (current as? Bool) ?? false
         AXUIElementSetAttributeValue(element, "AXFullScreen" as CFString,
                                      (!isFullscreen) as CFBoolean)
+    }
+
+    /// 查询指定窗口是否处于 macOS 原生全屏（独立 Space）状态；属性不可读时返回 false。
+    static func isFullScreen(pid: pid_t, wid: CGWindowID) -> Bool {
+        guard let element = axWindowElement(pid: pid, wid: wid) else { return false }
+        var current: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXFullScreen" as CFString, &current) == .success else {
+            return false
+        }
+        return (current as? Bool) ?? false
     }
 
     /// H:隐藏选中 App(AltTab `hideShowAppShortcut`,默认 H —— 他们那个是"隐藏/显示"切换)。
