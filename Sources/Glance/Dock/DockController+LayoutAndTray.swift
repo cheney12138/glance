@@ -8,18 +8,18 @@ extension DockController {
     func hoverApp(at index: Int?) {
         guard isVisible, !showingLaunchSegment else { return }
         guard let index, groups.indices.contains(index) else {
-            hoveredAppIndex = nil
-            selectedWindowIndex = 0
-            isSideChipStackExpanded = false
+            if hoveredAppIndex != nil { hoveredAppIndex = nil }
+            if selectedWindowIndex != 0 { selectedWindowIndex = 0 }
+            if isSideChipStackExpanded { isSideChipStackExpanded = false }
             hideTray()
             return
         }
 
         let changed = hoveredAppIndex != index
-        hoveredAppIndex = index
         if changed {
-            selectedWindowIndex = 0
-            isSideChipStackExpanded = false
+            hoveredAppIndex = index
+            if selectedWindowIndex != 0 { selectedWindowIndex = 0 }
+            if isSideChipStackExpanded { isSideChipStackExpanded = false }
             Haptics.fire(.hoverAppRow, trace: "程序坞App")
         }
 
@@ -75,7 +75,7 @@ extension DockController {
 
     func hoverWindow(at index: Int) {
         guard let group = activeHoveredGroup, !group.windows.isEmpty else {
-            selectedWindowIndex = 0
+            if selectedWindowIndex != 0 { selectedWindowIndex = 0 }
             return
         }
         let next = min(max(index, 0), group.windows.count - 1)
@@ -100,7 +100,9 @@ extension DockController {
 
     func toggleLaunchSegment() {
         guard isVisible else { return }
-        showingLaunchSegment.toggle()
+        let toLaunch = (segmentFlipAngle != 0) ? !segmentFlipTarget : !showingLaunchSegment
+        Haptics.fire(.ringSwap, trace: "程序坞换段")
+
         hoveredAppIndex = nil
         hoveredLaunchIndex = nil
         hoveredTailToggle = false
@@ -108,12 +110,196 @@ extension DockController {
         isSideChipStackExpanded = false
         hideTray()
 
-        if showingLaunchSegment {
+        if toLaunch {
             launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+        } else {
+            syncRunningSlotsImmediately()
         }
-        if let screen = activeScreen {
-            layoutAndShowStrip(on: screen)
-            pollHover()
+
+        stripMorphGeneration &+= 1
+        stripMorphStartWork?.cancel()
+        stripMorphStartWork = nil
+        stripMorphFinishWork?.cancel()
+        stripMorphFinishWork = nil
+        stripMorphTargetWindowFrame = nil
+
+        segmentFlipGeneration &+= 1
+        segmentFlipMidWork?.cancel()
+        segmentFlipMidWork = nil
+        segmentFlipFinishWork?.cancel()
+        segmentFlipFinishWork = nil
+
+        guard !DebugFlags.noSegmentAnim,
+              hasRevealedInSession,
+              !isEnteringStrip,
+              !isExitingStrip,
+              let panel = stripPanel,
+              let screen = activeScreen else {
+            segmentFlipTarget = toLaunch
+            if segmentFlipAngle != 0 {
+                var instant = Transaction()
+                instant.disablesAnimations = true
+                withTransaction(instant) {
+                    segmentFlipAngle = 0
+                }
+            }
+            showingLaunchSegment = toLaunch
+            if let screen = activeScreen {
+                layoutAndShowStrip(on: screen)
+                pollHover()
+            }
+            return
+        }
+
+        let targetItemCount = toLaunch ? launchables.count : groups.count
+        let hasToggle = !launchables.isEmpty || toLaunch
+        let targetMetrics = DockMetrics.fitted(
+            visibleSize: screen.visibleFrame.size,
+            position: position,
+            itemCount: targetItemCount,
+            hasToggle: hasToggle,
+            trayWindows: activeHoveredGroup?.windows ?? [],
+            layout: WindowLayout.current,
+            sideStackExpanded: isSideChipStackExpanded
+        )
+        let targetContentSize = targetMetrics.stripContentSize(
+            itemCount: targetItemCount,
+            position: position,
+            hasToggle: hasToggle
+        )
+        let targetContentRect = DockLayoutGeometry.stripContentRect(
+            contentSize: targetContentSize,
+            position: position,
+            screenFrame: screen.frame,
+            visibleFrame: screen.visibleFrame
+        )
+        let targetWindowFrame = targetContentRect.insetBy(
+            dx: -targetMetrics.shadowPadStrip,
+            dy: -targetMetrics.shadowPadStrip
+        )
+
+        let oldWindowFrame = panel.frame
+        let envW = max(oldWindowFrame.width, targetWindowFrame.width)
+        let envH = max(oldWindowFrame.height, targetWindowFrame.height)
+        let envelopeFrame: CGRect
+        switch position {
+        case .bottom:
+            envelopeFrame = CGRect(
+                x: targetWindowFrame.midX - envW / 2,
+                y: targetWindowFrame.minY,
+                width: envW,
+                height: envH
+            )
+        case .left:
+            envelopeFrame = CGRect(
+                x: targetWindowFrame.minX,
+                y: targetWindowFrame.midY - envH / 2,
+                width: envW,
+                height: envH
+            )
+        case .right:
+            envelopeFrame = CGRect(
+                x: targetWindowFrame.maxX - envW,
+                y: targetWindowFrame.midY - envH / 2,
+                width: envW,
+                height: envH
+            )
+        }
+
+        stripMorphTargetWindowFrame = targetWindowFrame
+        panel.setFrame(envelopeFrame, display: true)
+        panel.orderFrontRegardless()
+        updateStripContentRect(targetContentRect, preserveShrinkCorridor: hasRevealedInSession)
+        syncPanelMousePassthrough()
+        if isShowingPersistentStrip { syncWindowReserveGuard() }
+
+        let flipGen = segmentFlipGeneration
+        segmentFlipTarget = toLaunch
+        let halfSec = MotionPolicy.reduced
+            ? 0.08
+            : max(0.04, Double(DebugFlags.ringFlipDurationMs) / 2000)
+        let isExpanding = position.isVertical
+            ? (targetContentSize.height > stripContentSize.height)
+            : (targetContentSize.width > stripContentSize.width)
+        let glassDuration = isExpanding ? max(0.20, halfSec * 2.1) : max(0.22, halfSec * 2.4)
+        let glassCurve: Animation = isExpanding
+            ? .easeOut(duration: glassDuration)
+            : .easeInOut(duration: glassDuration)
+        let sign: Double = toLaunch ? 1 : -1
+
+        withAnimation(MotionPolicy.animation(.easeIn(duration: halfSec), reduced: halfSec)) {
+            segmentFlipAngle = sign * PanelMetrics.ringFlipLimit
+        }
+        withAnimation(MotionPolicy.animation(glassCurve, reduced: 0.16)) {
+            stripContentSize = targetContentSize
+        }
+
+        let midWork = DispatchWorkItem { [weak self] in
+            guard let self,
+                  flipGen == self.segmentFlipGeneration,
+                  self.isVisible,
+                  !self.isExitingStrip else { return }
+            self.segmentFlipMidWork = nil
+            var instant = Transaction()
+            instant.disablesAnimations = true
+            withTransaction(instant) {
+                self.showingLaunchSegment = toLaunch
+                self.metrics = targetMetrics
+                self.stripHostingView?.pad = targetMetrics.shadowPadStrip
+                self.segmentFlipAngle = -sign * PanelMetrics.ringFlipLimit
+            }
+            withAnimation(MotionPolicy.animation(.easeOut(duration: halfSec), reduced: halfSec)) {
+                self.segmentFlipAngle = 0
+            }
+            if isTraceEnabled {
+                let targetName = toLaunch ? "未启动环(\(self.launchables.count))" : "运行环(\(self.groups.count))"
+                glog("[Dock] 切换段 → \(targetName) · 缩窗保活=\(self.stripShrinkKeepAliveRect != nil)")
+            }
+        }
+        segmentFlipMidWork = midWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + halfSec, execute: midWork)
+
+        let finishWork = DispatchWorkItem { [weak self] in
+            guard let self, flipGen == self.segmentFlipGeneration else { return }
+            self.segmentFlipMidWork = nil
+            self.segmentFlipFinishWork = nil
+            if let finalFrame = self.stripMorphTargetWindowFrame {
+                self.stripPanel?.setFrame(finalFrame, display: false)
+            }
+            self.stripMorphTargetWindowFrame = nil
+            self.pollHover()
+        }
+        segmentFlipFinishWork = finishWork
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + max(halfSec * 2, glassDuration) + 0.04,
+            execute: finishWork
+        )
+    }
+
+    /// 更新当前条带内容矩形，并在自动隐藏态条带缩短甩出指针时自动建立沿边过渡保活走廊。
+    func updateStripContentRect(_ newRect: CGRect, preserveShrinkCorridor: Bool = true) {
+        let previousBase: CGRect?
+        if let existing = stripShrinkKeepAliveRect, let prev = currentStripContentRect {
+            previousBase = existing.union(prev)
+        } else {
+            previousBase = stripShrinkKeepAliveRect ?? currentStripContentRect
+        }
+        currentStripContentRect = newRect
+        guard preserveShrinkCorridor, !isShowingPersistentStrip, isVisible, !isExitingStrip else {
+            stripShrinkKeepAliveRect = nil
+            return
+        }
+        let mouse = NSEvent.mouseLocation
+        if newRect.contains(mouse) {
+            stripShrinkKeepAliveRect = nil
+        } else if let previousBase {
+            stripShrinkKeepAliveRect = DockLayoutGeometry.shrinkKeepAliveRect(
+                previousStripRect: previousBase,
+                newStripRect: newRect,
+                pointer: mouse
+            )
+        } else {
+            stripShrinkKeepAliveRect = nil
         }
     }
 
@@ -214,6 +400,7 @@ extension DockController {
         let bundleID = app.id.hasPrefix("/")
             ? (Bundle(path: app.path)?.bundleIdentifier ?? app.id)
             : app.id
+        recordPreferredPeekDisplay(activeDisplayID, forBundleID: bundleID)
         attentionMonitor.notifyUserLaunched(bundleID: bundleID)
         DockAppsProvider.launch(at: app.path)
         if isShowingPersistentStrip {
@@ -254,8 +441,9 @@ extension DockController {
         buildStripPanelIfNeeded()
         // 常驻/老行为的窗口层级与 Space 归属在这里统一切换（两种运行态的唯一分叉点）✓
         applyPanelChrome()
-        let itemCount = showingLaunchSegment ? launchables.count : groups.count
-        let hasToggle = showsTailToggleButton
+        let effectiveLaunch = (segmentFlipMidWork != nil) ? segmentFlipTarget : showingLaunchSegment
+        let itemCount = effectiveLaunch ? launchables.count : groups.count
+        let hasToggle = !launchables.isEmpty || effectiveLaunch
         let trayWindows = activeHoveredGroup?.windows ?? []
         let updatedMetrics = DockMetrics.fitted(
             visibleSize: screen.visibleFrame.size,
@@ -285,12 +473,14 @@ extension DockController {
             dy: -updatedMetrics.shadowPadStrip
         )
 
-        // ★ 增删动效在途：几何由 `transitionVisibleStripGroups` 自己驱动（包络窗框 + 弹簧长缩）。
-        //   只要这次算的落点就是它的目标 ⇒ 尺寸 / 窗框一步都不能动，否则整段弹簧被瞬间跳到终点 ✗
+        // ★ 增删/换段动效在途：几何由 `transitionVisibleStripGroups` 或 `toggleLaunchSegment` 自己驱动。
+        //   只要这次算的落点就是它的目标 ⇒ 尺寸 / 窗框一步都不能动，否则整段动画被瞬间跳到终点 ✗
         if let morphTarget = stripMorphTargetWindowFrame,
            Self.frameIsClose(morphTarget, windowFrame) {
-            metrics = updatedMetrics
-            stripHostingView?.pad = updatedMetrics.shadowPadStrip
+            if segmentFlipMidWork == nil {
+                metrics = updatedMetrics
+                stripHostingView?.pad = updatedMetrics.shadowPadStrip
+            }
             syncPanelMousePassthrough()
             return
         }
@@ -300,7 +490,7 @@ extension DockController {
 
         metrics = updatedMetrics
         stripContentSize = contentSize
-        currentStripContentRect = contentRect
+        updateStripContentRect(contentRect, preserveShrinkCorridor: hasRevealedInSession)
         // 条带内容区变了 ⇒ 占位厚度跟着变（图标增减 / 位置切换 / 屏参变化都会走到这里）
         if isShowingPersistentStrip { syncWindowReserveGuard() }
         stripHostingView?.pad = updatedMetrics.shadowPadStrip

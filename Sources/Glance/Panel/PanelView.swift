@@ -74,12 +74,14 @@ struct PanelView: View {
                 // ⚠️ 视图一直在、只是不画(enabled: !entrySelected):布局零变化 ✓
                 // 单独裁切到圆角形状,防高光溢出玻璃外缘(同时不裁切外层 `.glassEffect` 光学折射棱)
                 if sheen {
+                    let sheenCenter = controller.sheenCenterInContent()
                     SheenOverlay(
-                        active: controller.isVisible,
-                        enabled: !controller.entrySelected,
-                        center: { [weak controller] in controller?.sheenCenterInContent() },
-                        tint: { [weak controller] in controller?.sheenTint },
-                        owner: { [weak controller] in controller?.sheenTintOwner ?? "?" }
+                        size: size,
+                        center: sheenCenter,
+                        tint: sheenCenter != nil ? controller.sheenTint : nil,
+                        owner: controller.sheenTintOwner ?? "?",
+                        slideMotion: controller.listSettling ? nil : controller.selectionAnimation(PanelMotion.slide),
+                        colorMotion: controller.listSettling ? nil : controller.selectionAnimation(.easeInOut(duration: 0.22))
                     )
                     .clipShape(shape)
                 }
@@ -110,8 +112,12 @@ struct PanelView: View {
         //   只动 SwiftUI 的 frame(窗框在 fillHole 时故意不动)⇒ 碰不到 AppKit 的窗口 resize ✓
         // ★ 本局名单还在路上时不播"环变长/变短"动画(先上屏的是陈旧名单,真名单一到
         //   才把新开的 App 加进来 ⇒ 那段形变用户读作"卡在变"✗ 见 `listSettling`)
-        .animation(controller.listSettling ? nil : controller.selectionAnimation(PanelMotion.slide),
-                   value: controller.groups.count)
+        .animation(
+            (controller.listSettling || !controller.exitingRingSlots.isEmpty)
+                ? nil
+                : controller.selectionAnimation(PanelMotion.slide),
+            value: controller.groups.count
+        )
         // 入场与退场**都不做动效**(v1.12 砍入场,2026-09-14 砍退场):
         // ⌘Tab 是效率动作,面板要"已经在",关闭要"已经没了"——两头都不该让用户等动画。
         // 投影已统一由 `RingGlassSurface` 双层外投影承担（compactShadow 对应芯片态）。
@@ -197,50 +203,10 @@ struct PanelView: View {
                         launchRingCell(i)
                     }
                 } else {
-                ForEach(Array(controller.groups.enumerated()), id: \.element.pid) { i, group in
-                    IconCell(
-                        group: group,
-                        // 本局被我们缩小收纳过的 App ⇒ 图标上给个标记(用户第 2 条诉求 ✓)
-                        mark: controller.mark(for: group.pid),
-                        // **选中互斥**(v8 用户裁定):槽被占住时,主环的选中退场 ——
-                        // 指针与 Tab 不能同时各选一个,一局只有一个"选中"
-                        selected: i == controller.appIndex && !controller.entrySelected,
-                        // 开局第一帧/animation 关掉时给 nil:窗口是复用的,上一局的选中会在新一局开局时
-                        // 从第 5 位"飞"回第 1 位。demo 的 positionPuck(_, animate:false) 同理
-                        motion: controller.selectionAnimation(PanelMotion.select),
-                        // ★★ 2026-11-25 根因 C:后台图标落账的"令牌"。
-                        //   本格子是纯值参数子视图 ⇒ 父视图重算时把这一枚 Int 一并递进来,
-                        //   它一变 `body` 就会重算 ⇒ `IconProvider.art` 拿到刚落的真图标 ✓
-                        //   (不递这个 token 的话:后台 20ms 就把真 logo 落账了,屏幕却死死卡着白纸 ✗)
-                        iconRevision: controller.iconRevision
-                    )
-                    .frame(width: PanelMetrics.pitch, height: PanelMetrics.icon)
-                    // 入场升起**只给选中的那一格**(与托底同一次 withAnimation、同一根 spring):
-                    // ① 正确范围:第一版做成整行一起升 → "全部图标一起弹出来了"(用户实评,太重);
-                    // ② 为什么选中格必须跟着动:"正常 Tab 切换"里动的就是托底 + 新选中的那个图标,
-                    //    其余的只是被取消选中 —— 只滑托底而图标已经就位,读起来就是"两个动作各走各的";
-                    // ③ 幅度 = `entryFloatDistance`(选中图标自己的上浮量):读作"轻轻浮上来",不是"钻出来"
-                    .offset(y: i == controller.appIndex && !controller.entrySelected ? controller.contentEntryRise : 0)
-                    .contentShape(Rectangle())
-                    .onHover { inside in if inside { controller.hoverApp(i) } }
-                    // 点图标 = 选中;再点已选中的 = 确认它的头牌窗(或激活无窗应用)
-                    .onTapGesture {
-                        if i == controller.appIndex { controller.confirmSelection() } else { controller.hoverApp(i, strict: false) }
+                    ForEach(controller.mainRingEntries) { entry in
+                        ringEntryCell(entry)
                     }
-                    // ★ 2026-12-09 病例（⌘Q 退场不丝滑、旧图标慢渐隐与补位图标叠鬼影）：
-                    //   默认 `.opacity` 跟着外层 260ms 弹簧拖尾巴，退场格带着选中高悬态与新选中格重叠打架；
-                    //   给退场单独配 0.11s 快收（缩小 0.68 + 轻落 6pt + 速隐），在邻格滑入占槽前干净消失 ✓
-                    .transition(
-                        .asymmetric(
-                            insertion: .scale(scale: 0.88).combined(with: .opacity),
-                            removal: .scale(scale: 0.68)
-                                .combined(with: .opacity)
-                                .combined(with: .offset(y: 6))
-                                .animation(MotionPolicy.animation(.easeOut(duration: 0.11), reduced: 0.08))
-                        )
-                    )
                 }
-            }
             }
             .padding(.horizontal, -PanelMetrics.iconGap / 2) // App 区首格左、末格右各收回半个间隙
         }
@@ -248,6 +214,83 @@ struct PanelView: View {
         // (macOS 不给静止窗口排帧,"每帧"实际只是"有视图更新的那几拍"),兜不住
         // "界面静止、指针开始动"的那一刻 —— 帧拍已由控制器里的 60Hz 定时器统一驱动
         // (PanelController.startHoverPolling,主环 + 托盘一份账)。
+    }
+
+    private func ringEntryCell(_ entry: PanelController.MainRingEntry) -> some View {
+        let isExiting: Bool
+        let p: CGFloat
+        let pid: pid_t
+        let bundleID: String?
+        let windowCount: Int
+        let mark: PanelMark?
+        let selected: Bool
+        let motion: Animation?
+        let entryRise: CGFloat
+
+        switch entry {
+        case .live(let i, let group):
+            isExiting = false
+            p = 1.0
+            pid = group.pid
+            bundleID = group.bundleID
+            windowCount = group.windows.count
+            mark = controller.mark(for: group.pid)
+            selected = (i == controller.appIndex && !controller.entrySelected)
+            motion = controller.selectionAnimation(PanelMotion.select)
+            entryRise = selected ? controller.contentEntryRise : 0
+        case .exiting(let slot):
+            isExiting = true
+            p = min(max(slot.progress, 0), 1)
+            pid = slot.pid
+            bundleID = slot.bundleID
+            windowCount = slot.windowCount
+            mark = slot.mark
+            selected = slot.wasSelected
+            motion = nil
+            entryRise = 0
+        }
+
+        return IconCell(
+            pid: pid,
+            bundleID: bundleID,
+            windowCount: windowCount,
+            // 本局被我们缩小收纳过的 App ⇒ 图标上给个标记(用户第 2 条诉求 ✓)
+            mark: mark,
+            // **选中互斥**(v8 用户裁定):槽被占住时,主环的选中退场 ——
+            // 指针与 Tab 不能同时各选一个,一局只有一个"选中"
+            selected: selected,
+            // 开局第一帧/animation 关掉时给 nil:窗口是复用的,上一局的选中会在新一局开局时
+            // 从第 5 位"飞"回第 1 位。demo 的 positionPuck(_, animate:false) 同理
+            motion: motion,
+            // ★★ 2026-11-25 根因 C:后台图标落账的"令牌"。
+            //   本格子是纯值参数子视图 ⇒ 父视图重算时把这一枚 Int 一并递进来,
+            //   它一变 `body` 就会重算 ⇒ `IconProvider.art` 拿到刚落的真图标 ✓
+            //   (不递这个 token 的话:后台 20ms 就把真 logo 落账了,屏幕却死死卡着白纸 ✗)
+            iconRevision: controller.iconRevision
+        )
+        .equatable()
+        .scaleEffect(isExiting ? (0.68 + 0.32 * p) : 1)
+        .offset(y: isExiting ? (1 - p) * 10 : entryRise)
+        .opacity(isExiting ? Double(p) : 1)
+        .animation(isExiting ? MotionPolicy.animation(.easeOut(duration: 0.11), reduced: 0.08) : nil, value: p)
+        .frame(width: isExiting ? PanelMetrics.pitch * p : PanelMetrics.pitch, height: PanelMetrics.icon)
+        .contentShape(Rectangle())
+        .allowsHitTesting(!isExiting)
+        .onHover { inside in
+            if inside, case .live(let idx, _) = entry {
+                controller.hoverApp(idx)
+            }
+        }
+        // 点图标 = 选中;再点已选中的 = 确认它的头牌窗(或激活无窗应用)
+        .onTapGesture {
+            if case .live(let idx, _) = entry {
+                if idx == controller.appIndex {
+                    controller.confirmSelection()
+                } else {
+                    controller.hoverApp(idx, strict: false)
+                }
+            }
+        }
     }
 
     /// 换环后(strip 里装的是"未启动的 App")的格子。
@@ -264,8 +307,8 @@ struct PanelView: View {
             .renderingMode(.original)
             .aspectRatio(contentMode: .fit)
             .frame(width: PanelMetrics.icon, height: PanelMetrics.icon)
-            .saturation(sel ? (sheen ? 1.12 : 1.0) : 0.38)
-            .brightness(sel ? (sheen ? 0.04 : 0) : -0.07)
+            .saturation(sel ? 1.0 : 0.38)
+            .brightness(sel ? 0 : -0.07)
             .scaleEffect((sel ? PanelMetrics.iconScale : 1) * app.fill)
             .offset(y: sel ? controller.contentEntryRise - PanelMetrics.iconLift : 0)
             .elevation(.icon, active: sel)
@@ -283,11 +326,12 @@ struct PanelView: View {
     /// 仅以 `.running` / `.launch` 区分材质深浅；保持两个独立实例各绑各的索引，避免翻环时跨索引飞行残影。
     private var puck: some View {
         Puck(style: .running,
-             offsetX: Puck.offsetX(appIndex: controller.appIndex),
+             offsetX: Puck.offsetX(appIndex: controller.appIndex)
+                + controller.leadingExitingSlotProgress(before: controller.appIndex) * PanelMetrics.pitch,
              entryRise: controller.contentEntryRise,
              visible: !controller.entrySelected,
              animation: controller.selectionAnimation(PanelMotion.slide),
-             animationValue: controller.appIndex)
+             animationValue: Int(controller.currentGroup?.pid ?? pid_t(controller.appIndex)))
     }
 
     private var launchPuck: some View {
@@ -363,8 +407,10 @@ extension PanelMark {
     }
 }
 
-private struct IconCell: View {
-    let group: AppGroup
+private struct IconCell: View, Equatable {
+    let pid: pid_t
+    let bundleID: String?
+    let windowCount: Int
     /// 图标右下角的状态记号(nil = 无记号)。
     /// ⚠️ `.tucked` **不画这个角标**(用户 2026-09-22 定版,见下面 `tuckedStyle`)——
     /// 它的表现是"整枚图标变灰",`mark` 只是携带那条信息 ✓
@@ -377,38 +423,28 @@ private struct IconCell: View {
     /// 父视图重算时若所有参数一比特没变,SwiftUI 会跳过 `body` ⇒ 真 logo 永远画不上屏 ✗
     let iconRevision: Int
 
-    /// **光效总闸**(设置 → 通用 →「光效」):指针那团游走的柔光 + 这里的静态反光是同一件事的两半,
-    /// 一起开、一起关(用户口径:"app 上的静态反光也关闭,一齐开启,或者关闭")。
-    /// 关掉时图标回到**本来的样子**(不额外提亮、也不压暗),选中态靠放大 + 上浮 + 托底交代 ——
-    /// 那三样是"形",不是"光",不受这个开关影响。
-    @AppStorage(Keys.panelSheen) private var glow = KeyDefaults.sheen
+    static func == (lhs: IconCell, rhs: IconCell) -> Bool {
+        lhs.pid == rhs.pid
+            && lhs.bundleID == rhs.bundleID
+            && lhs.windowCount == rhs.windowCount
+            && lhs.mark == rhs.mark
+            && lhs.selected == rhs.selected
+            && lhs.motion == rhs.motion
+            && lhs.iconRevision == rhs.iconRevision
+    }
 
     var body: some View {
-        let art = IconProvider.art(for: group.pid, bundleID: group.bundleID)
+        let art = IconProvider.art(for: pid, bundleID: bundleID)
         Image(nsImage: art.image)
             .renderingMode(.original)
             .resizable()
             .aspectRatio(contentMode: .fit)
             .frame(width: PanelMetrics.icon, height: PanelMetrics.icon)
             // ★ **"已收纳"= 整枚图标变灰**(2026-09-22 用户提案,我附议 ⇒ 定版)
-            //   用户原话:「这个角标不够明显, 要不大胆一点, 不用角标表示了. 直接给 app 颜色改成
-            //   遗照灰 哈哈哈」✓
-            //   为什么同意:角标 15pt 这一路已经试过四种画法(箭头/压缩/手画窗/画中画),
-            //   用户两次评"不够明白/有点丑/复杂了" ⇒ **"够明显"这条上,角标这条路已被证伪** ✓
-            //   为什么不算乱来:macOS 自己对**隐藏的 App** 就是这个画法(Dock 里那枚淡淡的)⇒
-            //   "变灰 = 不在台上"是系统已有的语言,不是我们新造的符号 ✓
-            //   ⚠️ 与"选中"不冲突:选中是**形**(放大 + 上浮 + 托底 ✓),灰掉的是**光** ✓
-            //      —— 仓库里早就定过这条口径(见 IconCell 顶部关于"光效总闸"的注释 ✓)
-            //   ⚠️ 与"已隐藏"分得开:隐藏仍走 `eye.slash` 角标 ✓ 两套语言,一眼分辨 ✓
-            .saturation(mark == .tucked ? 0 : (glow ? (selected ? 1.15 : 0.92) : 1))
-            // ⚠️⚠️ **别用 opacity 表达"退后"** ✗ —— 用户 2026-09-22 实报:
-            //   「坏了, 给后面的"骨头"显示出来了」:图标一透明,它**后面那一层**就露出来了
-            //   (面板玻璃、相邻图标、托底那一块的轮廓全透出来 ⇒ 读成"碎图/见骨头" ✓)
-            //   我上一版的对照图是画在**纯色底**上的 ⇒ 根本测不出这个 ✗
-            //   ★ 纪律:量具必须包含**真实现场**(这里是"图标后面还有别的东西" ✓),否则等于没测 ✓
-            // ⇒ 正确手法:**灰 + 压暗,全程不透明** ✓("退后"靠亮度差交代,不靠透明度 ✓)
-            //   深色面板下图标本身就暗 ⇒ 压暗要更狠一点才读得出 ✓
-            .brightness(mark == .tucked ? -0.10 : (glow ? (selected ? 0.05 : -0.04) : 0))
+            //   正常图标不再叠加选中提亮/未选压暗的 `.brightness`/`.saturation` 滤镜（2026-12-15：
+            //   8-bit 亮度滤镜在深色图标上泛灰且过渡不够顺滑，选中焦点交由玻璃彩色光晕 + 滑块 + 上浮承接 ✓）
+            .saturation(mark == .tucked ? 0 : 1)
+            .brightness(mark == .tucked ? -0.10 : 0)
             // 倍率 = 选中放大 × 图标透明边距补偿。**补偿是必须的**:macOS 图标的画面只占画布
             // 87.5%(Finder/Safari/Xcode/Terminal 实测 .875,Chrome .867,Obsidian .83),
             // 直接铺进 78pt 格子,画面就只有 68pt —— 比 demo 里铺满格子的色块小一圈,
@@ -429,12 +465,8 @@ private struct IconCell: View {
             // 真实弹簧:response 越小越"脆",dampingFraction 越小回弹越明显。
             // 不用 .32s 的过冲 bezier —— 它在 SwiftUI 里不可靠,且每次打断从零速重起
             .animation(motion, value: selected)
-            // ★ 2026-10-20「固定环这种单调形式,就在动画上增加精致感」:
-            //   这两条都是**纯绘制**的属性(饱和度/亮度/不透明度),不碰布局 ⇒ 没有崩溃风险 ✓
-            //   · 记号(⌘M 收纳 ⇒ 整枚变灰):硬切读起来像"图没画出来",给 0.18s 才读成"状态变了"
-            //   · hover 点灯:亮起 0.16s、灭掉同一条曲线(与芯片/托底同一族的时长量级)
+            // 记号(⌘M 收纳 ⇒ 整枚变灰):硬切读起来像"图没画出来",给 0.18s 才读成"状态变了"
             .animation(MotionPolicy.animation(.easeOut(duration: 0.18)), value: mark)
-            .animation(MotionPolicy.animation(.easeOut(duration: 0.16)), value: glow)
     }
 
         /// **状态记号**(右下角一枚)
@@ -491,7 +523,7 @@ private struct IconCell: View {
     @State private var pop = false
 
     @ViewBuilder private var windowDots: some View {
-        let tally = WindowTally.layout(windows: group.windows.count,
+        let tally = WindowTally.layout(windows: windowCount,
                                        available: PanelMetrics.icon,
                                        metrics: PanelMetrics.tally)
         if !tally.marks.isEmpty {
@@ -539,7 +571,7 @@ private struct IconCell: View {
                     if selected { popOnce() }
                 }
             }
-            .onChange(of: group.windows.count) { _ in
+            .onChange(of: windowCount) { _ in
                 dealing = true
                 // 下一两个 runloop 再放开:让"归零"先落一帧,弹出才看得见(同 demo 的双 rAF ✓)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { dealing = false }
@@ -571,100 +603,234 @@ private struct IconCell: View {
 //    一个事件都收不到),NSTrackingArea 在 non-key 窗口上也不可靠。
 //    —— 这条只对"跟指针"那版要紧;圆心改成选中格之后,**根本不需要指针输入** ✓
 //
-// 解法:`TimelineView(.animation)` 每帧问一次控制器"选中格在哪",`Canvas` 直接画。三个好处:
-// ① 它是纯 SwiftUI 内容,z 序就是写在 ZStack 里的顺序,不会被玻璃的 NSView 顶掉;
-// ② 每帧只重算这一个叶子视图 —— 玻璃的 `updateNSView` 与图标一概不碰;
-// ③ 圆心用闭包现问,不进 `@State`,指针怎么划都不产生状态变更。
+// ★★ 2026-12-15 丝滑度根治（取代 30Hz `TimelineView` + CPU `Canvas` + 颜色硬切）：
+//   圆心早已改为跟选中格（不再逐像素跟指针），继续跑 30Hz `TimelineView` 会带来四处劣化：
+//     ① 30Hz（33ms 一跳）配 45% 固定追赶，在 60/120Hz 屏幕上明显落后滑块且逐格台阶跳动；
+//     ② 颜色 0ms 硬切，深蓝/深紫 ↔ 亮黄/白单帧骤变；
+//     ③ 每次唤起从 `intensity = 0` 按 30Hz 爬到 1，在窗口淡入后又额外闪一次“从暗到明”；
+//     ④ 2 段线性渐变中心偏刺、60% 处有色阶圈，且各色相感知亮度差 2–3 倍。
+//   现改为纯 SwiftUI 原生显示帧率（60/120Hz）驱动：
+//     · 位移直接走 `.offset` + 与滑块同源的 `PanelMotion.slide`（临界阻尼，与白滑块同频锁相、0 CPU）；
+//     · 颜色与峰值透明由 `SheenOverlay` 持有的双槽静态 `SheenGlowDisc` 做纯 GPU `opacity` 交叉淡入淡出（零过冲、快扫不闪、落定自动 0Hz）；
+//     · 浅/深色分别做感知亮度均衡 + 5 段高斯衰减，消除从暗到明刺眼跳变 ✓
 
-struct SheenOverlay: View {
-    /// 面板在台上吗(不在台上就让时间轴停摆,省掉每秒 60 次空转)
-    let active: Bool
-    /// 这一帧该不该画光(未启动环 = 不画 ✓)
-    /// ⚠️ 它**不能**用 `if` 在调用处摘视图 —— 换环那一刻视图树一变就会触发重排 ⇒ 抖 ✗(踩过)
-    let enabled: Bool
-    /// **选中格的中心**(面板内容坐标;nil = 这一帧不画 —— 没有选中 / 未启动环 ✓)
-    ///   它**与指针无关**:指针怎么移动都不改它(用户 2026-10-08 裁定 ✓)
-    let center: () -> CGPoint?
-    /// ★ 光晕的**颜色** = 选中 App 图标的主色（nil ⇒ 白：图标基本是灰的 / 还没选中 ✓）
-    ///   30Hz 每帧问一次 ⇒ 走 `IconTint` 的缓存查表，很便宜 ✓
-    let tint: () -> NSColor?
-    /// 日志用:这个颜色属于哪个 App(只给排查看 ✓;与 `tint` **同一个源** ✓)
-    let owner: () -> String
-    @State private var tracker = SheenTracker()
-    @Environment(\.colorScheme) private var scheme
+private struct SheenTone: Equatable {
+    let r: Double
+    let g: Double
+    let b: Double
+    let peak: Double
 
-    var body: some View {
-        // ⚠️ 30Hz 而不是每帧(2026-09-24):这里是**纯绘制**(Canvas 画一团径向渐变),
-        //   指针采样不在这儿(那在控制器的 60Hz 定时器里)⇒ 降频只影响这团光的刷新率,
-        //   手感一个字不变;而它是"面板在台上 = 8.2% 一个核"里的一份
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !(active && enabled))) { _ in
-            Canvas { ctx, _ in
-                guard enabled else { tracker.reset(); return }   // 不画(未启动环 ✓)
-                guard let (p, alpha) = tracker.step(target: center()) else { return }
-                tracker.note(tint: tint(), owner: owner())
-                let peak = (scheme == .dark ? PanelColors.sheenAlphaDark : PanelColors.sheenAlphaLight)
-                    * alpha * PanelColors.sheenGain
-                // 颜色跟着选中的那一格走（用户口径:要的是"图标本色的晕染" ✓;
-                // 图标基本是灰的 ⇒ 退回白 —— 灰蒙蒙的染色比没有更糟 ✗）
-                let base = tint().map { Color(nsColor: $0) } ?? .white
-                let r = PanelMetrics.sheenExtent // demo 的 220px 是**结束形状半径**
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)),
-                    with: .radialGradient(
-                        Gradient(stops: [
-                            .init(color: base.opacity(peak), location: 0),
-                            .init(color: base.opacity(0), location: PanelMetrics.sheenStop),
-                        ]),
-                        center: p, startRadius: 0, endRadius: r
-                    )
-                )
-            }
+    /// 直接保留 `IconTint` 的原始饱和主色与 `PanelColors.sheenAlphaLight/Dark` 完整可见度
+    /// （不做掺白提亮或降透明削弱，供双槽 `SheenGlowDisc` 做纯 GPU `opacity` 交叉淡入淡出 ✓）。
+    static func resolve(tint: NSColor?, scheme: ColorScheme) -> SheenTone {
+        let r: Double
+        let g: Double
+        let b: Double
+        if let srgb = tint?.usingColorSpace(.sRGB) {
+            r = Double(srgb.redComponent)
+            g = Double(srgb.greenComponent)
+            b = Double(srgb.blueComponent)
+        } else {
+            r = 1; g = 1; b = 1
         }
-        .allowsHitTesting(false)
+        let alpha = Double(scheme == .dark ? PanelColors.sheenAlphaDark : PanelColors.sheenAlphaLight)
+        return SheenTone(r: r, g: g, b: b, peak: alpha * Double(PanelColors.sheenGain))
     }
 }
 
-/// 光晕的**移动**状态:圆心换格时带一点滞后(只跟光,不跟手粘死),进出面板带淡入淡出。
-/// 故意做成**引用类型**:每帧改它不算 SwiftUI 状态变更,不会触发任何视图重算。
-final class SheenTracker {
-    private var point: CGPoint?
-    private var intensity: CGFloat = 0
-    private var logged = false
-    /// 上一次报过的颜色(换色时才打一行 ⇒ "光晕到底跟的谁"一眼可见 ✓)
-    private var lastTintHex: String?
-    /// demo 的 `transition: background .08s linear`:每帧追 45%,约 80ms 跟到位
-    /// (原来是"追指针";现在追的是**选中格** ⇒ 换选中时那团光会滑过去一小段,不是硬跳 ✓
-    ///  要硬跳就设 1.0 ✓)
-    private let follow: CGFloat = 0.45
+/// 静态高光渐变盘叶子视图：纯静态渲染，由外层双槽 `opacity` 在 GPU 合成层完成 60/120Hz 平滑过渡，
+/// 避免逐帧重建 `RadialGradient` 与唤醒主线程 `body`。
+private struct SheenGlowDisc: View, Equatable {
+    let tone: SheenTone
+    let radius: CGFloat
 
-    /// 返回这一帧该画的位置与强度;nil = 不画
-    /// 颜色换了就报一行(trace 门 + 只在变化时 ⇒ 常态零噪声 ✓)
-    func note(tint: NSColor?, owner: String) {
-        guard isTraceEnabled else { return }
-        let hex: String
-        if let c = tint, let srgb = c.usingColorSpace(.sRGB) {
-            hex = String(format: "#%02X%02X%02X", Int(srgb.redComponent * 255),
-                         Int(srgb.greenComponent * 255), Int(srgb.blueComponent * 255))
-        } else { hex = "白(图标基本是灰的 ⇒ 退回白)" }
-        guard hex != lastTintHex else { return }
-        lastTintHex = hex
-        glog("[光晕] 颜色 = \(hex) · 跟的是 \(owner)")
+    private static let radialMask: CGImage? = makeRadialMask(size: 128)
+
+    private static func makeRadialMask(size: Int) -> CGImage? {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: size * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        let stop = PanelMetrics.sheenStop
+        let locations: [CGFloat] = [
+            0.0,
+            stop * 0.45,
+            stop * 0.82,
+            min(1.0, stop * 1.08),
+        ]
+        let colorComponents: [CGFloat] = [
+            1, 1, 1, 1.0,
+            1, 1, 1, 0.62,
+            1, 1, 1, 0.20,
+            1, 1, 1, 0.0,
+        ]
+        guard let gradient = CGGradient(
+            colorSpace: colorSpace,
+            colorComponents: colorComponents,
+            locations: locations,
+            count: locations.count
+        ) else { return nil }
+
+        let half = CGFloat(size) * 0.5
+        let center = CGPoint(x: half, y: half)
+        ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
+        ctx.drawRadialGradient(
+            gradient,
+            startCenter: center,
+            startRadius: 0,
+            endCenter: center,
+            endRadius: half,
+            options: [.drawsBeforeStartLocation]
+        )
+        return ctx.makeImage()
     }
 
-    /// 归零(被禁用时调用 ✓):免得再回来时那一帧闪在**旧位置** ✗
-    func reset() { point = nil; intensity = 0 }
-
-    func step(target: CGPoint?) -> (CGPoint, CGFloat)? {
-        if let t = target {
-            // 第一次被点亮打一行:光晕有没有被驱动起来,日志里一眼可见(只打一次)
-            if !logged, isTraceEnabled { logged = true; glog("[T6] 光晕上线:圆心 \(Int(t.x)), \(Int(t.y))(跟选中格)") }
-            point = point.map { CGPoint(x: $0.x + (t.x - $0.x) * follow, y: $0.y + (t.y - $0.y) * follow) } ?? t
-            intensity += (1 - intensity) * 0.35
-            return (point!, intensity)
+    var body: some View {
+        let base = Color(.sRGB, red: tone.r, green: tone.g, blue: tone.b, opacity: 1)
+        let p = max(0, tone.peak)
+        if let mask = Self.radialMask {
+            Image(decorative: mask, scale: 1)
+                .renderingMode(.template)
+                .resizable()
+                .interpolation(.high)
+                .foregroundStyle(base)
+                .opacity(p)
+                .frame(width: radius * 2, height: radius * 2)
+        } else {
+            let stop = PanelMetrics.sheenStop
+            Circle()
+                .fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: base.opacity(p),        location: 0.0),
+                            .init(color: base.opacity(p * 0.62), location: stop * 0.45),
+                            .init(color: base.opacity(p * 0.20), location: stop * 0.82),
+                            .init(color: base.opacity(0),        location: min(1.0, stop * 1.08)),
+                        ],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: radius
+                    )
+                )
+                .frame(width: radius * 2, height: radius * 2)
         }
-        intensity += (0 - intensity) * 0.18
-        guard intensity > 0.01, let p = point else { point = nil; intensity = 0; return nil }
-        return (p, intensity)
+    }
+}
+
+struct SheenOverlay: View {
+    let size: CGSize
+    /// 选中格中心（面板内容坐标；nil = 当前隐藏光晕，如未启动环或翻牌中）
+    let center: CGPoint?
+    /// 选中 App 图标主色（nil ⇒ 中性白）
+    let tint: NSColor?
+    /// 日志用：当前色源归属 App 名
+    let owner: String
+    /// 位移动效（与滑块同源 `PanelMotion.slide`；首帧/名单未定稿时为 nil ⇒ 一步就位）
+    let slideMotion: Animation?
+    /// 颜色/亮度过渡动效（无过冲 `easeInOut`；首帧时为 nil ⇒ 无从暗到明闪动）
+    let colorMotion: Animation?
+
+    @State private var slotA: SheenTone?
+    @State private var slotB: SheenTone?
+    @State private var activeIsA = true
+    @State private var lastCenter: CGPoint?
+    @State private var lastLoggedHex: String?
+    @Environment(\.colorScheme) private var scheme
+
+    private var activeTone: SheenTone? {
+        guard center != nil else { return nil }
+        return SheenTone.resolve(tint: tint, scheme: scheme)
+    }
+
+    var body: some View {
+        let r = PanelMetrics.sheenExtent
+        let displayCenter = center ?? lastCenter
+        let toneA = slotA ?? activeTone
+        let toneB = slotB ?? activeTone
+        let isShown = (center != nil)
+
+        Color.clear
+            .frame(width: size.width, height: size.height)
+            .overlay(alignment: .topLeading) {
+                if let pos = displayCenter, let toneA, let toneB {
+                    ZStack {
+                        SheenGlowDisc(tone: toneA, radius: r)
+                            .opacity(activeIsA ? 1 : 0)
+                        SheenGlowDisc(tone: toneB, radius: r)
+                            .opacity(activeIsA ? 0 : 1)
+                    }
+                    .offset(x: pos.x - r, y: pos.y - r)
+                    .animation(slideMotion, value: pos)
+                    .opacity(isShown ? 1 : 0)
+                    .animation(MotionPolicy.animation(.easeOut(duration: 0.14)), value: isShown)
+                }
+            }
+            .onAppear {
+                if let center { lastCenter = center }
+                if let tone = activeTone {
+                    slotA = tone
+                    slotB = tone
+                    activeIsA = true
+                }
+                logTintIfNeeded()
+            }
+            .onChange(of: center) { _, next in
+                if let next { lastCenter = next }
+            }
+            .onChange(of: activeTone) { _, next in
+                defer { logTintIfNeeded() }
+                guard let next else { return }
+
+                // 首帧或此前未曾出现有效色：双槽同色同步就位，保证零拆建与第 0 帧完整显色
+                guard let currentA = slotA, let currentB = slotB else {
+                    slotA = next
+                    slotB = next
+                    activeIsA = true
+                    return
+                }
+
+                let activeToneNow = activeIsA ? currentA : currentB
+                guard next != activeToneNow else { return }
+
+                if let motion = colorMotion {
+                    if activeIsA {
+                        slotB = next
+                    } else {
+                        slotA = next
+                    }
+                    withAnimation(motion) {
+                        activeIsA.toggle()
+                    }
+                } else {
+                    slotA = next
+                    slotB = next
+                }
+            }
+            .allowsHitTesting(false)
+    }
+
+    private func logTintIfNeeded() {
+        guard isTraceEnabled, center != nil else { return }
+        let hex: String
+        if let c = tint, let srgb = c.usingColorSpace(.sRGB) {
+            hex = String(format: "#%02X%02X%02X",
+                         Int(srgb.redComponent * 255),
+                         Int(srgb.greenComponent * 255),
+                         Int(srgb.blueComponent * 255))
+        } else {
+            hex = "白(图标基本是灰的 ⇒ 退回白)"
+        }
+        guard hex != lastLoggedHex else { return }
+        lastLoggedHex = hex
+        glog("[光晕] 颜色 = \(hex) · 跟的是 \(owner)")
     }
 }
 

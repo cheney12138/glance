@@ -72,6 +72,21 @@ final class ImageCache<Key: Hashable, Value> {
         return nil
     }
 
+    /// 直接写入已就绪成品（如源图像素尺寸与 sRGB 色彩空间已与目标一致，零重绘直接入账 ✓）
+    func store(_ value: Value, for key: Key) {
+        lock.lock()
+        if store[key] == nil { order.append(key) }
+        store[key] = value
+        if let cap = maxEntries {
+            while order.count > cap {
+                let old = order.removeFirst()
+                store.removeValue(forKey: old)
+            }
+        }
+        inFlight.remove(key)
+        lock.unlock()
+    }
+
     /// 预热一批(排队后台算,不阻塞 ✓)
     func prewarm(_ keys: [Key], make: @escaping (Key) -> Value?) {
         for k in keys { image(for: k, make: { make(k) }) }

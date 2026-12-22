@@ -42,6 +42,8 @@ final class DockWindowReserveGuard {
 
     /// 万一发现某屏其实处于全屏(而我们没来得及收条带)⇒ 通知 DockController 立即重评。
     var onFullscreenDetected: (() -> Void)?
+    /// 外部跨屏搬窗等场景下抑制避让（返回 `true` 时不调度防抖、也不派发后台 AX 校验）。
+    var isSuppressed: (() -> Bool)?
 
     /// 每个窗口「最近一次我们尝试修正」的记录 —— 防打架的核心。
     private struct CooldownRecord {
@@ -55,6 +57,7 @@ final class DockWindowReserveGuard {
     /// 串行后台队列独占的冷却状态盒（只在 `axQueue` 上读写，零主线程竞争）。
     private final class CooldownStore: @unchecked Sendable {
         var records: [String: CooldownRecord] = [:]
+        var suppressedUntilByWID: [CGWindowID: CFAbsoluteTime] = [:]
     }
 
     /// 跨进程 AX 读写统一放进串行后台队列，杜绝前台 Electron/IDEA 卡 AX 时冻住主线程。
@@ -124,8 +127,32 @@ final class DockWindowReserveGuard {
         let store = cooldownStore
         Self.axQueue.async {
             store.records.removeAll()
+            store.suppressedUntilByWID.removeAll()
         }
         target = nil
+    }
+
+    /// 外部跨屏搬窗前/后调用：取消待跑防抖、作废在途 `axQueue` 任务，
+    /// 并在后台冷却表预置窗口级宽限，防止延迟到达的 `kAXWindowMovedNotification` 将刚搬走的窗拽回。
+    func suppressWindowsDuringExternalMove(_ wids: Set<CGWindowID>, duration: TimeInterval = 0.65) {
+        debounceWork?.cancel()
+        debounceWork = nil
+        _ = bumpEnforceGeneration()
+        guard !wids.isEmpty, duration > 0 else { return }
+        let until = CFAbsoluteTimeGetCurrent() + duration
+        let store = cooldownStore
+        Self.axQueue.async {
+            let now = CFAbsoluteTimeGetCurrent()
+            if !store.suppressedUntilByWID.isEmpty {
+                store.suppressedUntilByWID = store.suppressedUntilByWID.filter { $0.value > now }
+            }
+            for wid in wids where wid != 0 {
+                let existing = store.suppressedUntilByWID[wid] ?? 0
+                if until > existing {
+                    store.suppressedUntilByWID[wid] = until
+                }
+            }
+        }
     }
 
     deinit {
@@ -173,10 +200,16 @@ final class DockWindowReserveGuard {
 
     private func scheduleEnforce(delay: Double) {
         guard target != nil else { return }
+        if isSuppressed?() == true {
+            debounceWork?.cancel()
+            debounceWork = nil
+            return
+        }
         debounceWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.debounceWork = nil
+            guard self.isSuppressed?() != true else { return }
             self.enforceFrontmostWindowIfNeeded()
         }
         debounceWork = work
@@ -283,6 +316,20 @@ final class DockWindowReserveGuard {
         AXUIElementSetMessagingTimeout(app, axMessagingTimeout)
         guard let window = focusedWindow(ofApp: app) else { return false }
 
+        let identity = windowIdentity(window, pid: pid)
+        let now = CFAbsoluteTimeGetCurrent()
+        if !cooldownStore.suppressedUntilByWID.isEmpty {
+            cooldownStore.suppressedUntilByWID = cooldownStore.suppressedUntilByWID.filter { $0.value > now }
+            if identity.wid != 0,
+               let until = cooldownStore.suppressedUntilByWID[identity.wid],
+               now < until {
+                if isTraceEnabled {
+                    glog("[Dock避让] 跳过:\(ownerName) wid=\(identity.wid) 处于跨屏搬窗宽限期")
+                }
+                return false
+            }
+        }
+
         // 只处理标准窗:弹窗 / sheet / 面板 / 无标准标题栏的浮层一律跳过 ✓
         var subroleRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &subroleRef) == .success,
@@ -310,8 +357,7 @@ final class DockWindowReserveGuard {
         ) else { return false }
 
         // 防打架:同一扇窗反复弹回原样 ⇒ 它抗拒 resize(或有硬最小尺寸)⇒ 放弃 ✗
-        let key = windowKey(window, pid: pid)
-        let now = CFAbsoluteTimeGetCurrent()
+        let key = identity.key
         pruneCooldowns(&cooldownStore.records, now: now)
         var attempts = 1
         if let record = cooldownStore.records[key] {
@@ -434,13 +480,13 @@ final class DockWindowReserveGuard {
 
     // MARK: - 小型几何/身份工具
 
-    /// 窗口身份键:优先 CGWindowID(最便宜),取不到再退到 `CFHash` ✓
-    private nonisolated static func windowKey(_ window: AXUIElement, pid: pid_t) -> String {
+    /// 窗口身份:优先 CGWindowID(最便宜),取不到再退到 `CFHash` ✓
+    private nonisolated static func windowIdentity(_ window: AXUIElement, pid: pid_t) -> (wid: CGWindowID, key: String) {
         var wid: CGWindowID = 0
         if _AXUIElementGetWindow(window, &wid) == .success, wid != 0 {
-            return "w\(wid)"
+            return (wid, "w\(wid)")
         }
-        return "h\(pid)-\(CFHash(window))"
+        return (0, "h\(pid)-\(CFHash(window))")
     }
 
     /// 四边差都在容差内 = 两个 frame 实际上是同一个 ✓

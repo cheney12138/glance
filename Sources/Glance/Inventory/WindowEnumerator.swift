@@ -3,7 +3,7 @@ import Darwin
 import GlanceCore
 
 /// 一扇被枚举出来的窗的最小事实。
-struct WindowRecord {
+struct WindowRecord: Sendable {
     let wid: CGWindowID
     let pid: pid_t
     let ownerName: String
@@ -627,11 +627,11 @@ enum WindowEnumerator {
             byPID[g.pid] = g
             pids.append(g.pid)
         }
-        // 若系统当前前台 App 正在本屏名单里但尚未落入本屏 ScreenRecency（如异步记账尚未落地或跨屏 App），
-        // 同步补录到本屏首位，避免切走后直接掉到环尾 ✓
+        // 若系统当前前台 App 正在本屏名单里但本次激活尚未在本屏落账（含已有旧排位的延迟开窗/菜单栏应用），
+        // 同步补录到本屏首位，避免切走后跌回旧排位或环尾 ✓
         if let active = NSWorkspace.shared.frontmostApplication,
            let activeGroup = byPID[active.processIdentifier],
-           ScreenRecency.shared.rank(of: activeGroup.pid, bundleID: activeGroup.bundleID, on: screen) == nil {
+           ScreenRecency.shared.shouldBackfillFrontmost(pid: activeGroup.pid, bundleID: activeGroup.bundleID, on: screen) {
             ScreenRecency.shared.record(pid: activeGroup.pid, bundleID: activeGroup.bundleID, on: screen)
         }
         func rank(_ pid: pid_t) -> Int? {
@@ -661,15 +661,35 @@ enum WindowEnumerator {
     nonisolated static func ownsByContextScreen(_ bounds: CGRect, contextScreen: NSScreen) -> Bool {
         let area = bounds.width * bounds.height
         guard area > 0 else { return false }
+        let screens = NSScreen.screens
+        let primaryHeight = primaryScreenHeight(in: screens)
         var bestScreen: NSScreen?
         var bestRatio: CGFloat = 0
-        for s in NSScreen.screens {
-            let rect = bounds.intersection(quartzFrame(of: s))
+        for s in screens {
+            let rect = bounds.intersection(quartzFrame(of: s, primaryHeight: primaryHeight))
             guard !rect.isNull else { continue }
             let ratio = (rect.width * rect.height) / area
             if ratio > bestRatio { (bestScreen, bestRatio) = (s, ratio) }
         }
         return bestScreen == contextScreen && bestRatio >= ownershipThreshold
+    }
+
+    /// 取给定屏幕快照的主屏高度（优先 `origin == .zero` 的主屏，兜底首屏）。
+    nonisolated static func primaryScreenHeight(in screens: [NSScreen] = NSScreen.screens) -> CGFloat {
+        let primary = screens.first(where: { $0.frame.origin == .zero }) ?? screens.first
+        return primary?.frame.height ?? 0
+    }
+
+    /// NSScreen.visibleFrame(AppKit) → Quartz 坐标（传入同一批屏幕快照的 `primaryHeight` 避免重复取快照）。
+    nonisolated static func quartzVisibleFrame(of screen: NSScreen, primaryHeight: CGFloat) -> CGRect {
+        let f = screen.visibleFrame
+        return CGRect(x: f.origin.x, y: primaryHeight - f.origin.y - f.height, width: f.width, height: f.height)
+    }
+
+    /// NSScreen.frame(AppKit) → Quartz 坐标（传入同一批屏幕快照的 `primaryHeight` 避免重复取快照）。
+    nonisolated static func quartzFrame(of screen: NSScreen, primaryHeight: CGFloat) -> CGRect {
+        let f = screen.frame
+        return CGRect(x: f.origin.x, y: primaryHeight - f.origin.y - f.height, width: f.width, height: f.height)
     }
 
     /// NSScreen.frame(AppKit)→ Quartz 坐标。只需翻转 Y:qy = 主屏高 - y - 高
@@ -679,15 +699,11 @@ enum WindowEnumerator {
     /// 用它的地方是"撑满屏幕"(ADR-0016):**必须**用可见区 ✗ 用整块屏会把窗口送到菜单栏底下,
     /// 连标题栏都抓不到 ✓
     nonisolated static func quartzVisibleFrame(of screen: NSScreen) -> CGRect {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let f = screen.visibleFrame
-        return CGRect(x: f.origin.x, y: primaryHeight - f.origin.y - f.height, width: f.width, height: f.height)
+        quartzVisibleFrame(of: screen, primaryHeight: primaryScreenHeight())
     }
 
     nonisolated static func quartzFrame(of screen: NSScreen) -> CGRect {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let f = screen.frame
-        return CGRect(x: f.origin.x, y: primaryHeight - f.origin.y - f.height, width: f.width, height: f.height)
+        quartzFrame(of: screen, primaryHeight: primaryScreenHeight())
     }
 }
 

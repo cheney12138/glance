@@ -114,9 +114,10 @@ extension DockController {
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
         resetDiagonalGuard()
-        if showingLaunchSegment {
+        if showingLaunchSegment || segmentFlipTarget || segmentFlipAngle != 0 {
             showingLaunchSegment = false
         }
+        resetSegmentFlipImmediately()
 
         // 暂存的名单在这一刻落地（交互已结束，可以重排了）
         if let pending = pendingAlwaysOnGroups {
@@ -181,6 +182,7 @@ extension DockController {
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
         showingLaunchSegment = false
+        resetSegmentFlipImmediately()
         resetDiagonalGuard()
         openGeneration &+= 1
 
@@ -263,6 +265,7 @@ extension DockController {
         activeScreen = nil
         activeDisplayID = nil
         currentStripContentRect = nil
+        stripShrinkKeepAliveRect = nil
         groups = []
         syncRunningSlotsImmediately()
         hoveredAppIndex = nil
@@ -271,6 +274,7 @@ extension DockController {
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
         showingLaunchSegment = false
+        resetSegmentFlipImmediately()
         hasRevealedInSession = false
         isEnteringStrip = false
         isExitingStrip = false
@@ -448,7 +452,7 @@ extension DockController {
                 merged = orderedWithLaunching
             }
 
-            guard !showingLaunchSegment else {
+            guard !showingLaunchSegment, !segmentFlipTarget, segmentFlipAngle == 0 else {
                 pendingAlwaysOnGroups = merged
                 pendingAlwaysOnLaunchables = newLaunchables
                 return
@@ -546,7 +550,7 @@ extension DockController {
                 merged = updated
             }
 
-            guard !showingLaunchSegment else {
+            guard !showingLaunchSegment, !segmentFlipTarget, segmentFlipAngle == 0 else {
                 pendingAlwaysOnGroups = merged
                 pendingAlwaysOnLaunchables = newLaunchables
                 return
@@ -606,7 +610,8 @@ extension DockController {
     }
 
     private func relayoutAlwaysOnStripInPlace() {
-        guard isShowingPersistentStrip, isVisible, !isExitingStrip, !isEnteringStrip else { return }
+        guard isShowingPersistentStrip, isVisible, !isExitingStrip, !isEnteringStrip,
+              segmentFlipAngle == 0, segmentFlipMidWork == nil, segmentFlipFinishWork == nil else { return }
         guard let screen = activeScreen
             ?? alwaysOnDisplayID.flatMap({ Self.screen(for: $0) })
             ?? NSScreen.main else { return }
@@ -662,7 +667,8 @@ extension DockController {
 
     private func shouldAnimateVisibleStripGroupChange(from old: [AppGroup], to new: [AppGroup]) -> Bool {
         guard isVisible, hasRevealedInSession,
-              !showingLaunchSegment, !isEnteringStrip, !isExitingStrip else { return false }
+              !showingLaunchSegment, !segmentFlipTarget, segmentFlipAngle == 0,
+              !isEnteringStrip, !isExitingStrip else { return false }
         // 空态 ↔ 有项：玻璃壳该整块长 / 缩（老行为，零风险），不拉幽灵槽
         guard !old.isEmpty, !new.isEmpty else { return false }
         if isOnlySyntheticPIDUpgrade(from: old, to: new) {
@@ -703,6 +709,8 @@ extension DockController {
                stripMorphTargetWindowFrame != nil,
                oldHasToggle == showsTailToggleButton,
                !showingLaunchSegment,
+               !segmentFlipTarget,
+               segmentFlipAngle == 0,
                hasRevealedInSession,
                !isEnteringStrip,
                !isExitingStrip {
@@ -732,6 +740,15 @@ extension DockController {
                 return
             }
 
+            if segmentFlipAngle != 0 || segmentFlipMidWork != nil || segmentFlipFinishWork != nil {
+                if !segmentFlipTarget {
+                    runningSlots = groups.map {
+                        RunningStripSlot(pid: $0.pid, group: $0, isExiting: false, progress: 1)
+                    }
+                }
+                return
+            }
+
             syncRunningSlotsImmediately()
             if isVisible, !isExitingStrip,
                let screen = activeScreen
@@ -743,6 +760,7 @@ extension DockController {
         }
 
         // a) 起点快照（槽位表空则按老名单补一份全员展开的）
+        resetSegmentFlipImmediately()
         let oldSlots: [RunningStripSlot] = runningSlots.isEmpty
             ? oldGroups.map { RunningStripSlot(pid: $0.pid, group: $0, isExiting: false, progress: 1) }
             : runningSlots
@@ -832,7 +850,7 @@ extension DockController {
         stripMorphTargetWindowFrame = targetWindowFrame
         panel.setFrame(envelopeFrame, display: true)   // 透明外圈无感知
         panel.orderFrontRegardless()
-        currentStripContentRect = targetContentRect
+        updateStripContentRect(targetContentRect)
         syncPanelMousePassthrough()
         if isShowingPersistentStrip {
             syncWindowReserveGuard()
@@ -927,6 +945,8 @@ extension DockController {
         hoverPollTimer != nil
             || trayPanel?.isVisible == true
             || showingLaunchSegment
+            || segmentFlipTarget
+            || segmentFlipAngle != 0
             || (currentStripContentRect?.contains(NSEvent.mouseLocation) ?? false)
     }
 
@@ -1049,6 +1069,7 @@ extension DockController {
         activeScreen = nil
         activeDisplayID = nil
         currentStripContentRect = nil
+        stripShrinkKeepAliveRect = nil
         groups = []
         // 全屏避让是静默收起：渲染槽同步清空，绝不能留个幽灵槽让下次回来先长一下 ✗
         syncRunningSlotsImmediately()
@@ -1279,8 +1300,12 @@ extension DockController {
         hoveredTailToggle = false
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
+        stripShrinkKeepAliveRect = nil
         resetDiagonalGuard()
-        if exitLaunchSegment { showingLaunchSegment = false }
+        if exitLaunchSegment {
+            showingLaunchSegment = false
+            resetSegmentFlipImmediately()
+        }
 
         // 交互期间暂存的名单在这一刻正式落地并重排
         if let pending = pendingAlwaysOnGroups {
@@ -1442,14 +1467,15 @@ extension DockController {
         return (fallbackScreen, fallbackID)
     }
 
-    func isPointInInteractiveRegion(_ point: CGPoint) -> Bool {
+    func isPointInInteractiveRegion(_ point: CGPoint, includeShrinkKeepAlive: Bool = true) -> Bool {
         guard isVisible, let stripRect = currentStripContentRect else { return false }
         let trayRect = (trayPanel?.isVisible == true) ? currentTrayContentRect : nil
         return DockLayoutGeometry.isPointInInteractiveRegion(
             point: point,
             stripRect: stripRect,
             trayRect: trayRect,
-            position: position
+            position: position,
+            keepAliveRect: includeShrinkKeepAlive ? stripShrinkKeepAliveRect : nil
         )
     }
 }

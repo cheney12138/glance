@@ -21,6 +21,7 @@ extension PanelController {
         // `updateStripClickGate` 的合成器闸解决,不需要动 z 序)
         previewPanel!.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue - 1)
         let hosting = ClickThroughHostingView(rootView: PreviewPanelView(controller: self, snapshotter: Snapshotter.shared))
+        hosting.debugRole = "托"
         hosting.pad = PanelMetrics.shadowPadPop
         hosting.padTop = 0
         hosting.activeContentSize = { [weak self] in self?.previewContentSize() }
@@ -259,14 +260,7 @@ extension PanelController {
         // ★ 顺带修一处笔误(2026-09-24):下面原来手算 `min(1, max(宽比, 高比))` ✗ ——
         //   "不放大"的口径是 **min**(CardSizing.size ✓);max 会把图预热到**超过卡片高**的尺寸
         //   ⇒ 渲染时键对不上 ⇒ 预热整批白算。直接调同一个函数,不再手抄公式 ✓。
-        if !LivePreviewPool.enabled {
-            let shots = groups.flatMap { $0.windows }.compactMap { w -> (wid: CGWindowID, source: NSImage, target: CGSize)? in
-                guard let img = Snapshotter.shared.cache[w.wid] else { return nil }
-                return (wid: w.wid, source: img,
-                        target: PanelMetrics.thumbSize(real: w.bounds.size, aspect: w.aspect))
-            }
-            CardImageCache.shared.prewarm(shots)
-        }
+        // 卡片底图按会话由 PanelController.prewarmCardImageCache() 统一后台预热，不再在每次 hover 时扫全环 ✓
         __mark("预热")
         if !entrySelected {
             // 后台预热当前选中窗的 AXUIElement（去重 + 60s 缓存），让后续 ⌘W 关窗与松手聚焦免做 kAXWindowsAttribute 扫描 ✓
@@ -293,7 +287,11 @@ extension PanelController {
                  box: PanelMetrics.thumbSize(real: $0.bounds.size, aspect: $0.aspect))
             }
             if items.isEmpty {
-                LivePreviewPool.shared.stopAll(reason: "环里没有窗口", owner: .panel)
+                // ★ 2026-12-16：横扫 0 窗应用（如访达）时不直接清空直播池，改为标记闲置交由 1s keepAlive 自然回收：
+                //   避免把 `handles` 清空后，下一格有窗应用误判为「整池全空」走 50ms 冷起流，在横扫中段撞出 9ms 主线程尖峰 ✓
+                if !initialSummon, postRevealReady, !windowsOnly {
+                    LivePreviewPool.shared.sync([], selected: nil, owner: .panel, scale: PanelScreen.scale)
+                }
             } else {
                 // 选中的那一扇按用户档位,其余 5fps(成本 = 1×档位 + (N-1)×5fps)
             let sel = currentGroup?.windows.indices.contains(winIndex) == true
@@ -305,9 +303,10 @@ extension PanelController {
             //   Q:为什么不在全局关掉?—— ⌘Tab 那一局时间长、看着像"活窗口",那边保留直播 ✓
             if windowsOnly {
                 LivePreviewPool.shared.stopAll(reason: "窗口局只用静帧", owner: .panel)
-            } else if !initialSummon {
-                // 开局首拍(initialSummon)跳过 SCStream 起流，待 35ms 微渐入完成后由 schedulePostRevealHeavyWork 统一拉起，
-                // 让首帧 100% 独享主线程与 WindowServer 合成带宽；局中换组(!initialSummon)照常即时切流 ✓
+            } else if !initialSummon, postRevealReady {
+                // 同步抬起面板租约闸门（防局中滑过无窗 App 或启动环触发 stopAll 后，切回有窗 App 直播流永久被静默丢弃），
+                // 且走默认防抖（immediate = false），保留 180ms 悬停驻留防抖 ✓
+                LivePreviewPool.shared.setAccepting(true, owner: .panel, gateDelay: 0)
                 LivePreviewPool.shared.sync(items, selected: sel, owner: .panel, scale: PanelScreen.scale)
             }
             }

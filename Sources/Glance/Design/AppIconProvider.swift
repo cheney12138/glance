@@ -17,7 +17,7 @@ enum IconProvider {
     struct Art {
         /// 256×256 物理像素高清图：专用于主环 / 程序坞大图标（36…120pt），杜绝挑中 64px 变糊
         let image: NSImage
-        /// 原始多分辨率 `.icns` 图标：专用于轨道/卡片 15pt 迷你芯片图标（命中系统原生 32px 手绘表示，避免大降采样过度锐化）
+        /// 64×64px（32×32pt @2x）后台固化位图：专用于轨道/卡片 15pt 迷你芯片图标（仍命中原生 32px 手绘 `.icns` 表示避免 256→30px 过锐化，同时彻底脱离 `NSISIconImageRep` 懒加载，保证主线程零 IconServices XPC）
         let smallImage: NSImage
         /// 画布 ÷ 画面(≥1)。外面乘进 scaleEffect,画面就正好铺满 78pt 格子
         let fill: CGFloat
@@ -61,6 +61,7 @@ enum IconProvider {
     /// **永不进缓存** —— 它只是"真图标在路上"的临时画面。
     private static let placeholder = Art(
         image: crispImage(from: NSWorkspace.shared.icon(for: .applicationBundle)),
+        smallImage: crispImage(from: NSWorkspace.shared.icon(for: .applicationBundle), pixels: 64),
         fill: 1
     )
 
@@ -85,10 +86,12 @@ enum IconProvider {
         ownLogoLock.unlock()
         guard let raw = NSImage(named: NSImage.Name("AboutLogo")) else { return nil }
         let framed = framedOwnIcon(from: raw, pixels: 256)
-        let art = Art(image: framed, smallImage: framed, fill: fillRatio(of: framed))
+        let smallFramed = framedOwnIcon(from: raw, pixels: 64)
+        let art = Art(image: framed, smallImage: smallFramed, fill: fillRatio(of: framed))
         ownLogoLock.lock()
         cachedOwnArt = art
         ownLogoLock.unlock()
+        IconTint.prewarm(image: framed, key: IconTint.key(bundleID: ownBundleID, pid: ownPID))
         return art
     }
 
@@ -178,8 +181,10 @@ enum IconProvider {
                 return
             }
             let crisp = crispImage(from: raw)
-            let art = Art(image: crisp, smallImage: raw, fill: fillRatio(of: crisp))
+            let small = crispImage(from: raw, pixels: 64)
+            let art = Art(image: crisp, smallImage: small, fill: fillRatio(of: crisp))
             let resolvedPID = pid ?? app?.processIdentifier
+            IconTint.prewarm(image: crisp, key: IconTint.key(bundleID: bundleID, pid: resolvedPID))
             DispatchQueue.main.async {
                 if let resolvedPID {
                     store(pid: resolvedPID, bundleID: bundleID, art: art)
@@ -238,7 +243,9 @@ enum IconProvider {
             // 查不到 / 刚拉起的进程还没有图标 ⇒ **不落缓存**(9-18 病例语义:占位绝不许固化),下次重试 ✓
             guard let img else { return }
             let crisp = crispImage(from: img)
-            let art = Art(image: crisp, smallImage: img, fill: fillRatio(of: crisp))
+            let small = crispImage(from: img, pixels: 64)
+            let art = Art(image: crisp, smallImage: small, fill: fillRatio(of: crisp))
+            IconTint.prewarm(image: crisp, key: IconTint.key(bundleID: app?.bundleIdentifier ?? bundleID, pid: pid))
             DispatchQueue.main.async {
                 store(pid: pid, bundleID: app?.bundleIdentifier ?? bundleID, art: art)
             }
@@ -267,7 +274,9 @@ enum IconProvider {
     /// 后台预热单枚图标(由启动保温在后台线程调用:计算 fillRatio 也在后台完成,回主线程仅落表)
     static func prewarm(pid: pid_t, bundleID: String?, image: NSImage) {
         let crisp = crispImage(from: image)
-        let a = Art(image: crisp, smallImage: image, fill: fillRatio(of: crisp))
+        let small = crispImage(from: image, pixels: 64)
+        let a = Art(image: crisp, smallImage: small, fill: fillRatio(of: crisp))
+        IconTint.prewarm(image: crisp, key: IconTint.key(bundleID: bundleID, pid: pid))
         DispatchQueue.main.async {
             // 二级缓存先落(它跟 pid 无关,谁先到都算数 ✓;已有真图标就不覆盖)
             if let bid = bundleID, !bid.isEmpty, bundleCache[bid] == nil { bundleCache[bid] = a }

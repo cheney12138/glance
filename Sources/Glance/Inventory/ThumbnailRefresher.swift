@@ -30,8 +30,6 @@ final class ThumbnailRefresher {
     private var observers: [NSObjectProtocol] = []
     /// 上一次的屏幕指纹(见 `screenSignature`)—— 用来筛掉 macOS 那些"勤快但没意义"的通知
     private var lastScreenSignature: String = ""
-    /// 同一个 App 的刷新节流(快速连续切换时别重复抓)
-    private var lastRefreshAt: [pid_t: CFAbsoluteTime] = [:]
     /// 上一次被激活的 App pid(= 在下一次激活发生时刚刚失焦的那个)。见 `handleActivation` 的失焦拍
     private var lastActivatedPID: pid_t?
     /// ★★ 破环冷却(2026-10-14 病例:三指被拖死 ✓):屏参数事件后到这个时刻之前**一律不拍**。
@@ -211,33 +209,13 @@ final class ThumbnailRefresher {
         // 失焦拍本来也拍不了几下 —— 账不能丢,不然下下局的"上一个 App"就认错了人。
         let deactivated = lastActivatedPID
         lastActivatedPID = pid
-        let now = CFAbsoluteTimeGetCurrent()
-        // ★ 面板**关着**时把"激活就拍"也压下去:每次切 App 都拍一次 = 每切一次就亮一次指示 ✗
-        //   (用户实报"还一直在共享";账见 `closedPanelSweepInterval` 那条)
-        //   面板开着时保持 1.0s 节流(那时指示本来就因为预览亮着,多拍无所谓)✓
-        // 面板关着 ⇒ **不拍**(见 `schedulePeriodicSweep` 那条:退出 Glance 指示就灭 ⇒ 是我们的抓拍)
-        guard PanelStageProbe.isVisible() else { return }
-        if let last = lastRefreshAt[pid], now - last < 1.0 { return }
-        lastRefreshAt[pid] = now
-
-        // 语境屏取"光标所在屏":刚切过去的那个 App 就在用户眼前,先拍它、且只拍它
-        guard let screen = CursorScreenAnchor.cursorScreen else { return }
-        Task.detached(priority: .utility) {
-            let groups = WindowEnumerator.rawGroups(on: screen)
-            if let group = groups.first(where: { $0.pid == pid }), !group.windows.isEmpty {
-                if isTraceEnabled {
-                    glog("[保温] \(group.appName) 激活 → 拍它 \(group.windows.count) 窗")
-                }
-                // 激活即重拍(force):刚切过去的那个 App 画面最可能刚变过(换了主题/文件/内容)
-                await Snapshotter.shared.precapture(group.windows, force: true)
-            }
-            // 失焦拍(maxAge 2s):刚切走的那个 App 补一张 —— 2s 内拍过的(快速来回切)不重复。
-            // 它不在这块屏上时(跨屏切换)枚举里找不到,交给开局 0.45s 补拍兜底
-            if let prev = deactivated, prev != pid,
-               let group = groups.first(where: { $0.pid == prev }), !group.windows.isEmpty {
-                await Snapshotter.shared.precapture(group.windows, maxAge: 2.0)
-            }
-        }
+        _ = deactivated
+        // ★★ 2026-12-15（病例：⌘Tab 面板内按 ⌘Q 退出应用后，系统自动回焦底层 App 触发 didActivate）：
+        //   · 面板关着时：本就为避免触发系统录屏共享指示而直接跳过；
+        //   · 面板在台上时：`Snapshotter.precapture` 已在入口拦截所有非冷窗，冷窗由 `开窗拍` 指纹轻扫与选中补拍兜底；
+        //     此处若再派 `WindowEnumerator.rawGroups` 会在 ⌘Q 后紧接着对回焦 App 发起 250ms 级 AX 枚举，
+        //     与 `refreshAfterAction` 争抢 AX 锁并冲击悬停帧率 ⇒ 只记 `lastActivatedPID`，不再做冗余枚举 ✓
+        return
     }
 
     // MARK: - 语境屏保温 sweep(T86)
@@ -286,6 +264,7 @@ final class ThumbnailRefresher {
                 return
             }
             let onStage = await MainActor.run(body: { PanelStageProbe.isVisible() })
+            if reason == "开窗拍" && !onStage { return }
             if onStage {
                 // 「关面板预拍」本为下一次开局备货；若延迟等待期间用户已重开面板，立即中止让路，
                 // 避免在首帧显影与交互期叠跑全屏枚举 + 19 窗截屏 ✓
@@ -347,6 +326,7 @@ final class ThumbnailRefresher {
                 if reason == "关面板预拍" { return }
                 await Snapshotter.shared.precapture(windows, onlyMissing: true)
             } else {
+                if reason == "开窗拍" { return }
                 await Snapshotter.shared.precapture(windows)
             }
             // ⚠️ 2026-10-14 撤销:曾在这里给"最前面那个 App"做 10s 轮询保鲜 ✗✗

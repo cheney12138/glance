@@ -157,16 +157,21 @@ public enum DockLayoutGeometry {
         }
     }
 
-    /// 判断点是否处于「条带 ∪ 托盘 ∪ 二者之间过渡桥」的保活区内（防止鼠标从条带滑向托盘途中误判离开）
+    /// 判断点是否处于「条带 ∪ 托盘 ∪ 二者之间过渡桥（可选叠加收缩过渡保活区）」的保活区内
+    /// （防止鼠标从条带滑向托盘途中，或点击环尾收纳切换后条带缩短离鼠，被误判离开而自动收起）
     public static func isPointInInteractiveRegion(
         point: CGPoint,
         stripRect: CGRect,
         trayRect: CGRect?,
         position: DockPosition,
+        keepAliveRect: CGRect? = nil,
         slop: CGFloat = 14
     ) -> Bool {
         let s = max(0, slop)
         if stripRect.insetBy(dx: -s, dy: -s).contains(point) {
+            return true
+        }
+        if let keepAliveRect, keepAliveRect.insetBy(dx: -s, dy: -s).contains(point) {
             return true
         }
         guard let tray = trayRect else {
@@ -177,6 +182,21 @@ public enum DockLayoutGeometry {
         }
         let bridge = transitionBridgeRect(stripRect: stripRect, trayRect: tray, position: position)
         return bridge.insetBy(dx: -s, dy: -s).contains(point)
+    }
+
+    /// 条带因切段（运行环 ↔ 未启动环）或列表缩短重居中后，若指针原本在旧条带交互区内、
+    /// 却被收缩后的新条带甩在外面，返回「旧条带 ∪ 新条带」构成的沿边过渡保活走廊；
+    /// 若指针已在新条带内，或原本就已在旧条带外，返回 `nil`（无需额外保活区）。
+    public static func shrinkKeepAliveRect(
+        previousStripRect: CGRect,
+        newStripRect: CGRect,
+        pointer: CGPoint,
+        slop: CGFloat = 14
+    ) -> CGRect? {
+        guard !newStripRect.contains(pointer) else { return nil }
+        let s = max(0, slop)
+        guard previousStripRect.insetBy(dx: -s, dy: -s).contains(pointer) else { return nil }
+        return previousStripRect.union(newStripRect)
     }
 
     /// 判断点是否落在「以 `anchor` 为顶点、以托盘面向条带那条边（两端各外扩 `edgeSlop`）为底边」的三角形内。

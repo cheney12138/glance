@@ -151,6 +151,7 @@ extension PanelController {
             if toLaunch, let t = target { launchIndex = t }
             return
         }
+        clearExitingRingSlots()
         ringFlipTarget = toLaunch
         if toLaunch, let t = target { launchIndex = t }    // 段内选中先记下(进段前不可见 ⇒ 无观感影响 ✓)
         ringFlipToken += 1

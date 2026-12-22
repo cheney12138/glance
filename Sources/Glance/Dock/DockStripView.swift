@@ -5,7 +5,6 @@ import SwiftUI
 /// Dock 条带主视图（支持 `bottom` 横向与 `left` / `right` 纵向自适应布局）。
 struct DockStripView: View {
     @ObservedObject var controller: DockController
-    @AppStorage(Keys.panelSheen) private var glow = KeyDefaults.sheen
 
     private var m: DockMetrics { controller.metrics }
     private var isVertical: Bool { controller.position.isVertical }
@@ -45,9 +44,16 @@ struct DockStripView: View {
 
     @ViewBuilder
     private var stripContent: some View {
+        let reducedMotion = MotionPolicy.reduced
         if isVertical {
             VStack(spacing: 0) {
                 itemsStrip
+                    .frame(maxHeight: .infinity, alignment: .center)
+                    .modifier(DockSegmentFlipEffect(
+                        angle: controller.segmentFlipAngle,
+                        isVertical: true,
+                        reduced: reducedMotion
+                    ))
                 if controller.showsTailToggleButton {
                     tailToggleSection
                 }
@@ -57,6 +63,12 @@ struct DockStripView: View {
         } else {
             HStack(spacing: 0) {
                 itemsStrip
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .modifier(DockSegmentFlipEffect(
+                        angle: controller.segmentFlipAngle,
+                        isVertical: false,
+                        reduced: reducedMotion
+                    ))
                 if controller.showsTailToggleButton {
                     tailToggleSection
                 }
@@ -99,7 +111,6 @@ struct DockStripView: View {
                     position: controller.position,
                     metrics: m,
                     selected: !slot.isExiting && controller.hoveredAppPID == slot.pid,
-                    glow: glow,
                     // ★★ 2026-11-25 根因 C:后台图标落账的"令牌"。
                     //   本格子是纯值参数子视图 ⇒ 不递这个会变的值,SwiftUI 就会跳过 `body`,
                     //   真 logo 落了账也画不上屏,只能等 hover / 重开程序坞才变出来 ✗
@@ -143,8 +154,7 @@ struct DockStripView: View {
                     app: app,
                     position: controller.position,
                     metrics: m,
-                    hovered: controller.hoveredLaunchIndex == index,
-                    glow: glow
+                    hovered: controller.hoveredLaunchIndex == index
                 )
                 .frame(
                     width: isVertical ? m.icon : m.pitch,
@@ -231,7 +241,7 @@ struct DockStripView: View {
 
     @ViewBuilder
     private var tailToggleSection: some View {
-        let hint = controller.showingLaunchSegment ? "返回正在运行的应用" : "查看未启动的常用应用"
+        let hint = controller.segmentFlipTarget ? "返回正在运行的应用" : "查看未启动的常用应用"
 
         let divider = Rectangle()
             .fill(PanelColors.entrySeparator)
@@ -243,7 +253,7 @@ struct DockStripView: View {
         let button = Button(action: { controller.toggleLaunchSegment() }) {
             DockLauncherFolderTile(
                 size: m.toggleButtonSize,
-                showingLaunchSegment: controller.showingLaunchSegment,
+                showingLaunchSegment: controller.segmentFlipTarget,
                 hovered: controller.hoveredTailToggle,
                 previewApps: Array(controller.launchables.prefix(4))
             )
@@ -318,7 +328,6 @@ private struct DockRunningIconCell: View {
     let position: DockPosition
     let metrics: DockMetrics
     let selected: Bool
-    let glow: Bool
     /// **图标版本号**(2026-11-25 根因 C):本身不被读,只用来保证"后台图标落账"以后
     /// 这个纯值参数子视图真的重算一次 `body`(否则会死死卡着占位白纸 ✓)
     let iconRevision: Int
@@ -339,7 +348,9 @@ private struct DockRunningIconCell: View {
         let isLaunching = (attention?.kind == .launching)
         let hasAttentionHold = (attention?.kind == .attention)
         let isAnimatingAttention = isLaunching || (attention?.kind == .attention && attention?.phase == .pulsing)
-        let tintNS = IconTint.color(for: art.image, key: "dock:\(group.bundleID ?? String(group.pid))")
+        let tintNS: NSColor? = (isAnimatingAttention || hasAttentionHold)
+            ? IconTint.color(for: art.image, key: IconTint.key(bundleID: group.bundleID, pid: group.pid))
+            : nil
         let attentionColor = Color(nsColor: tintNS ?? NSColor(srgbRed: 0.50, green: 0.80, blue: 1.0, alpha: 1))
 
         if isAnimatingAttention {
@@ -438,8 +449,7 @@ private struct DockRunningIconCell: View {
                     }
                 }
             }
-            .saturation(glow ? (selected ? 1.12 : 0.94) : 1)
-            .brightness(glow ? (selected ? 0.04 : -0.02) : 0)
+            // 与主面板一致：不在正常图标本体叠加选中提亮/未选压暗滤镜，保持原生清晰色彩与丝滑上浮
             .scaleEffect(x: scaleX, y: scaleY)
             .offset(x: liftX, y: liftY)
             .elevation(.icon, active: selected)
@@ -579,7 +589,6 @@ private struct DockLaunchIconCell: View {
     let position: DockPosition
     let metrics: DockMetrics
     let hovered: Bool
-    let glow: Bool
 
     var body: some View {
         let liftX: CGFloat = hovered
@@ -596,8 +605,8 @@ private struct DockLaunchIconCell: View {
             .aspectRatio(contentMode: .fit)
             .frame(width: drawSide, height: drawSide)
             .frame(width: metrics.icon, height: metrics.icon)
-            .saturation(hovered ? (glow ? 1.12 : 1.0) : 0.38)
-            .brightness(hovered ? (glow ? 0.04 : 0) : -0.07)
+            .saturation(hovered ? 1.0 : 0.38)
+            .brightness(hovered ? 0 : -0.07)
             .scaleEffect(hovered ? metrics.iconScale : 1)
             .offset(x: liftX, y: liftY)
             .elevation(.icon, active: hovered)
@@ -700,59 +709,100 @@ private struct DockLauncherFolderTile: View {
                     y: 2
                 )
 
-            if showingLaunchSegment {
+            ZStack {
+                folderGlyph(pad: pad, cellGap: cellGap, miniSize: miniSize, miniCorner: miniCorner)
+                    .opacity(showingLaunchSegment ? 0 : 1)
+                    .scaleEffect(showingLaunchSegment ? 0.78 : 1.0)
+
                 Image(systemName: "arrow.uturn.backward")
                     .font(.system(size: max(size * 0.36, 13), weight: .semibold))
                     .foregroundStyle(hovered ? PanelColors.dockFolderGlyphHover : PanelColors.dockFolderGlyph)
-            } else if previewApps.isEmpty {
-                // 极简四点阵列兜底
-                let dot = max(size * 0.14, 5)
-                VStack(spacing: cellGap * 1.4) {
-                    HStack(spacing: cellGap * 1.4) {
-                        Circle().fill(Color.primary.opacity(0.32)).frame(width: dot, height: dot)
-                        Circle().fill(Color.primary.opacity(0.32)).frame(width: dot, height: dot)
-                    }
-                    HStack(spacing: cellGap * 1.4) {
-                        Circle().fill(Color.primary.opacity(0.32)).frame(width: dot, height: dot)
-                        Circle().fill(Color.primary.opacity(0.32)).frame(width: dot, height: dot)
-                    }
-                }
-            } else {
-                // 2×2 真实未启动 App 迷你图标预览（类似 macOS 文件夹 / App 资源库）
-                VStack(spacing: cellGap) {
-                    ForEach(0..<2, id: \.self) { row in
-                        HStack(spacing: cellGap) {
-                            ForEach(0..<2, id: \.self) { col in
-                                let idx = row * 2 + col
-                                if idx < previewApps.count {
-                                    let app = previewApps[idx]
-                                    Image(nsImage: app.icon)
-                                        .renderingMode(.original)
-                                        .resizable()
-                                        .interpolation(.high)
-                                        .aspectRatio(contentMode: .fit)
-                                        .frame(width: miniSize * app.fill, height: miniSize * app.fill)
-                                        .frame(width: miniSize, height: miniSize)
-                                        .clipShape(RoundedRectangle(cornerRadius: miniCorner, style: .continuous))
-                                        // 统一未启动环休眠语义（降饱和 0.38、微压暗 -0.07），悬停入口时柔和唤醒回满彩
-                                        .saturation(hovered ? 1.0 : 0.38)
-                                        .brightness(hovered ? 0 : -0.07)
-                                        .shadow(color: .black.opacity(0.10), radius: 1, y: 0.5)
-                                } else {
-                                    Color.clear
-                                        .frame(width: miniSize, height: miniSize)
-                                }
-                            }
-                        }
-                    }
-                }
-                .padding(pad)
+                    .opacity(showingLaunchSegment ? 1 : 0)
+                    .scaleEffect(showingLaunchSegment ? 1.0 : 0.78)
             }
+            .animation(MotionPolicy.animation(.easeInOut(duration: 0.20)), value: showingLaunchSegment)
         }
         .frame(width: size, height: size)
         .scaleEffect(hovered ? 1.07 : 1.0)
         .animation(MotionPolicy.animation(PanelMotion.select), value: hovered)
         .contentShape(shape)
+    }
+
+    @ViewBuilder
+    private func folderGlyph(pad: CGFloat, cellGap: CGFloat, miniSize: CGFloat, miniCorner: CGFloat) -> some View {
+        if previewApps.isEmpty {
+            // 极简四点阵列兜底
+            let dot = max(size * 0.14, 5)
+            VStack(spacing: cellGap * 1.4) {
+                HStack(spacing: cellGap * 1.4) {
+                    Circle().fill(Color.primary.opacity(0.32)).frame(width: dot, height: dot)
+                    Circle().fill(Color.primary.opacity(0.32)).frame(width: dot, height: dot)
+                }
+                HStack(spacing: cellGap * 1.4) {
+                    Circle().fill(Color.primary.opacity(0.32)).frame(width: dot, height: dot)
+                    Circle().fill(Color.primary.opacity(0.32)).frame(width: dot, height: dot)
+                }
+            }
+        } else {
+            // 2×2 真实未启动 App 迷你图标预览（类似 macOS 文件夹 / App 资源库）
+            VStack(spacing: cellGap) {
+                ForEach(0..<2, id: \.self) { row in
+                    HStack(spacing: cellGap) {
+                        ForEach(0..<2, id: \.self) { col in
+                            let idx = row * 2 + col
+                            if idx < previewApps.count {
+                                let app = previewApps[idx]
+                                Image(nsImage: app.icon)
+                                    .renderingMode(.original)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: miniSize * app.fill, height: miniSize * app.fill)
+                                    .frame(width: miniSize, height: miniSize)
+                                    .clipShape(RoundedRectangle(cornerRadius: miniCorner, style: .continuous))
+                                    // 统一未启动环休眠语义（降饱和 0.38、微压暗 -0.07），悬停入口时柔和唤醒回满彩
+                                    .saturation(hovered ? 1.0 : 0.38)
+                                    .brightness(hovered ? 0 : -0.07)
+                                    .shadow(color: .black.opacity(0.10), radius: 1, y: 0.5)
+                            } else {
+                                Color.clear
+                                    .frame(width: miniSize, height: miniSize)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(pad)
+        }
+    }
+}
+
+/// 段切换内容的 3D 翻牌效果（只转内容、绝不转玻璃壳，避免 macOS 26 `.glassEffect` 材质丢失；
+/// 降级模式仅淡出淡入，不触发 3D 旋转）。
+private struct DockSegmentFlipEffect: ViewModifier {
+    let angle: Double
+    let isVertical: Bool
+    let reduced: Bool
+
+    private var progress: Double {
+        min(abs(angle) / PanelMetrics.ringFlipLimit, 1)
+    }
+
+    func body(content: Content) -> some View {
+        if reduced {
+            content
+                .opacity(1 - progress)
+        } else {
+            content
+                .rotation3DEffect(
+                    .degrees(angle),
+                    axis: isVertical ? (x: 0, y: 1, z: 0) : (x: 1, y: 0, z: 0),
+                    anchor: .center,
+                    perspective: 0.35
+                )
+                .scaleEffect(1 - 0.04 * progress)
+                .opacity(1 - progress)
+        }
     }
 }
 

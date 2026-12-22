@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import Accelerate
 import GlanceCore
 
 /// 面板的度量、色板与阴影阶梯 —— **全系统规格的唯一来源**(`PanelController` 的定位数学与视图同源)。
@@ -937,266 +936,484 @@ extension View {
                       y: active ? s.y : 0)
     }
 
-    /// 预览卡尺寸形变动效（纯 GPU `CALayer.transform` 弹簧 + 内部画面形变期柔焦，静止零开销）。
+    /// 预览卡光学交叉淡化 + 景深呼吸过渡（Scheme A: Optical Crossfade + Depth Breath）。
     ///
-    /// 病例（2026-12-04 用户实报 Sublime 两扇不同尺寸窗口切换生硬闪现，并建议形变期间加模糊、结束后显清）：
-    /// - 在同一预览卡槽位切换不同宽高比窗口（Cmd+Tab 面板 / 侧边或底部程序坞通用）时，
-    ///   第 0 帧先以 `oldBox / newBox` 缩放对齐上一扇窗的轮廓，同时将**内部画面**置为柔焦模糊（外轮廓圆角与阴影保持锐利），
-    ///   遮蔽非等比缩放期文字拉伸的生硬感；
-    /// - 下一拍交由局部 `.animation(morphAnim, value:)` 驱动 CoreAnimation GPU 弹簧形变至 `(1, 1)`
-    ///   （不受上层 `.transaction { $0.animation = nil }` 吞掉 ✓）；
-    /// - 形变期间改用 `CardMorphSoftFocus`（`vImage` ~0.15ms 预柔焦微缩图）在 `.overlay` 上做纯 GPU
-    ///   `opacity: 1 → 0` 对焦淡出，彻底去掉实时 `.blur()` 与 `if/else` 子树重建，全过程稳锁 60/120fps ✓
-    /// - 同尺寸或微小差值（<10pt）窗口不触发，新会话（`sessionToken` 变更）自动复位 ✓
-    func cardSizeMorph(
+    /// - 从容切窗（间隔 ≥150ms）：新卡 `easeOutQuad` 迅速显影、旧卡 `easeInQuad` 前半段保实再溶出，
+    ///   全程叠加总不透明度 ≥94%，彻底消除中段透底闪屏与非等比拉伸/模糊；
+    /// - 快速连扫（间隔 <150ms）：自动切回 100% 实卡直跟，绝不反复把新卡压回 0 引发频闪；
+    /// - 协调器不含 `@Published` 属性，过渡期间零多余 SwiftUI 重绘。
+    func cardOpticalSwap(
         box: CGSize,
         wid: CGWindowID,
         sessionToken: Int,
-        anchor: UnitPoint = .bottom,
-        blurState: Binding<CardMorphBlurState>? = nil,
-        sourceImage: (() -> CGImage?)? = nil
+        cornerRadius: CGFloat,
+        anchor: UnitPoint = .center,
+        isHidden: Bool = false,
+        isMinimized: Bool = false,
+        allowGhost: Bool = true,
+        shadowLevel: PanelElevation = .thumbLift,
+        imageForWindow: @escaping (CGWindowID, CGSize) -> CGImage?
     ) -> some View {
         modifier(
-            CardSizeMorphModifier(
+            CardOpticalSwapModifier(
                 box: box,
                 wid: wid,
                 sessionToken: sessionToken,
+                cornerRadius: cornerRadius,
                 anchor: anchor,
-                blurState: blurState,
-                sourceImage: sourceImage
+                isHidden: isHidden,
+                isMinimized: isMinimized,
+                allowGhost: allowGhost,
+                shadowLevel: shadowLevel,
+                imageForWindow: imageForWindow
             )
         )
     }
+}
 
-    /// 挂在预览卡**内部画面层**（`.frame(...).clipped()` 之内）的形变期纯 GPU 柔焦对焦层。
-    ///
-    /// ★★ 2026-12-11 二次根治（彻底消灭形变模糊期 33–47ms 掉帧）：
-    ///   1. 禁止使用 SwiftUI `.blur(radius:)`：它在逐帧 `scaleEffect` 弹簧期间会强迫 CoreAnimation
-    ///      每帧重跑一次全分辨率（`1072×584`）离屏高斯模糊 Pass，掉至 ~22fps；
-    ///   2. 禁止用 `if state.isActive { self.blur(...) } else { self }` 切结构分支：起止各撕裂重建一次卡片子树；
-    ///   3. 改为在稳定不变的 `self` 上叠一枚 `vImage` 预柔焦覆盖层（~0.15ms 生成，同源缓存 <0.001ms），
-    ///      仅对覆盖层做纯 GPU `.opacity(1 → 0)` 对焦淡出；静止态 `veilImage == nil` 零额外纹理与 Pass ✓
-    func cardMorphBlur(_ state: CardMorphBlurState, box: CGSize) -> some View {
-        self.overlay {
-            if let veil = state.veilImage {
-                Image(decorative: veil, scale: 1)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFill()
-                    .frame(width: box.width + 6, height: box.height + 6)
-                    .clipped()
-                    .opacity(state.opacity)
-                    .animation(
-                        state.animated
-                            ? MotionPolicy.animation(.easeOut(duration: 0.13), reduced: 0.08)
-                            : nil,
-                        value: state.opacity
-                    )
-                    .allowsHitTesting(false)
-            }
-        }
+private final class CardOpticalCoordinator: ObservableObject {
+    var policy = CardOpticalSwapPolicy()
+    var lastSessionToken: Int? = nil
+    weak var hostView: CardOpticalGhostHostView?
+
+    func updateCurrentBoxIfIdle(wid: CGWindowID, box: CGSize) {
+        policy.updateCurrentBoxIfMatching(wid: wid, box: box)
+    }
+
+    func stageGhost(
+        image: CGImage?,
+        box: CGSize,
+        hostBox: CGSize,
+        cornerRadius: CGFloat,
+        anchor: UnitPoint,
+        shadowLevel: PanelElevation,
+        startOpacity: Double,
+        startScale: CGFloat
+    ) {
+        hostView?.stageGhost(
+            image: image,
+            box: box,
+            hostBox: hostBox,
+            cornerRadius: cornerRadius,
+            anchor: anchor,
+            shadowLevel: shadowLevel,
+            startOpacity: startOpacity,
+            startScale: startScale
+        )
+    }
+
+    func startStagedGhostAnimation(duration: Double, endScale: CGFloat) {
+        hostView?.startStagedGhostAnimation(duration: duration, endScale: endScale)
+    }
+
+    func clearAllGhosts() {
+        hostView?.clearAllGhosts()
     }
 }
 
-/// 预览卡形变期间的内部画面柔焦覆盖态：外层 `CardSizeMorphModifier` 驱动，内层 `.cardMorphBlur` 消费。
-struct CardMorphBlurState: Equatable {
-    var veilImage: CGImage? = nil
-    var opacity: Double = 0
-    var animated: Bool = false
-
-    static func == (lhs: CardMorphBlurState, rhs: CardMorphBlurState) -> Bool {
-        lhs.veilImage.map(ObjectIdentifier.init) == rhs.veilImage.map(ObjectIdentifier.init)
-            && lhs.opacity == rhs.opacity
-            && lhs.animated == rhs.animated
-    }
-}
-
-/// 极轻量形变柔焦图生成器（`~112–140px` 缩略 + 2-pass NEON `vImageBoxConvolve_ARGB8888`）：
-/// - 同步耗时约 `0.12–0.15ms`（比 CoreAnimation 逐帧离屏 `.blur` 快数百倍），第 0 帧即就绪不闪清晰帧；
-/// - 统一 sRGB 色彩空间，纯 GPU 透明度淡出对焦时零色偏；
-/// - 16 槽同源 LRU 缓存，在两扇不同尺寸窗口间反复切卡时 `<0.001ms` 命中。
-enum CardMorphSoftFocus {
-    private struct CacheKey: Hashable {
-        let imageID: ObjectIdentifier
-        let maxSide: Int
-    }
-
-    @MainActor private static var cache: [CacheKey: CGImage] = [:]
-    @MainActor private static var order: [CacheKey] = []
-    private static let capacity = 16
-
-    @MainActor
-    static func make(from source: CGImage, distortion: CGFloat) -> CGImage? {
-        // 轻形变给更轻柔焦（140px + 2-pass 3×3 ≈ 2.4pt）；大形变略加深（112px ≈ 3.1pt）
-        let maxSideInt = distortion >= 0.22 ? 112 : 140
-        let key = CacheKey(imageID: ObjectIdentifier(source), maxSide: maxSideInt)
-        if let hit = cache[key] { return hit }
-
-        let srcW = max(1, source.width)
-        let srcH = max(1, source.height)
-        let scale = min(CGFloat(maxSideInt) / CGFloat(max(srcW, srcH)), 1.0)
-        let w = max(16, Int((CGFloat(srcW) * scale).rounded()))
-        let h = max(16, Int((CGFloat(srcH) * scale).rounded()))
-        let bytesPerRow = w * 4
-        let totalBytes = bytesPerRow * h
-
-        var bufA = [UInt8](repeating: 0, count: totalBytes)
-        var bufB = [UInt8](repeating: 0, count: totalBytes)
-        guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-
-        let result: CGImage? = bufA.withUnsafeMutableBytes { rawA in
-            guard let baseA = rawA.baseAddress,
-                  let ctx = CGContext(
-                      data: baseA,
-                      width: w,
-                      height: h,
-                      bitsPerComponent: 8,
-                      bytesPerRow: bytesPerRow,
-                      space: cs,
-                      bitmapInfo: bitmapInfo
-                  ) else { return nil }
-
-            ctx.interpolationQuality = .low
-            ctx.draw(source, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-            bufB.withUnsafeMutableBytes { rawB in
-                guard let baseB = rawB.baseAddress else { return }
-                var vA = vImage_Buffer(data: baseA, height: vImagePixelCount(h),
-                                       width: vImagePixelCount(w), rowBytes: bytesPerRow)
-                var vB = vImage_Buffer(data: baseB, height: vImagePixelCount(h),
-                                       width: vImagePixelCount(w), rowBytes: bytesPerRow)
-                let flags = vImage_Flags(kvImageEdgeExtend)
-                let kernel: UInt32 = 3
-                vImageBoxConvolve_ARGB8888(&vA, &vB, nil, 0, 0, kernel, kernel, nil, flags)
-                vImageBoxConvolve_ARGB8888(&vB, &vA, nil, 0, 0, kernel, kernel, nil, flags)
-            }
-            return ctx.makeImage()
-        }
-
-        if let result {
-            cache[key] = result
-            order.append(key)
-            if order.count > capacity {
-                let evicted = order.removeFirst()
-                cache.removeValue(forKey: evicted)
-            }
-        }
-        return result
-    }
-}
-
-private struct CardSizeMorphModifier: ViewModifier {
+private struct CardOpticalSwapModifier: ViewModifier {
     let box: CGSize
     let wid: CGWindowID
     let sessionToken: Int
+    let cornerRadius: CGFloat
     let anchor: UnitPoint
-    let blurState: Binding<CardMorphBlurState>?
-    let sourceImage: (() -> CGImage?)?
+    let isHidden: Bool
+    let isMinimized: Bool
+    let allowGhost: Bool
+    let shadowLevel: PanelElevation
+    let imageForWindow: (CGWindowID, CGSize) -> CGImage?
 
-    @State private var lastBox: CGSize = .zero
-    @State private var lastWID: CGWindowID = 0
-    @State private var morphSX: CGFloat = 1
-    @State private var morphSY: CGFloat = 1
-    @State private var morphAnim: Animation? = nil
-    @State private var morphToken: Int = 0
-
-    private static let minRatio: CGFloat = 0.58
-    private static let maxRatio: CGFloat = 1.72
-    /// 仅对肉眼可见的尺寸差异（≥10pt）触发形变与柔焦，避免 4–6pt 微调也打断流畅度。
-    private static let minDeltaPt: CGFloat = 10.0
-    /// 弹簧 `response: 0.22, dampingFraction: 0.88` 在 95ms 已完成主体轮廓形变，
-    /// 此时无缝衔接到 0.13s 纯 GPU 对焦淡出，整体读成一条连续动作而非两段割裂停顿。
-    private static let blurClearDelay: TimeInterval = 0.095
+    @StateObject private var coordinator = CardOpticalCoordinator()
+    @State private var inOpacity: Double = 1
+    @State private var inScale: CGFloat = 1
+    @State private var inOpacityAnim: Animation? = nil
+    @State private var inScaleAnim: Animation? = nil
+    @State private var swapToken: Int = 0
 
     func body(content: Content) -> some View {
         content
-            .scaleEffect(x: morphSX, y: morphSY, anchor: anchor)
-            .animation(morphAnim, value: morphSX)
-            .animation(morphAnim, value: morphSY)
-            .onAppear {
-                resetInstant()
+            .scaleEffect(inScale, anchor: .center)
+            .animation(inScaleAnim, value: inScale)
+            .opacity(inOpacity)
+            .animation(inOpacityAnim, value: inOpacity)
+            .background(alignment: .center) {
+                if allowGhost {
+                    CardOpticalGhostView(coordinator: coordinator)
+                        .allowsHitTesting(false)
+                }
             }
-            .onChange(of: sessionToken) { _, _ in
-                resetInstant()
-            }
-            .onChange(of: wid) { _, _ in
-                triggerMorphIfSizeChanged()
-            }
-            .onChange(of: box) { _, _ in
-                triggerMorphIfSizeChanged()
-            }
+            .onAppear { resetSession() }
+            .onDisappear { clearAll() }
+            .onChange(of: sessionToken) { _, _ in resetSession() }
+            .onChange(of: isHidden) { _, hidden in handleHiddenChange(hidden) }
+            .onChange(of: wid) { _, _ in handleWindowChange() }
+            .onChange(of: box) { _, newBox in coordinator.updateCurrentBoxIfIdle(wid: wid, box: newBox) }
     }
 
-    private func resetInstant() {
-        morphToken &+= 1
-        lastBox = box
-        lastWID = wid
-        morphAnim = nil
-        morphSX = 1
-        morphSY = 1
-        blurState?.wrappedValue = CardMorphBlurState()
+    private func resetSession() {
+        swapToken &+= 1
+        coordinator.lastSessionToken = sessionToken
+        if inOpacityAnim != nil { inOpacityAnim = nil }
+        if inScaleAnim != nil { inScaleAnim = nil }
+        if inOpacity != 1 { inOpacity = 1 }
+        if inScale != 1 { inScale = 1 }
+        coordinator.clearAllGhosts()
+        coordinator.policy.resetSession(
+            wid: wid,
+            box: box,
+            isHidden: isHidden,
+            isMinimized: isMinimized
+        )
     }
 
-    private func triggerMorphIfSizeChanged() {
-        guard box.width > 1, box.height > 1 else { return }
-        guard lastBox.width > 1, lastBox.height > 1 else {
-            lastBox = box
-            lastWID = wid
+    private func clearAll() {
+        swapToken &+= 1
+        coordinator.lastSessionToken = nil
+        if inOpacityAnim != nil { inOpacityAnim = nil }
+        if inScaleAnim != nil { inScaleAnim = nil }
+        if inOpacity != 1 { inOpacity = 1 }
+        if inScale != 1 { inScale = 1 }
+        coordinator.clearAllGhosts()
+        coordinator.policy.resetSession(wid: 0, box: .zero, isHidden: true, isMinimized: false)
+    }
+
+    private func handleHiddenChange(_ hidden: Bool) {
+        if coordinator.lastSessionToken != sessionToken {
+            resetSession()
             return
         }
-        let dw = abs(lastBox.width - box.width)
-        let dh = abs(lastBox.height - box.height)
-        guard dw >= Self.minDeltaPt || dh >= Self.minDeltaPt else {
-            lastBox = box
-            lastWID = wid
+        let action = coordinator.policy.onHiddenChanged(
+            hidden,
+            wid: wid,
+            box: box,
+            isMinimized: isMinimized,
+            now: CFAbsoluteTimeGetCurrent()
+        )
+        if hidden {
+            snapSolidAndClearGhosts()
             return
         }
-
-        let startSX = min(max(lastBox.width / box.width, Self.minRatio), Self.maxRatio)
-        let startSY = min(max(lastBox.height / box.height, Self.minRatio), Self.maxRatio)
-        lastBox = box
-        lastWID = wid
-        morphToken &+= 1
-        let token = morphToken
-
-        let distortion = max(abs(startSX - 1), abs(startSY - 1))
-        let veil: CGImage? = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            ? nil
-            : sourceImage?().flatMap { CardMorphSoftFocus.make(from: $0, distortion: distortion) }
-
-        // 第 0 帧禁动画落到旧窗口轮廓，并同步叠上极轻量柔焦层（零离屏 .blur Pass、零子树重建）
-        morphAnim = nil
-        morphSX = startSX
-        morphSY = startSY
-        if let veil {
-            blurState?.wrappedValue = CardMorphBlurState(veilImage: veil, opacity: 1, animated: false)
-        } else {
-            blurState?.wrappedValue = CardMorphBlurState()
+        switch action {
+        case .none:
+            return
+        case .instantCut:
+            snapSolidAndClearGhosts()
+        case .incomingOnly:
+            stageAndLaunch(outgoing: nil)
+        case .crossfade(let outgoing):
+            stageAndLaunch(outgoing: outgoing)
         }
+    }
 
-        // 12ms 让第 0 帧稳妥提交至 WindowServer（防 60Hz 下合并成无形变），随后启动纯 GPU 弹簧形变至 (1, 1)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
-            guard token == morphToken else { return }
-            morphAnim = MotionPolicy.animation(
-                .spring(response: 0.22, dampingFraction: 0.88),
-                reduced: 0.13
+    private func handleWindowChange() {
+        if coordinator.lastSessionToken != sessionToken {
+            resetSession()
+            return
+        }
+        let action = coordinator.policy.onWindowChange(
+            wid: wid,
+            box: box,
+            isHidden: isHidden,
+            isMinimized: isMinimized,
+            allowGhost: allowGhost,
+            now: CFAbsoluteTimeGetCurrent()
+        )
+        switch action {
+        case .none:
+            return
+        case .instantCut:
+            snapSolidAndClearGhosts()
+        case .incomingOnly:
+            stageAndLaunch(outgoing: nil)
+        case .crossfade(let outgoing):
+            stageAndLaunch(outgoing: outgoing)
+        }
+    }
+
+    private func snapSolidAndClearGhosts() {
+        swapToken &+= 1
+        if inOpacityAnim != nil { inOpacityAnim = nil }
+        if inScaleAnim != nil { inScaleAnim = nil }
+        if inOpacity != 1 { inOpacity = 1 }
+        if inScale != 1 { inScale = 1 }
+        coordinator.clearAllGhosts()
+    }
+
+    private func stageAndLaunch(outgoing: CardOpticalSwapPolicy.OutgoingSnapshot?) {
+        let reduced = MotionPolicy.reduced
+        let inStartScale: CGFloat = reduced ? 1.0 : CardOpticalSwapPolicy.depthScale
+        let outEndScale: CGFloat = reduced ? 1.0 : CardOpticalSwapPolicy.outgoingEndScale
+        let inDur: Double = reduced
+            ? CardOpticalSwapPolicy.reducedDuration
+            : CardOpticalSwapPolicy.incomingDuration
+        let outDur: Double = reduced
+            ? CardOpticalSwapPolicy.reducedDuration
+            : CardOpticalSwapPolicy.outgoingDuration
+
+        if let out = outgoing {
+            let cg: CGImage? = out.isMinimized ? nil : imageForWindow(out.wid, out.box)
+            // 无旧图缓存且非最小化窗：跳过叠化，避免先闪出一帧纯色空底块
+            if cg == nil && !out.isMinimized {
+                coordinator.policy.markAnimationLaunched()
+                snapSolidAndClearGhosts()
+                return
+            }
+            coordinator.stageGhost(
+                image: cg,
+                box: out.box,
+                hostBox: box,
+                cornerRadius: cornerRadius,
+                anchor: anchor,
+                shadowLevel: shadowLevel,
+                startOpacity: out.startOpacity,
+                startScale: reduced ? 1.0 : out.startScale
             )
-            morphSX = 1
-            morphSY = 1
+        } else {
+            coordinator.clearAllGhosts()
         }
 
-        // 形变主体将落位时，纯 GPU opacity 顺滑对焦至清晰；淡出完成后释放柔焦层引用
-        if let veil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.blurClearDelay) {
-                guard token == morphToken else { return }
-                blurState?.wrappedValue = CardMorphBlurState(veilImage: veil, opacity: 0, animated: true)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.blurClearDelay + 0.16) {
-                guard token == morphToken else { return }
-                blurState?.wrappedValue = CardMorphBlurState()
+        swapToken &+= 1
+        let token = swapToken
+        inOpacityAnim = nil
+        inScaleAnim = nil
+        inOpacity = 0
+        inScale = inStartScale
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + CardOpticalSwapPolicy.frame0StageDelay) {
+            guard token == swapToken, !isHidden else { return }
+            coordinator.policy.markAnimationLaunched()
+            coordinator.startStagedGhostAnimation(duration: outDur, endScale: outEndScale)
+            // 新卡 easeOutQuad 迅速铺实，与旧卡 easeInQuad 互补，全程叠加不透明度 >= 94%
+            inOpacityAnim = MotionPolicy.animation(
+                .timingCurve(0.25, 0.46, 0.45, 0.94, duration: inDur),
+                reduced: CardOpticalSwapPolicy.reducedDuration
+            )
+            inScaleAnim = MotionPolicy.animation(
+                .timingCurve(0.22, 0.61, 0.36, 1.0, duration: inDur),
+                reduced: CardOpticalSwapPolicy.reducedDuration
+            )
+            inOpacity = 1
+            inScale = 1
+        }
+    }
+}
+
+private struct CardOpticalGhostView: NSViewRepresentable {
+    let coordinator: CardOpticalCoordinator
+
+    func makeNSView(context: Context) -> CardOpticalGhostHostView {
+        let view = CardOpticalGhostHostView()
+        coordinator.hostView = view
+        return view
+    }
+
+    func updateNSView(_ nsView: CardOpticalGhostHostView, context: Context) {
+        coordinator.hostView = nsView
+    }
+}
+
+private final class CardOpticalGhostHostView: NSView {
+    private struct GhostEntry {
+        let layer: CALayer
+        let anchor: UnitPoint
+    }
+
+    private var stagedGhost: GhostEntry?
+    private var stagedStartOpacity: Float = 1
+    private var stagedStartScale: CGFloat = 1
+    private var activeGhosts: [GhostEntry] = []
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        // 正式 layer-hosting NSView（先挂 layer 再开 wantsLayer），避免 AppKit 重置子图层树
+        let root = CALayer()
+        root.masksToBounds = false
+        layer = root
+        wantsLayer = true
+        clipsToBounds = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        layer?.masksToBounds = false
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let staged = stagedGhost {
+            reposition(staged, in: bounds.size)
+        }
+        for entry in activeGhosts {
+            reposition(entry, in: bounds.size)
+        }
+        CATransaction.commit()
+    }
+
+    private func reposition(_ entry: GhostEntry, in hostSize: CGSize) {
+        let cx = hostSize.width / 2
+        let cy = (entry.anchor == .bottom) ? (entry.layer.bounds.height / 2) : (hostSize.height / 2)
+        entry.layer.position = CGPoint(x: cx, y: cy)
+    }
+
+    func stageGhost(
+        image: CGImage?,
+        box: CGSize,
+        hostBox: CGSize,
+        cornerRadius: CGFloat,
+        anchor: UnitPoint,
+        shadowLevel: PanelElevation,
+        startOpacity: Double,
+        startScale: CGFloat
+    ) {
+        guard box.width > 1, box.height > 1 else { return }
+        if !wantsLayer { wantsLayer = true }
+        guard let root = layer else { return }
+        root.masksToBounds = false
+
+        if let oldStaged = stagedGhost {
+            Self.removeGhostLayer(oldStaged.layer)
+            stagedGhost = nil
+        }
+        while activeGhosts.count >= 2 {
+            let oldest = activeGhosts.removeFirst()
+            Self.removeGhostLayer(oldest.layer)
+        }
+
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        var bgCG = NSColor(white: isDark ? 0.17 : 0.93, alpha: 1).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            bgCG = NSColor(PanelColors.thumbBg).cgColor
+        }
+
+        let container = CALayer()
+        container.bounds = CGRect(origin: .zero, size: box)
+        container.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        let cx = hostBox.width / 2
+        let cy = (anchor == .bottom) ? (box.height / 2) : (hostBox.height / 2)
+        container.position = CGPoint(x: cx, y: cy)
+
+        let s = shadowLevel.shadow
+        container.shadowColor = NSColor.black.cgColor
+        container.shadowOpacity = Float(isDark ? s.dark : s.light)
+        container.shadowRadius = s.radius
+        container.shadowOffset = CGSize(width: 0, height: -s.y)
+        container.shadowPath = CGPath(
+            roundedRect: container.bounds,
+            cornerWidth: cornerRadius,
+            cornerHeight: cornerRadius,
+            transform: nil
+        )
+        container.opacity = Float(startOpacity)
+        container.transform = CATransform3DMakeScale(startScale, startScale, 1)
+
+        let scaleFactor = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        container.contentsScale = scaleFactor
+
+        let clipLayer = CALayer()
+        clipLayer.frame = container.bounds
+        clipLayer.cornerRadius = cornerRadius
+        clipLayer.cornerCurve = .continuous
+        clipLayer.masksToBounds = true
+        clipLayer.backgroundColor = bgCG
+
+        if let image {
+            let imgLayer = CALayer()
+            imgLayer.frame = CGRect(x: -3, y: -3, width: box.width + 6, height: box.height + 6)
+            imgLayer.contents = image
+            imgLayer.contentsGravity = .resizeAspectFill
+            imgLayer.magnificationFilter = .trilinear
+            imgLayer.minificationFilter = .trilinear
+            imgLayer.contentsScale = scaleFactor
+            clipLayer.addSublayer(imgLayer)
+        }
+
+        container.addSublayer(clipLayer)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        root.addSublayer(container)
+        CATransaction.commit()
+
+        stagedGhost = GhostEntry(layer: container, anchor: anchor)
+        stagedStartOpacity = Float(startOpacity)
+        stagedStartScale = startScale
+    }
+
+    func startStagedGhostAnimation(duration: Double, endScale: CGFloat) {
+        guard let entry = stagedGhost else { return }
+        stagedGhost = nil
+        activeGhosts.append(entry)
+        let ghost = entry.layer
+
+        // 旧卡采用 easeInQuad 退隐：前半段稳住不透明承托新卡铺底，后半段平滑溶出，杜绝中段透底闪屏
+        let fadeTiming = CAMediaTimingFunction(controlPoints: 0.55, 0.085, 0.68, 0.53)
+        let scaleTiming = CAMediaTimingFunction(controlPoints: 0.25, 0.46, 0.45, 0.94)
+        let fromOpacity = stagedStartOpacity
+        let fromScale = stagedStartScale
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, weak ghost] in
+            guard let ghost else { return }
+            Self.removeGhostLayer(ghost)
+            self?.activeGhosts.removeAll { $0.layer === ghost }
+        }
+
+        CATransaction.setDisableActions(true)
+        ghost.opacity = 0
+        ghost.transform = CATransform3DMakeScale(endScale, endScale, 1)
+        CATransaction.setDisableActions(false)
+
+        let opAnim = CABasicAnimation(keyPath: "opacity")
+        opAnim.fromValue = fromOpacity
+        opAnim.toValue = Float(0)
+        opAnim.duration = duration
+        opAnim.timingFunction = fadeTiming
+        ghost.add(opAnim, forKey: "opticalSwapOpacity")
+
+        let scAnim = CABasicAnimation(keyPath: "transform.scale")
+        scAnim.fromValue = fromScale
+        scAnim.toValue = endScale
+        scAnim.duration = duration
+        scAnim.timingFunction = scaleTiming
+        ghost.add(scAnim, forKey: "opticalSwapScale")
+
+        CATransaction.commit()
+    }
+
+    func clearAllGhosts() {
+        if let staged = stagedGhost {
+            Self.removeGhostLayer(staged.layer)
+            stagedGhost = nil
+        }
+        if !activeGhosts.isEmpty {
+            let ghosts = activeGhosts
+            activeGhosts.removeAll()
+            for entry in ghosts {
+                Self.removeGhostLayer(entry.layer)
             }
         }
+    }
+
+    private static func removeGhostLayer(_ layer: CALayer) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeAllAnimations()
+        clearSublayerContents(layer)
+        layer.removeFromSuperlayer()
+        CATransaction.commit()
+    }
+
+    private static func clearSublayerContents(_ layer: CALayer) {
+        layer.contents = nil
+        layer.sublayers?.forEach { clearSublayerContents($0) }
     }
 }
 

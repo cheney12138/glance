@@ -70,6 +70,10 @@ struct PreviewPanelView: View {
     @State private var flipOffset: [CGWindowID: CGSize] = [:]
     /// 正在退场的影子卡
     @State private var ghosts: [GhostCard] = []
+    /// `.rail` 模式下横扫 0 窗应用（如访达）时保留上一次非空窗口上下文，让 `WindowThumb` 常驻不拆建，
+    /// 避免每次「0窗 → 1窗」整棵重建卡片子树产生 11–16ms 主线程尖峰（随 `glassEpoch` 每局自动清零）。
+    @State private var cachedRailWindows: [WindowRecord] = []
+    @State private var cachedRailBundleID: String? = nil
 
     private var windows: [WindowRecord] { controller.currentGroup?.windows ?? [] }
 
@@ -238,30 +242,43 @@ struct PreviewPanelView: View {
 
     @ViewBuilder private var contentGrid: some View {
         if WindowLayout.current == .rail {
-            if !windows.isEmpty {
-                let multi = windows.count > 1
-                let selBox = PanelMetrics.thumbSize(real: windows[selIndex].bounds.size,
-                                                    aspect: windows[selIndex].aspect)
-                let slotW = PanelMetrics.thumbWidth(aspect: windows[selIndex].aspect)
-                let slotH = multi
-                    ? (windows.map { PanelMetrics.thumbSize(real: $0.bounds.size,
-                                                            aspect: $0.aspect).height }.max() ?? selBox.height)
-                    : selBox.height
-                // ★★ 2026-12-03 掉帧根治：单窗与多窗共用同一个 HStack 里的 `thumb(...)` 节点（去 `if/else` 分支与 `AnyView`），
-                //   悬停/Tab 在「1窗 ↔ 多窗」间切换时 `WindowThumb`（含 LiveFrameBox / 红绿灯 / NSTrackingArea）原地复用、
-                //   不再整棵销毁重建，彻底消除 15–23ms 主线程重建尖峰 ✓
-                HStack(alignment: .center, spacing: multi ? PanelMetrics.thumbGap : 0) {
-                    thumb(at: selIndex, showsChip: !multi, face: multi ? selBox : nil)
-                        .frame(width: multi ? slotW : nil, alignment: .center)
-                        .transaction { $0.animation = nil }
-                        .animation(nil, value: selBox)
-                        .onTapGesture { controller.cardTapped(localX: 0) }
-                    if multi {
+            let isRailEmpty = windows.isEmpty
+            let activeWindows = isRailEmpty ? cachedRailWindows : windows
+            let activeBundleID = isRailEmpty ? cachedRailBundleID : controller.currentGroup?.bundleID
+            let activeSelIndex = activeWindows.isEmpty ? 0 : min(max(controller.winIndex, 0), activeWindows.count - 1)
+            Group {
+                if !activeWindows.isEmpty {
+                    let multi = !isRailEmpty && activeWindows.count > 1
+                    let activeWin = activeWindows[activeSelIndex]
+                    let selBox = PanelMetrics.thumbSize(real: activeWin.bounds.size,
+                                                        aspect: activeWin.aspect)
+                    let slotW = PanelMetrics.thumbWidth(aspect: activeWin.aspect)
+                    let slotH = multi
+                        ? (activeWindows.map { PanelMetrics.thumbSize(real: $0.bounds.size,
+                                                                      aspect: $0.aspect).height }.max() ?? selBox.height)
+                        : selBox.height
+                    // ★★ 2026-12-03 + 2026-12-16 掉帧根治：
+                    //   1. 单窗、多窗与 0 窗占位共用同一棵 `WindowThumb` + 常驻 `ChipRailList` 骨架（去 `if multi` / `if !windows.isEmpty` 拆建）；
+                    //   2. 横扫「0窗 ↔ 1窗 ↔ 多窗」原地更新属性、不再整棵拆建视图与 NSTrackingArea，消除 10–19ms 主线程尖峰 ✓
+                    HStack(alignment: .center, spacing: multi ? PanelMetrics.thumbGap : 0) {
+                        thumb(record: activeWin,
+                              index: activeSelIndex,
+                              windowCount: activeWindows.count,
+                              bundleID: activeBundleID,
+                              showsChip: !multi,
+                              face: multi ? selBox : nil,
+                              allowOpticalGhost: true,
+                              isHidden: isRailEmpty)
+                            .frame(width: multi ? slotW : nil, alignment: .center)
+                            .transaction { $0.animation = nil }
+                            .animation(nil, value: selBox)
+                            .onTapGesture { controller.cardTapped(localX: 0) }
                         ChipRailList(
-                            windows: windows,
-                            selected: selIndex,
-                            bundleID: controller.currentGroup?.bundleID,
+                            windows: multi ? activeWindows : [],
+                            selected: activeSelIndex,
+                            bundleID: activeBundleID,
                             railHeight: slotH,
+                            collapsed: !multi,
                             onSelect: { controller.hoverWindow($0) },
                             onTap: { i in controller.hoverWindow(i); controller.confirmSelection() },
                             entryTick: controller.entryTick,
@@ -269,6 +286,20 @@ struct PreviewPanelView: View {
                             suppressExitAnimation: controller.isContentSwapInFlight || controller.isRingSwapInFlight
                         )
                     }
+                    .opacity(isRailEmpty ? 0 : 1)
+                    .allowsHitTesting(!isRailEmpty)
+                }
+            }
+            .onAppear {
+                if !windows.isEmpty {
+                    cachedRailWindows = windows
+                    cachedRailBundleID = controller.currentGroup?.bundleID
+                }
+            }
+            .onChange(of: windows.map(\.wid)) { _, _ in
+                if !windows.isEmpty {
+                    cachedRailWindows = windows
+                    cachedRailBundleID = controller.currentGroup?.bundleID
                 }
             }
         } else {
@@ -326,11 +357,27 @@ struct PreviewPanelView: View {
         return min(max(controller.winIndex, 0), windows.count - 1)
     }
 
-    private func thumb(at i: Int, showsChip: Bool = true, face: CGSize? = nil,
-                       settlesOnGroupChange: Bool = false) -> some View {
-        let w = windows[i]
+    private func thumb(at i: Int, showsChip: Bool = true, face: CGSize? = nil) -> some View {
+        thumb(record: windows[i],
+              index: i,
+              windowCount: windows.count,
+              bundleID: controller.currentGroup?.bundleID,
+              showsChip: showsChip,
+              face: face,
+              allowOpticalGhost: windows.count == 1,
+              isHidden: false)
+    }
+
+    private func thumb(record w: WindowRecord,
+                       index i: Int,
+                       windowCount: Int,
+                       bundleID: String?,
+                       showsChip: Bool = true,
+                       face: CGSize? = nil,
+                       allowOpticalGhost: Bool = true,
+                       isHidden: Bool = false) -> some View {
         let shot = snapshotter.cache[w.wid]
-        if isTraceEnabled {
+        if isTraceEnabled, !isHidden {
             // 🔬 一次性账与两把尺子对账:仅 trace 模式下执行,常态零 cgImage/字符串开销 ✓
             let box = PanelMetrics.thumbSize(real: w.bounds.size, aspect: w.aspect)
             _ = CardSizeLog.once(record: w, cardW: box.width, cardH: box.height)
@@ -343,15 +390,16 @@ struct PreviewPanelView: View {
                                source: liveFrame != nil ? "live" : (shot != nil ? "快照" : "静默"),
                                box: box, imageAspect: liveAspect ?? shotAspect, shotAspect: shotAspect)
         }
-        if DebugFlags.dumpSources {
+        if DebugFlags.dumpSources, !isHidden {
             let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
             let liveFrame = LivePreviewPool.shared.box(for: w.wid).image
             SourceDump.dump(key: "shot-\(w.wid)", shot?.cgImage(forProposedRect: nil, context: nil, hints: nil), dir)
             SourceDump.dump(key: "live-\(w.wid)", liveFrame, dir)
         }
+        let activeSel = windowCount > 0 ? min(max(controller.winIndex, 0), windowCount - 1) : 0
         return WindowThumb(
             record: w,
-            bundleID: controller.currentGroup?.bundleID,
+            bundleID: bundleID,
             // ★★ 2026-10-14 **三层降级重新接线**(用户定稿的架构:「app图标兜底 → 快照 → live,
             //   层层降级,任何场景都不显示异常」✓):
             //   快照必须喂给卡片 —— 否则 2026-09-24 那个「image: nil」就是**把第 2 层整层禁用**:
@@ -391,21 +439,27 @@ struct PreviewPanelView: View {
             //   而新组只有 1 窗)⇒ `i == winIndex` 一张都不成立 ⇒ **整块卡按"未选中"(0.72)
             //   画了一帧**,下一刻又补上选中 ⇒ 一次亮度突变 = 闪 ✗
             //   ⇒ **结构上**掐死这一类:`selIndex` 永远夹在窗口数之内 ⇒ 任何一帧都恰好有一张是选中的 ✓
-            selected: i == selIndex, // 换窗即接力:弹簧打断保速
-            // 落位 = **row 版式专属**(按版式判,不按卡判):
-            // 轨道模式下连单窗特例(卡+底芯片,走 row 网格)也不落位 ——
-            // 用户实报(2026-10-25):「IDEA 窗口一样大也有先缩后放的动效」✗
-            // 病根:单窗组走 row 网格,onAppear 每次换组都落位 ✗
-            // ★ 2026-10-26 用户:「多窗口的时候, 卡片还有落位动效. 不要了」⇒
-            //   卡片落位只留给**单窗口**(多窗口那局的入场交给芯片/轨道的浮出)✓
-            settlesOnSwap: WindowLayout.current == .row && windows.count == 1,
-            settlesOnGroupChange: settlesOnGroupChange,
-            chipEntersFromRight: windows.count == 1,
+            selected: i == activeSel, // 换窗即接力:弹簧打断保速
+            chipEntersFromRight: windowCount == 1,
             entryTick: controller.entryTick,
             showsChip: showsChip,
+            allowOpticalGhost: allowOpticalGhost,
+            isHidden: isHidden,
             // 换环(↓/↑/Tab 跨段)那一拍:卡片的选中动画一律不给(否则换组时整行重排被动画化 ⇒ 从左边浮出来)
             motionSuppressed: controller.isRingSwapInFlight || controller.isContentSwapInFlight,
             ringSelectMotion: controller.selectionAnimation(PanelMotion.select),
+            imageForWindow: { targetWID, targetBox in
+                if LivePreviewPool.enabled, let live = LivePreviewPool.shared.box(for: targetWID).image {
+                    return live
+                }
+                if let ns = snapshotter.cache[targetWID] {
+                    if let prepared = CardImageCache.shared.image(wid: targetWID, source: ns, target: targetBox) {
+                        return prepared.cg
+                    }
+                    return ns.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                }
+                return nil
+            },
             traffic: {
                 // 三粒灯的动作 T14 就实现了(WindowFocuser.close/minimize/zoom),
                 // T15 换卡片样式时把 UI 丢了 —— 2026-09-14 用户要求恢复
@@ -543,13 +597,6 @@ private struct WindowThumb<Overlay: View>: View {
     /// 这一扇窗的**帧盒子**(只观察它自己 ⇒ 别的窗口来帧不会重绘本卡 ✓)
     @ObservedObject var liveBox: LiveFrameBox
     let selected: Bool
-    /// 同一格子换成另一扇窗时,要不要"落位"一次(实验台 v4 定稿:轨道版式**不落位** ——
-    /// 换窗唯一的动作 = 卡形变;落位只属于唤起那一刻的默认窗)。row 版式保持 true ✓
-    var settlesOnSwap: Bool = true
-    /// ★ 2026-10-26 待办第 1 条(用户口径):「所有 App 只有在切换到它、窗口**第一次出现**时,
-    ///   才有落位动画;组内换窗没有任何落位」⇒ 轨道版式传 true(只认 bundleID 变化),
-    ///   row 版式保持 false(它走 `settlesOnSwap` 那条既有路径)✓
-    var settlesOnGroupChange: Bool = false
     /// ★ 2026-10-26 用户:「多窗口的时候芯片有渐入登场的效果,单窗口没有 ⇒ 单窗口也从右边入场」
     ///   —— 只给**单窗口**那一局(那时芯片是卡片底下唯一的一枚,入场才看得出来)✓
     var chipEntersFromRight: Bool = false
@@ -559,12 +606,17 @@ private struct WindowThumb<Overlay: View>: View {
     var visible: Bool = false
     /// **是否在卡片下方画芯片**(2026-10-25,ADR-0017):轨道模式下由右侧轨道承担芯片 ⇒ 卡片不带 ✓
     var showsChip: Bool = true
+    /// 光学交叉淡化是否允许托管旧窗残影（`.rail` 为 true，`.row` 仅单窗时为 true）
+    var allowOpticalGhost: Bool = true
+    /// 0 窗应用占位保活期（仅 `.rail` 模式）：不参与光学切换动画，保持子树常驻免重建
+    var isHidden: Bool = false
     /// 卡片的浮层(红绿灯):泛型入参,免得把面板控制器的依赖引进来
     /// **换组那一拍为 true** ⇒ 卡片自己的选中动画一律不给(见下面 `selMotion` 的病例)
     let motionSuppressed: Bool
     /// 环里"选中一颗 App"那条动画(`controller.selectionAnimation(PanelMotion.select)`)——
     /// 卡片**共用同一个源**,速率自然一致 ✓
     let ringSelectMotion: Animation?
+    let imageForWindow: (CGWindowID, CGSize) -> CGImage?
     @ViewBuilder let traffic: () -> Overlay
     /// demo `.win:hover` —— **只点灯,不动几何**(2026-10-19)
     @State private var hovered = false
@@ -583,14 +635,6 @@ private struct WindowThumb<Overlay: View>: View {
     private var fadeMotion: Animation? {
         WindowLayout.current == .rail ? nil : .easeOut(duration: 0.16)
     }
-    /// "落位"的缩放(平时恒为 1)。见 `settleIn` 的病例。
-    @State private var entrySettle: CGFloat = 1
-    /// 落位动画的令牌(新的一次开始 ⇒ 上一次的步进自己退出 ✓)
-    @State private var settleToken = 0
-    /// 记录上一扇窗的卡面尺寸：尺寸真有变化时交由纯 GPU `cardSizeMorph` 演形变，跳过重复的 CPU `settleIn` ✓
-    @State private var lastSettleBox: CGSize = .zero
-    /// 形变期间仅作用于内部画面的柔焦模糊态（保持外轮廓圆角与阴影锐利）
-    @State private var morphBlur = CardMorphBlurState()
 
     /// 一张卡**从无到有出现**时落位一次(2026-10-23 用户口径:
     /// 「app 切换也算入场 —— 只要卡片窗口是从 0 出现在这个屏幕上」)。
@@ -600,45 +644,15 @@ private struct WindowThumb<Overlay: View>: View {
     /// 都带不动它(2026-10-25 用户实报「换窗还有闪动」:dim 修正被形变动画播成
     /// 0.16s 渐变 = 闪 ✗)。明暗是"状态落定",不是动效 ✓
     private func landDim() {
+        let targetDim = dimTarget
+        let targetBlur = blurFadeTarget
+        guard dim != targetDim || blurFade != targetBlur else { return }
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
-            dim = dimTarget
-            blurFade = blurFadeTarget
+            dim = targetDim
+            blurFade = targetBlur
         }
-    }
-
-    /// - Parameter gentle: 换窗用的**轻放**档(0.97、0.16s);入场/换组仍用原档(0.90、0.20s)✓
-    private func settleIn(gentle: Bool = false) {
-        if isTraceEnabled { glog("[动效] 卡片落位 wid=\(record.wid) 组换=\(settlesOnGroupChange) gentle=\(gentle)") }
-        // ★★ 2026-10-23 用户裁定:「只针对默认选中的窗口,再加强幅度」+「时有时没有」。
-        //   "时有时没有" = **时序问题**(靠 `async`/16ms 猜帧,猜中才动,没猜中就被合并成一帧)✗
-        //   ⇒ 改成**自己按帧推**(与窗口淡入 `fadeInWindow` 同一套):每 8ms 一步,
-        //     首帧画起始值、后续每步都是一次真实提交 ⇒ 稳定可见 ✓
-        guard selected else { entrySettle = 1; return }
-        let start = gentle ? 0.97
-            : ((UserDefaults.standard.object(forKey: Keys.debugCardSettleScale) as? NSNumber)?
-                .doubleValue ?? 0.90)
-        entrySettle = CGFloat(start)
-        settleToken += 1
-        let token = settleToken
-        let t0 = CACurrentMediaTime()
-        let dur = gentle ? 0.16 : 0.20
-        if isTraceEnabled { glog("[落位] wid=\(record.wid) start=\(start)") }
-        let stepInterval = 1.0 / PanelScreen.fps
-        func step() {
-            guard token == settleToken else { return }
-            let t = min(1, (CACurrentMediaTime() - t0) / dur)
-            let e = 1 - pow(1 - t, 3)                       // easeOut
-            let bump = 0.012 * sin(Double.pi * t)           // 一点回弹(峰值 +1.2%;0.02 被评"有点重"✗)
-            entrySettle = CGFloat(start + (1 - start) * e + (1 - start) * bump)
-            if t < 1 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + stepInterval, execute: step)
-            } else {
-                entrySettle = 1
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + stepInterval, execute: step)
     }
 
     /// 卡片的明暗(0.72 = 未选中)。**必须单独一个标量**:直接拿 `.animation(_:value:)` 挂
@@ -748,11 +762,13 @@ private struct WindowThumb<Overlay: View>: View {
     var body: some View {
         // 卡片与芯片**分离**:环、浮起、阴影都只长在卡片上,芯片是卡片之外的一枚胶囊
         // (用户口径:"不跟预览窗耦合" —— 所以选中态的各种形变不会拖着芯片一起动)
-        VStack(spacing: PanelMetrics.chipGap) {
+        // ★ 2026-12-16：保留底芯片常驻并用 0 高 + 0 透明度折叠（`.row` 下 `showsChip` 恒 true 无变化），
+        //   消除 `.rail` 模式下「1窗 ↔ 多窗」切换时底芯片反复拆建开销 ✓
+        VStack(spacing: showsChip ? PanelMetrics.chipGap : 0) {
             card
-            if showsChip {
-                chip
-            }
+            chip
+                .opacity(showsChip ? 1 : 0)
+                .allowsHitTesting(showsChip)
         }
         // 卡片 + 芯片的总高 = 卡片实际高 + 芯片那一段(芯片段高度 = thumbH − shotH,是本局的常量)
         // ★★ 2026-10-26 病例(用户:「是不是没相对居中呀,卡片」):轨道版式 `showsChip = false`,
@@ -771,16 +787,6 @@ private struct WindowThumb<Overlay: View>: View {
         // 明暗:换组那一拍当拍落(与几何一致),其余时候 0.16s 过渡
         .onAppear {
             landDim()
-            lastSettleBox = box
-            // 轨道卡:settlesOnSwap=false ⇒ 永不落位 —— 换窗在 SwiftUI 侧是"新实例"
-            //(onAppear 会重跑),只堵 onChange 堵不住;落位是 row 专属 ✓
-            if settlesOnSwap || settlesOnGroupChange { settleIn() } else { settleIn(gentle: true) }
-            // ★★ 2026-10-28(用户:「多窗口的时候, 卡片没有落位效果」):
-            //   轨道版式里 `settlesOnSwap`/`settlesOnGroupChange` **都是 false** ⇒ 原来这里
-            //   直接 `entrySettle = 1`(没有落位)。而且换窗时这张卡是**新实例**(onAppear 重跑)
-            //   ⇒ `onChange(of: record.wid)` 根本不会响 ⇒ 两条路都没动作 ✗
-            //   现在:没有专属落位档的卡片(= 轨道卡)在 onAppear 时走**轻放**档 ✓
-            // 单窗口:芯片从右边滑进来(0.24s)✓ —— 多窗口那局由轨道/卡片自己的入场交代
         }
         .onChange(of: selected) { _, _ in
             // ★ 换组那一拍:当拍落(与几何一致)。
@@ -793,6 +799,7 @@ private struct WindowThumb<Overlay: View>: View {
                 DispatchQueue.main.async {
                     // 这一拍里选中又变了(连按 Tab)⇒ 以最新的为准,别把旧值写回去
                     guard selected == dimTargetIsOn else { return }
+                    guard dim != dimTarget || blurFade != blurFadeTarget else { return }
                     dim = dimTarget
                     blurFade = blurFadeTarget
                 }
@@ -814,30 +821,12 @@ private struct WindowThumb<Overlay: View>: View {
         }
         .onChange(of: record.wid) { _, _ in
             landDim()
-            let sizeMorphed = lastSettleBox.width > 1 && lastSettleBox.height > 1
-                && (abs(lastSettleBox.width - box.width) >= 10 || abs(lastSettleBox.height - box.height) >= 10)
-            lastSettleBox = box
-            // 尺寸真有变化（如 Sublime 窄窗 ↔ 宽窗）：由纯 GPU `cardSizeMorph` 承接形变，避免叠加 CPU 定时缩放 ✓
-            // 同尺寸换窗（如 IDEA 两扇全屏窗）：保持原有 0.97 → 1 轻放反馈 ✓
-            if sizeMorphed {
-                settleToken += 1
-                entrySettle = 1
-            } else {
-                settleIn(gentle: true)
-            }
         }
         .onChange(of: visible) { _, v in
         }
-        // 每开一局(令牌 +1):重播"落位 + 单窗芯片上浮" —— **只认它**,
-        // 因为面板窗口常驻,同一个组再次唤起时 onAppear / bundleID 都不会响 ✗
-        .onChange(of: entryTick) { _, _ in
-            lastSettleBox = box
-            if settlesOnSwap || settlesOnGroupChange { settleIn() } else { entrySettle = 1 }
-        }
-        // 换到另一个 App 的组 = "窗口第一次出现"⇒ 落位一次(轨道专用;组内换窗不触发)✓
+        // 换到另一个 App 的组 = "窗口第一次出现"⇒ 明暗落定 ✓
         .onChange(of: bundleID) { _, _ in
             landDim()
-            if settlesOnGroupChange { settleIn() }
             // ★ 2026-10-26 用户:「不是第一次唤起才有, 是**每次切换 App** 都要有;
             //   App 组内卡片切换保持现状」⇒ 单窗口那一局的芯片入场也认"换组"✓
             //   (多窗口组由轨道的 `onChange(bundleID)` 负责浮出 ✓)
@@ -965,7 +954,6 @@ private struct WindowThumb<Overlay: View>: View {
         .brightness(record.isMinimized ? -0.05 : 0)
         .animation(fadeMotion, value: dim)      // 只认 dim(现在它真的只影响绘制 ✓)
         .animation(fadeMotion, value: blurFade)
-        .cardMorphBlur(morphBlur, box: box)
         .frame(width: box.width, height: box.height)
         // ★ demo `.win:not(.sel) .thumb{filter:brightness(.72) saturate(.88)}`(2026-10-19)
         //   旧口径是"整卡压到 30% 不透明度"—— 未选中的卡几乎塌成一块灰,用户读作
@@ -1063,12 +1051,23 @@ private struct WindowThumb<Overlay: View>: View {
         //   它比卡片大一圈、又是深色 ⇒ 在深色模式下等于给卡片**描了一道 1pt 暗边** ✗
         //   (用户实拍「深色模式下卡片怎么还有边框」;实测边缘正是 2px 的 (33,38,43))
         //   缝已由截图超扫盖住(见上面 `box.width + 6`)⇒ 这层保险撤掉 ✓
-        .animation(selMotion, value: selected)
         // ★ 选中 = **阴影强化**(2026-10-19 用户:「不要这个环了,demo 好像是用阴影强化表达的」✓)
         //   旧病:换成 `thumbActive`(y 8→10 / r 9→11)在芯片背后变浓 ⇒ 读作"芯片被按了一下"✗
         //   ⇒ 新档 `thumbLift`:**大 blur(34)+ 远 y(18)** ⇒ 影子散开、边界糊 ⇒ 只读"抬起来",
         //     透出半透明芯片时也是渐变而非硬边 ✓
         .animation(selMotion, value: selected)
+        .cardOpticalSwap(
+            box: box,
+            wid: record.wid,
+            sessionToken: entryTick,
+            cornerRadius: PanelMetrics.rThumb,
+            anchor: .center,
+            isHidden: isHidden,
+            isMinimized: record.isMinimized,
+            allowGhost: allowOpticalGhost,
+            shadowLevel: selected ? .thumbLift : .thumb,
+            imageForWindow: imageForWindow
+        )
         // ★ demo `.win:not(.sel) .thumb{scale(.94)}` / `.win.sel .thumb{scale(1.05)}`
         //   缩放**只作用在卡片上,芯片一动不动**(2026-10-19 用户第三次裁定:
         //   「不能固定吗?只动窗口」—— 之前把整体一起缩,芯片跟着上下浮 = 打地鼠 ✗)
@@ -1077,35 +1076,11 @@ private struct WindowThumb<Overlay: View>: View {
         //   芯片永远不会"被落下"(2026-10-19 用户:「芯片又跟着下沉了」✗ —— 中心锚点缩小时
         //   卡片下缘上移,间距被撑大,读起来就是芯片下沉)
         // 🔬 2026-10-19 实验结论:缩放置 1.0 时右缘那条线**照样闪** ⇒ 与缩放无关,已恢复
-        // ★★★ 2026-10-23(用户选的 A 方案,口径:「只在入场的时候做, 别的场景都不需要」):
-        //   入场时卡片**落位**:0.985 → 1(120ms easeOut),选中那张带一点回弹(180ms)。
-        //   · 只动 `scaleEffect`(纯绘制,不碰布局)⇒ 不会重演"卡片从左边滑进来"✗
-        //   · 触发点 = 这张卡**从无到有**(首次出现 / 格里换成另一扇窗);只换选中不动 ✓
-        .scaleEffect((selected ? 1.05 : 0.94) * entrySettle, anchor: .bottom)
+        .scaleEffect(selected ? 1.05 : 0.94, anchor: .bottom)
         // ⚡ 不用 demo 那条带过冲的 ease-spring(2026-10-19 用户:「切换的话,有那个弹簧效果」✗):
         //   连按 Tab 换选中时几次过冲叠在一起 = 弹跳感;鼠标一格一格挪时看不出来
         //   ⇒ 与环/阴影同一条 easeOut 0.3s ⇒ 键盘与鼠标**完全同一种动效** ✓
         .animation(selMotion, value: selected)
-        .cardSizeMorph(
-            box: box,
-            wid: record.wid,
-            sessionToken: entryTick,
-            anchor: .bottom,
-            blurState: $morphBlur,
-            sourceImage: { morphSourceCG }
-        )
-    }
-
-    /// 供 `CardMorphSoftFocus` 在真正触发形变时按需取图（同尺寸切换零调用）。
-    private var morphSourceCG: CGImage? {
-        if let liveFrame { return liveFrame }
-        if let image {
-            if let prepared = CardImageCache.shared.image(wid: record.wid, source: image, target: imageBox) {
-                return prepared.cg
-            }
-            return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        }
-        return nil
     }
 
     /// 窗口名**芯片**(2026-09-24 按「预览容器整体设计 Demo」重塑):
@@ -1156,7 +1131,9 @@ private struct WindowThumb<Overlay: View>: View {
             // ★ 2026-09-21:外层玻璃撤掉后,芯片浮在任何背景上 ⇒ 补一层**极淡投影**,
             //   纯白背景上也能读出一块(与加深后的 chipBg 互补,不是替代)
             // V3:未选中**不投影**(影子是"浮起来"的语言,不属于非选中)⇒ 只留选中那枚的影子
-            .shadow(color: .black.opacity(selected ? 0.10 : 0), radius: 3, y: 1)
+            .shadow(color: .black.opacity(showsChip && !isHidden && selected ? 0.10 : 0),
+                    radius: showsChip && !isHidden && selected ? 3 : 0,
+                    y: showsChip && !isHidden && selected ? 1 : 0)
             .overlay(chipCapsuleBorder(selected ? PanelColors.chipBorder : PanelColors.chipBorderOff,
                                        minimized: record.isMinimized))
             // **没有高光唇**(2026-09-14 深夜删掉的那一段,别加回来):
@@ -1175,7 +1152,7 @@ private struct WindowThumb<Overlay: View>: View {
             //   ⇒ 动画写在 frame **里面**(只包绘制:圆点/文字颜色),frame 留到动画外面 ✓
             .animation(motionSuppressed ? nil
                        : ringSelectMotion, value: selected)
-            .frame(width: box.width, height: PanelMetrics.chipH)
+            .frame(width: box.width, height: showsChip ? PanelMetrics.chipH : 0)
     }
 }
 
@@ -1443,8 +1420,10 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
     /// - Parameter force: **跳过"名单没变就返回"那条短路** —— 只给"闸到点后的补一次"用。
     ///   ★★ 2026-10-25 用户录屏实证:面板开了 **5.3 秒**,日志里**一条流都没起** ✗
     ///   根因就是闸的重试回头调 `sync(...)`,而那一刻名单/选中都没变 ⇒ 被短路直接返回 ⇒ 永远起不了流 ✗
+    /// - Parameter immediate: `true` 时跳过起流防抖、在当前队列单趟完成停与起（供首屏显式立即起流使用）。
     func sync(_ items: [(wid: CGWindowID, aspect: CGFloat, box: CGSize)], selected: CGWindowID?,
-              owner: LivePreviewOwner = .panel, scale: CGFloat? = nil, force: Bool = false) {
+              owner: LivePreviewOwner = .panel, scale: CGFloat? = nil, force: Bool = false,
+              immediate: Bool = false) {
         guard Self.enabled else { return }
         let wids = items.map { $0.wid }
         queue.async { [weak self] in
@@ -1510,14 +1489,6 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
             // ⇒ 判据:丢拍**只在"要新建流"时发生** ✓
             // 修法:hover 稳定 150ms 之后才起 ⇒ 用户看到的是**静默态(淡 App 图标)约 200ms**
             //      而不是"卡一下" ✓ 换档(重启两条)同理,一起推迟 ✓
-            self.reconcile(items, selected: selected, starts: false)
-            self.scheduleSweep()
-            self.startDebounce?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, Set(wids) == self.wanted else { return }   // 又变了 ⇒ 这轮作废
-                self.reconcile(items, selected: selected, starts: true)
-            }
-            self.startDebounce = work
             // ★★ 2026-10-14 用户:「live 上屏的延迟…虽然有一个 app 样式兜底, 但是延迟加载的体验真的有点影响」✓
             //   机理(那段 150ms 推迟本来就是为治"hover 那一拍丢帧" ✓):
             //     · 面板**刚打开**时池里一条流都没有(会话收场时全停 ✓ 帧保留 ✓)
@@ -1532,9 +1503,27 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
             //   新建一条 15fps SCStream（池内飙至 4 条并发流，单帧暴掉至 33–60ms ✗）。
             //   静态热缓存早已覆盖瞬时预览，故仅在整池全空（首开第一屏）用 50ms 快速起流；
             //   会话中段无论 row 还是 rail 统一走 180ms 稳定驻留防抖，横扫 0 条多余流创建 ✓
-            let firstStreamInPool = self.handles.isEmpty && self.pending.isEmpty
-            let startDelay = firstStreamInPool ? 0.05 : 0.18
-            self.queue.asyncAfter(deadline: .now() + startDelay, execute: work)
+            let firstStreamInPool = self.handles.isEmpty && self.pending.isEmpty && self.activeGens.isEmpty
+            let startDelay: CFTimeInterval = immediate ? 0.0 : (firstStreamInPool ? 0.05 : 0.18)
+            if startDelay <= 0 {
+                self.startDebounce?.cancel()
+                self.startDebounce = nil
+                self.reconcile(items, selected: selected, starts: true)
+                self.scheduleSweep()
+            } else {
+                self.reconcile(items, selected: selected, starts: false)
+                self.scheduleSweep()
+                self.startDebounce?.cancel()
+                self.startDebounce = nil
+                if !items.isEmpty {
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, Set(wids) == self.wanted else { return }   // 又变了 ⇒ 这轮作废
+                        self.reconcile(items, selected: selected, starts: true)
+                    }
+                    self.startDebounce = work
+                    self.queue.asyncAfter(deadline: .now() + startDelay, execute: work)
+                }
+            }
         }
     }
 
@@ -1707,7 +1696,7 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
                         it.wid, old.width, old.height, want.width, want.height))
             stopStream(it.wid, why: "窗口变形")
             frozenSize[it.wid] = nil
-            start(it.wid, box: it.box, fps: it.wid == selected ? Self.tierFps : Self.lowFps)
+            start(it.wid, box: it.box, fps: it.wid == selected ? Self.tierFps : Self.lowFps, requireSelected: false)
         }
         var delay = 0.0
         for req in plan.start {
@@ -1752,7 +1741,7 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
         return hit
     }
 
-    private func start(_ wid: CGWindowID, box cardBox: CGSize?, fps: Int) {
+    private func start(_ wid: CGWindowID, box cardBox: CGSize?, fps: Int, requireSelected: Bool = true) {
         // ★ 最后一道:**起流那一刻**再验一次闸门。
         //   `sync` 的执行体可能已经在路上(过闸、正在 reconcile),这中间面板被关掉 ⇒
         //   不验就会"关完照样起一条"✗(2026-10-20 第二次漏的同一族)
@@ -1764,7 +1753,17 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             guard let win = await self.window(wid) else {
+                self.queue.async { self.activeGens.remove(g) }
                 glog("[直播] 找不到窗口 wid=\(wid)"); return
+            }
+            // 在 window(wid) 枚举返回后确认租约代数与该窗是否仍在当前显示/选中目标内，
+            // 避免悬停快速扫过时对已离开的旧窗口起流争抢 WindowServer
+            let stillRelevant = self.queue.sync {
+                self.wanted.contains(wid) && (!requireSelected || self.lastSelected == wid)
+            }
+            guard self.withLock({ self.epoch }) == myEpoch, stillRelevant else {
+                self.queue.async { self.activeGens.remove(g) }
+                return
             }
             let cfg = SCStreamConfiguration()
             // ★ 与快照同一个坑(SDK 文档:child windows are included by default ✓)——
@@ -1804,47 +1803,67 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
             cfg.ignoreShadowsSingleWindow = true     // 与快照链一致(病例 B6:内容框也要同源)
             cfg.colorSpaceName = CGColorSpace.sRGB   // 请求 GPU/SCK 直接出 sRGB,命中的帧免走 CPU 重绘(下方仍有兜底 ✓)
             let filter = SCContentFilter(desktopIndependentWindow: win)
+            // 仅在真正需要占位静帧时才发起并发 SCScreenshotManager 捕获：
+            //   · 已知半透明窗（如 Sublime）仍执行占位静帧；
+            //   · 已有池内热缓存帧或 Snapshotter 热快照时直接跳过，避免双路 SCK 捕获争抢 WindowServer。
+            let isKnownTranslucent = self.queue.sync { self.translucentCache[wid] == true }
+            let needsPlaceholderShot: Bool
+            if isKnownTranslucent {
+                needsPlaceholderShot = true
+            } else if self.cachedFrame(for: wid) != nil {
+                needsPlaceholderShot = false
+            } else {
+                needsPlaceholderShot = await MainActor.run { Snapshotter.shared.cache[wid] == nil }
+            }
+            // 出发时的代数变了(散场过)或窗口已离开目标集 ⇒ 这条不许起
+            let stillRelevantAfterCheck = self.queue.sync {
+                self.wanted.contains(wid) && (!requireSelected || self.lastSelected == wid)
+            }
+            guard self.withLock({ self.epoch }) == myEpoch, stillRelevantAfterCheck else {
+                self.queue.async { self.activeGens.remove(g) }
+                return
+            }
             // ★★ 2026-10-14 静帧占位(用户:「打开即有真图」✓;当年错位的病根 = **两个图源两把尺子** ✗)
             //   当年:`CGWindowListCreateImage` 自己算取景/缩放 ✗ ⇒ 与 live 差一点点像素
             //        ⇒ 切流那一刻看起来"轻微位移"(用户为它调了很久 ✓)
             //   ⇒ 现在改用 **SCScreenshotManager + 同一个 `filter` / 同一份 `cfg`** ✓
             //     ⇒ 取景与缩放的**来源唯一** ⇒ 与 live **逐像素对齐**(不是凑出来的 ✓)
             //   时机:与起流**并行**发出(不 await 到流之前 ✗,否则白等一次静帧的时间 ✓)
-            Task { [weak self] in
-                guard let self else { return }
-                // ★ 26+ 必须走 captureScreenshot ✗(2026-10-15 事故:captureImage 在 26 上
-                //   每次 anew 一个短命 stream ✗ = 「绕过选择器」权限弹窗瀑布 ✗✗
-                //   同一把尺子 = 同一套参数,不是同一个函数 ✗)
-                var cg: CGImage?
-                if #available(macOS 26.0, *) {
-                    let sc = SCScreenshotConfiguration()
-                    sc.width = cfg.width; sc.height = cfg.height
-                    sc.showsCursor = false
-                    sc.ignoreShadows = true
-                    sc.includeChildWindows = false
-                    let out = try await SCScreenshotManager.captureScreenshot(
-                        contentFilter: filter, configuration: sc)
-                    cg = out.sdrImage
-                } else {
-                    cg = try? await SCScreenshotManager.captureImage(contentFilter: filter,
-                                                                     configuration: cfg)
+            if needsPlaceholderShot {
+                Task { [weak self] in
+                    guard let self else { return }
+                    // ★ 26+ 必须走 captureScreenshot ✗(2026-10-15 事故:captureImage 在 26 上
+                    //   每次 anew 一个短命 stream ✗ = 「绕过选择器」权限弹窗瀑布 ✗✗
+                    //   同一把尺子 = 同一套参数,不是同一个函数 ✗)
+                    var cg: CGImage?
+                    if #available(macOS 26.0, *) {
+                        let sc = SCScreenshotConfiguration()
+                        sc.width = cfg.width; sc.height = cfg.height
+                        sc.showsCursor = false
+                        sc.ignoreShadows = true
+                        sc.includeChildWindows = false
+                        let out = try await SCScreenshotManager.captureScreenshot(
+                            contentFilter: filter, configuration: sc)
+                        cg = out.sdrImage
+                    } else {
+                        cg = try? await SCScreenshotManager.captureImage(contentFilter: filter,
+                                                                         configuration: cfg)
+                    }
+                    guard let cg else { return }
+                    // ★★ 2026-10-20 定案(日志实测,别再猜):
+                    //   ```
+                    //   [源比] wid=49934 live 47.5/73.2/92.7 **kCGColorSpaceSRGB**
+                    //                    快照 53.6/83.0/103.7 **nil**
+                    //   [源比] wid=120   live 42.2/45.4/51.6 **nil**   快照 42.2/45.4/51.6 **nil**
+                    //   ```
+                    //   ⇒ 两张图**像素本身一致**;差的只有**色彩空间标签**:SCK 的实时帧带 sRGB 标签,
+                    //     而 SCScreenshotManager 给的静帧**没有标签**(= 未管理 ⇒ 合成器按显示器空间直出)
+                    //     ⇒ 同一块像素被两条路解释了两次 ⇒ 切的那一下亮度跳 ~10%(用户读作"高亮闪一下")✗
+                    //   ⇒ 把静帧**真正转换**到 sRGB 再进管线(只做一次/窗口,不在每帧路径上 ✓)
+                    let converted = ColorNormalize.toSRGB(cg) ?? cg
+                    self.queue.async { self.deliver(converted, wid: wid) }   // 与直播帧同一条上屏路 ✓
                 }
-                guard let cg else { return }
-                // ★★ 2026-10-20 定案(日志实测,别再猜):
-                //   ```
-                //   [源比] wid=49934 live 47.5/73.2/92.7 **kCGColorSpaceSRGB**
-                //                    快照 53.6/83.0/103.7 **nil**
-                //   [源比] wid=120   live 42.2/45.4/51.6 **nil**   快照 42.2/45.4/51.6 **nil**
-                //   ```
-                //   ⇒ 两张图**像素本身一致**;差的只有**色彩空间标签**:SCK 的实时帧带 sRGB 标签,
-                //     而 SCScreenshotManager 给的静帧**没有标签**(= 未管理 ⇒ 合成器按显示器空间直出)
-                //     ⇒ 同一块像素被两条路解释了两次 ⇒ 切的那一下亮度跳 ~10%(用户读作"高亮闪一下")✗
-                //   ⇒ 把静帧**真正转换**到 sRGB 再进管线(只做一次/窗口,不在每帧路径上 ✓)
-                let converted = ColorNormalize.toSRGB(cg) ?? cg
-                self.queue.async { self.deliver(converted, wid: wid) }   // 与直播帧同一条上屏路 ✓
             }
-            // 出发时的代数变了(散场过)⇒ 这条不许起
-            guard self.withLock({ self.epoch }) == myEpoch else { return }
             let s = SCStream(filter: filter, configuration: cfg, delegate: nil)
             let out = LiveOutput(wid: wid) { [weak self] sb in self?.ingest(sb, wid: wid, gen: g) }
             do {
@@ -1867,6 +1886,7 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
                 glog(String(format: "[直播] 起流池 += wid=%u %dx%d @%dfps 池内=%d",
                             wid, Int(size.width), Int(size.height), fps, poolCount))
             } catch {
+                self.queue.async { self.activeGens.remove(g) }
                 glog("[直播] 起流失败 wid=\(wid): \(error.localizedDescription)")
             }
         }
@@ -2285,7 +2305,7 @@ final class CardImageCache {
         guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: srgb,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue) else { return nil }
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
         ctx.interpolationQuality = .high
         let sw = CGFloat(cg.width), sh = CGFloat(cg.height)
         let k = max(CGFloat(pxW) / sw, CGFloat(pxH) / sh)
@@ -2305,6 +2325,15 @@ final class CardImageCache {
         // 老代码在主线程做这一步 ⇒ 保持不变 ✓(而且它在登记之前 ⇒ 失败不占账 ✓)
         guard let cg = source.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
         let pxW = key.pixelWidth, pxH = key.pixelHeight
+        // ★ 零拷贝快路径：Snapshotter 经 `snapshotBoxProvider` + `SnapshotColorSpace.toSRGB` 产出的图
+        //   在同屏同缩放下已与卡片目标像素尺寸（±2px 取整容差）及 sRGB 色彩空间一致；
+        //   直接入账并返回，避免首访 miss 退回未裁剪 `Image(nsImage:)` 主线程解码且后台白重绘一遍 ✓
+        if abs(cg.width - pxW) <= 2, abs(cg.height - pxH) <= 2,
+           cg.colorSpace?.name == CGColorSpace.sRGB {
+            let prepared = Prepared(cg: cg, scale: scale)
+            cache.store(prepared, for: key)
+            return prepared
+        }
         return cache.image(for: key) {
             var out: CGImage?
             // ★★ 2026-10-20 定案(日志实证):
@@ -2316,7 +2345,7 @@ final class CardImageCache {
             if let srgb = CGColorSpace(name: CGColorSpace.sRGB),
                let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
                                    bytesPerRow: 0, space: srgb,
-                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue) {
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
                 ctx.interpolationQuality = .high
                 // **按 .fill 的中心裁剪**(不能直接铺满:那会拉伸变形 ✗)
                 let sw = CGFloat(cg.width), sh = CGFloat(cg.height)
@@ -2365,6 +2394,8 @@ struct ChipRailList: View {
     /// 轨道高度 = **这张卡的实际高度**(不是上限 shotH)——
     /// 宽窗的卡比 shotH 矮,若按 shotH 排芯片就会顶出卡的上下边(用户实报「芯片位置怎么能比窗口高」)✗
     let railHeight: CGFloat
+    /// 单窗状态下将轨道常驻折叠为 0×0，避免 `1窗 ↔ 多窗` 反复拆建节点
+    var collapsed: Bool = false
     /// 选中变化(hover 芯片)
     let onSelect: (Int) -> Void
     /// 点芯片 = 选中并确认
@@ -2382,24 +2413,44 @@ struct ChipRailList: View {
 
     @State private var selPos: Int = 0
     @State private var viewPos: Int = 0
-    @State private var scrollMotion: Animation?
     @State private var selF: CGFloat = 0
     @State private var selFrom: Int = 0
     @State private var selAnimGate = false
-    private final class HoverWorkBox { var work: DispatchWorkItem? }
-    @State private var hoverBox = HoverWorkBox()
+    /// 仅事件回调读取的引用盒（悬停防抖 + 滚动动效解锁时间戳）：不进 `@State`，免掉换组时多余的 body 重算与 0.30s 定时回写 ✓
+    private final class RailRuntimeBox {
+        var work: DispatchWorkItem?
+        var allowScrollAfter: CFAbsoluteTime = 0
+    }
+    @State private var runtimeBox = RailRuntimeBox()
+
+    private var currentScrollMotion: Animation? {
+        CFAbsoluteTimeGetCurrent() >= runtimeBox.allowScrollAfter ? .easeOut(duration: 0.22) : nil
+    }
 
     var body: some View {
         rail
             .transaction { $0.animation = nil }
             .onAppear {
+                runtimeBox.allowScrollAfter = CFAbsoluteTimeGetCurrent() + 0.30
                 var t = Transaction(); t.disablesAnimations = true
-                withTransaction(t) { selPos = selected; viewPos = selected; selFrom = selected; selF = CGFloat(selected); clampViewport() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
-                    scrollMotion = .easeOut(duration: 0.22)
+                withTransaction(t) {
+                    if selPos != selected { selPos = selected }
+                    if viewPos != selected { viewPos = selected }
+                    if selFrom != selected { selFrom = selected }
+                    let targetF = CGFloat(selected)
+                    if selF != targetF { selF = targetF }
+                    clampViewport()
                 }
             }
             .onChange(of: selected) { old, new in
+                if collapsed || suppressExitAnimation {
+                    if selAnimGate { selAnimGate = false }
+                    if selPos != new { selPos = new }
+                    if selFrom != new { selFrom = new }
+                    let targetF = CGFloat(new)
+                    if selF != targetF { selF = targetF }
+                    return
+                }
                 selPos = new
                 selFrom = old
                 DispatchQueue.main.async {
@@ -2408,19 +2459,40 @@ struct ChipRailList: View {
                     DispatchQueue.main.async { selAnimGate = false }
                 }
             }
-            .onChange(of: entryTick) { _, _ in
-                scrollMotion = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
-                    scrollMotion = .easeOut(duration: 0.22)
+            .onChange(of: collapsed) { _, isCollapsed in
+                runtimeBox.work?.cancel()
+                if !isCollapsed {
+                    runtimeBox.allowScrollAfter = CFAbsoluteTimeGetCurrent() + 0.30
+                    var t = Transaction(); t.disablesAnimations = true
+                    withTransaction(t) {
+                        if selAnimGate { selAnimGate = false }
+                        if selPos != selected { selPos = selected }
+                        if selFrom != selected { selFrom = selected }
+                        let targetF = CGFloat(selected)
+                        if selF != targetF { selF = targetF }
+                        if viewPos != 0, fits { viewPos = 0 }
+                        clampViewport()
+                    }
                 }
             }
+            .onChange(of: entryTick) { _, _ in
+                runtimeBox.allowScrollAfter = CFAbsoluteTimeGetCurrent() + 0.30
+            }
             .onChange(of: bundleID) { _, _ in
-                selAnimGate = false
-                var t = Transaction(); t.disablesAnimations = true
-                withTransaction(t) { selFrom = selected; selF = CGFloat(selected) }
-                scrollMotion = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
-                    scrollMotion = .easeOut(duration: 0.22)
+                runtimeBox.work?.cancel()
+                runtimeBox.allowScrollAfter = CFAbsoluteTimeGetCurrent() + 0.30
+                if selAnimGate { selAnimGate = false }
+                let targetF = CGFloat(selected)
+                let needsReset = selPos != selected || selFrom != selected || selF != targetF || (viewPos != 0 && fits)
+                if needsReset {
+                    var t = Transaction(); t.disablesAnimations = true
+                    withTransaction(t) {
+                        if selPos != selected { selPos = selected }
+                        if selFrom != selected { selFrom = selected }
+                        if selF != targetF { selF = targetF }
+                        if viewPos != 0, fits { viewPos = 0 }
+                        clampViewport()
+                    }
                 }
             }
     }
@@ -2432,16 +2504,16 @@ struct ChipRailList: View {
 
     @ViewBuilder
     private var rail: some View {
-        let lane = PanelMetrics.chipRailWidth
-        let height = railHeight
+        let lane: CGFloat = collapsed ? 0 : PanelMetrics.chipRailWidth
+        let height: CGFloat = collapsed ? 0 : railHeight
         let step = PanelMetrics.chipRailStep
         let oneSet = CGFloat(windows.count) * step
         let fits = self.fits
-        let offsetY: CGFloat = fits
+        let offsetY: CGFloat = collapsed ? 0 : (fits
             ? (height - oneSet) / 2
-            : -CGFloat(viewPos) * step
-        let showTop = !fits && viewPos > 0
-        let showBottom = !fits && viewPos + slotCount < windows.count
+            : -CGFloat(viewPos) * step)
+        let showTop = !collapsed && !fits && viewPos > 0
+        let showBottom = !collapsed && !fits && viewPos + slotCount < windows.count
         let indexed = Array(windows.enumerated())
 
         let list = ZStack(alignment: .topLeading) {
@@ -2455,7 +2527,11 @@ struct ChipRailList: View {
                                 : .opacity.combined(with: .scale(scale: 0.90))))
                 }
             }
-            .animation(MotionPolicy.animation(.spring(response: 0.28, dampingFraction: 0.86)),
+            // ★ 2026-12-16：换组/换环窗口期直接传 nil，避免内层 `.animation` 覆盖外层 `.transaction`
+            //   在「多窗 App → 多窗 App」切组时把整列芯片拆建放进 0.28s 弹簧事务 ✓
+            .animation(suppressExitAnimation
+                       ? nil
+                       : MotionPolicy.animation(.spring(response: 0.28, dampingFraction: 0.86)),
                        value: windows.map(\.wid))
             .transaction { t in
                 if suppressExitAnimation { t.animation = nil }
@@ -2482,6 +2558,8 @@ struct ChipRailList: View {
                 list
             }
         }
+        .opacity(collapsed ? 0 : 1)
+        .allowsHitTesting(!collapsed)
         .overlay(alignment: .top) { edgeBand(up: false) }
         .overlay(alignment: .bottom) { edgeBand(up: true) }
         .animation(nil, value: railHeight)
@@ -2536,14 +2614,14 @@ struct ChipRailList: View {
         .contentShape(Rectangle())
         .frame(width: PanelMetrics.chipRailWidth, height: PanelMetrics.chipRailStep)
         .onHover { inside in
-            hoverBox.work?.cancel()
+            runtimeBox.work?.cancel()
             guard inside else { return }
             let work = DispatchWorkItem { onSelect(logical) }
-            hoverBox.work = work
+            runtimeBox.work = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
         }
         .onTapGesture {
-            hoverBox.work?.cancel()
+            runtimeBox.work?.cancel()
             onSelect(logical); onTap(logical)
         }
     }
@@ -2551,7 +2629,7 @@ struct ChipRailList: View {
     /// 边缘感应带:鼠标进顶/底 12pt ⇒ 轨道滚**一枚**;
     /// **只滚视口,不动选中**(用户口径:「我只是想让轨道滚动起来,而不是代替移动」)✓
     @ViewBuilder private func edgeBand(up: Bool) -> some View {
-        if !fits && windows.count > slotCount {
+        if !collapsed && !fits && windows.count > slotCount {
             Color.clear
                 .frame(height: 12)
                 .frame(maxWidth: .infinity)
@@ -2561,7 +2639,7 @@ struct ChipRailList: View {
                     let hi = windows.count - slotCount
                     let next = min(max(viewPos + (up ? 1 : -1), 0), hi)
                     if next == viewPos { return }
-                    if let anim = scrollMotion {
+                    if let anim = currentScrollMotion {
                         withAnimation(anim) { viewPos = next }
                     } else {
                         viewPos = next
@@ -2572,13 +2650,17 @@ struct ChipRailList: View {
 
     /// 视口只为"选中出视口"服务 —— **一次一枚**,不按像素算最小距离 ✓
     private func clampViewport() {
+        guard !collapsed, !windows.isEmpty else {
+            if viewPos != 0 { viewPos = 0 }
+            return
+        }
         var target = viewPos
         if selPos - viewPos < 0 { target = selPos }
         if selPos - viewPos > slotCount - 1 { target = selPos - slotCount + 1 }
         guard target != viewPos else { return }
         // 只有"选中走出视口"才滚,而且这一步是**平滑**的(用户口径:选中滚动,步长 1)✓
         // ⚠️ 换窗那一拍若同时也变了尺寸,几何本身已经当拍落 ⇒ 这里只影响纵向滚动 ✓
-        if let anim = scrollMotion {
+        if let anim = currentScrollMotion {
             withAnimation(anim) { viewPos = target }
         } else {
             viewPos = target

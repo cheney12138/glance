@@ -42,6 +42,7 @@ public enum NativeDockGuardPolicy {
     public static let safeInwardOffsetPt: CGFloat = 1.5
     public static let tangentialThresholdPt: Double = 0.5
     public static let intrusionThresholdPt: CGFloat = 6.0
+    public static let minIntrusionDurationSeconds: Double = 0.18
     public static let recoveryCooldownSeconds: Double = 5.0
     public static let manualToggleGraceSeconds: Double = 1.5
 
@@ -174,15 +175,60 @@ public enum NativeDockGuardPolicy {
         consecutiveIntrusionCount: Int,
         now: Double,
         lastRecoveryAt: Double?,
-        cooldownSeconds: Double = recoveryCooldownSeconds
+        cooldownSeconds: Double = recoveryCooldownSeconds,
+        firstIntrusionAt: Double? = nil,
+        minIntrusionDurationSeconds: Double = minIntrusionDurationSeconds
     ) -> Bool {
         guard autohideEnabled, !inMissionControl, isIntruding, consecutiveIntrusionCount >= 2 else {
             return false
+        }
+        if let firstIntrusionAt {
+            guard now >= firstIntrusionAt, (now - firstIntrusionAt) >= minIntrusionDurationSeconds else {
+                return false
+            }
         }
         if let lastRecoveryAt, now >= lastRecoveryAt, now - lastRecoveryAt < cooldownSeconds {
             return false
         }
         return true
+    }
+
+    public static func isExposeOrLaunchpadAXIdentifier(_ value: String) -> Bool {
+        value.localizedCaseInsensitiveContains("MissionControl")
+            || value.localizedCaseInsensitiveContains("Expose")
+            || value.localizedCaseInsensitiveContains("Launchpad")
+    }
+
+    public static func isMissionControlWindow(
+        name: String,
+        layer: Int,
+        bounds: CGRect,
+        displayFrames: [CGRect]
+    ) -> Bool {
+        guard (17...23).contains(layer) else {
+            return false
+        }
+        if name.localizedCaseInsensitiveContains("Mission Control")
+            || name.localizedCaseInsensitiveContains("Spaces")
+            || name.localizedCaseInsensitiveContains("Exposé")
+            || name.localizedCaseInsensitiveContains("Expose")
+            || name.localizedCaseInsensitiveContains("调度中心")
+            || name.localizedCaseInsensitiveContains("Launchpad")
+            || name.localizedCaseInsensitiveContains("启动台") {
+            return true
+        }
+        guard name != "Dock", !displayFrames.isEmpty, bounds.width > 0, bounds.height > 0 else {
+            return false
+        }
+        let hostArea = displayFrames
+            .first {
+                let inter = $0.intersection(bounds)
+                return !inter.isNull && !inter.isEmpty
+            }
+            .map { $0.width * $0.height }
+            ?? displayFrames.map { $0.width * $0.height }.min()
+            ?? 1
+        return bounds.width * bounds.height >= hostArea * 0.45
     }
 
     public static func evaluateAutoHideState(

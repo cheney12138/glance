@@ -58,14 +58,14 @@ final class Snapshotter: ObservableObject {
             // 而作废在途批次的入口就是这个计数器。它每次加一都打一行,好和"无图"对齐时间;
             // 只在 trace 下打,平时不占日志预算。
             if isTraceEnabled { glog("[保温] 在途批次作废(窗口集合变了,session → \(session))") }
-        }
-        cache = cache.filter { liveWindows.contains($0.key) }
-        cacheAt = cacheAt.filter { liveWindows.contains($0.key) }
-        if removed {
+            cache = cache.filter { liveWindows.contains($0.key) }
+            cacheAt = cacheAt.filter { liveWindows.contains($0.key) }
             cacheBytes = cacheBytes.filter { liveWindows.contains($0.key) }
             cacheMemoryBytes = cacheBytes.values.reduce(0, +)
         }
-        Task { await failedOnce.reset() } // 窗口列表变了,失败记录重来(权限也可能刚修好)
+        if removed || liveWindows.isEmpty {
+            Task { await failedOnce.reset() } // 窗口列表变了或全量失效时,失败记录重来(权限也可能刚修好)
+        }
     }
 
     /// 全量保活剪枝(T87 v3):按**系统当前所有在屏窗** reap,而不是只按面板的语境屏。
@@ -481,12 +481,17 @@ private actor FailureLog {
 /// 静帧色彩空间归一(与 `CardImageCache` 同一条纪律:卡片上的每一路图都必须是 sRGB)
 enum SnapshotColorSpace {
     static func toSRGB(_ img: CGImage) -> CGImage? {
-        if img.colorSpace?.name == CGColorSpace.sRGB { return img }
+        let bgraInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let formatMask = CGBitmapInfo.alphaInfoMask.rawValue | CGBitmapInfo.byteOrderMask.rawValue
+        if img.colorSpace?.name == CGColorSpace.sRGB,
+           (img.bitmapInfo.rawValue & formatMask) == bgraInfo {
+            return img
+        }
         let w = img.width, h = img.height
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: space,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                                  bitmapInfo: bgraInfo) else {
             return nil
         }
         ctx.interpolationQuality = .none

@@ -426,6 +426,11 @@ final class FocusReturnOnWindowClose {
                     guard let target = outcome.returnTarget else { return }
                     self.lastRestoreAt = now
                     glog("[归还焦点] \(closedName) 已无可见窗(\(reason)) → 归还到 \(target.ownerName) wid=\(target.wid) · \(outcome.diagnosticSummary)")
+                    let bid = NSRunningApplication(processIdentifier: target.pid)?.bundleIdentifier
+                    MruEvidence.shared.bump(target.pid, bundleID: bid)
+                    if let targetScreen = ScreenWindowIndex.screen(owning: target.bounds) {
+                        ScreenRecency.shared.record(pid: target.pid, bundleID: bid, on: targetScreen)
+                    }
                     WindowFocuser.focus(window: target)
                 }
             }

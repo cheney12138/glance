@@ -100,7 +100,8 @@ extension PanelController {
                 setSegment(true, travel: .backward, launchIndex: launchables.count - 1)
                 trace("[T91] 段切换(⇧Tab): 主环 → 未启动(选中 [\(launchables.count)/\(launchables.count)] \(launchables[launchables.count - 1].name))")
             } else {
-                winIndex = 0   // 先落:appIndex 的 didSet 会同步重建托盘(见那里的病例)
+                if !selectionArmed, !awaitingFirstReveal { selectionArmed = true }
+                if winIndex != 0 { winIndex = 0 }   // 先落:appIndex 的 didSet 会同步重建托盘(见那里的病例)
                 appIndex = (appIndex + delta + groups.count) % groups.count
                 // 不动窗框:面板尺寸只跟 App 数量有关,选中移动不改尺寸(旧病见 setFrameIfNeeded)
                 trace("[T6] 选中(键盘 Tab): [\(appIndex + 1)/\(groups.count)] \(groups[appIndex].appName)(共 \(groups[appIndex].windows.count) 窗)")
@@ -180,8 +181,9 @@ extension PanelController {
             return
         }
         guard groups.indices.contains(target), target != appIndex else { return }   // 两端 = 夹住,不环绕
-        launchIndex = nil
-        winIndex = 0                       // 先落:落到目标 App 的第一扇窗,可预测(moveApp/hoverApp 同款 ✓)
+        if !selectionArmed, !awaitingFirstReveal { selectionArmed = true }
+        if launchIndex != nil { launchIndex = nil }
+        if winIndex != 0 { winIndex = 0 }   // 先落:落到目标 App 的第一扇窗,可预测(moveApp/hoverApp 同款 ✓)
         appIndex = target
         trace("[T6] 选中(键盘 " + (target == 0 ? "←=最左" : "→=最右") + "): [\(appIndex + 1)/\(groups.count)] \(groups[appIndex].appName)")
         // ★★ 2026-10-08 病例(用户实报「通过左右移动到头尾这种方式, 选中的 App **没有 live**、
@@ -347,7 +349,9 @@ extension PanelController {
         // entrySelected 也要放行:指针从启动区挪回主环,等于选回主环
         guard hoverAllowedByGate(), groups.indices.contains(i), i != appIndex || entrySelected else { return }
         FrameProbe.lastHoverMark = CACurrentMediaTime()   // ★ 仅真正换组时打点，不让同格抖动污染探针
-        DispatchQueue.main.async { [weak self] in self?.logRowAlignment("换组") }
+        if isTraceEnabled {
+            DispatchQueue.main.async { [weak self] in self?.logRowAlignment("换组") }
+        }
         invalidateThreeFingerDoubleTapSession()
         // ★ 悬停触感:指针**换到另一个 App 格**上时震一下(用户 2026-09-22 要求 ✓)
         //   放在这道闸之后 ⇒ 每像素发声的 onHover 不会变成震动风暴 ✓(同格重复不进账 ✓)
@@ -362,7 +366,13 @@ extension PanelController {
             // 于是把仅剩的候选(两个 @Published 写入,会同步惊动整棵观察者)也单独记一笔。
             // ⚠️ 顺序要紧:`winIndex` 必须**先**落 —— `appIndex` 的 didSet 会同步重建托盘,
             //   那一刻若 winIndex 还是旧组的,整块卡会按"未选中"画一帧(闪一下)✗
-            traceCost("  ↳写状态") { entrySelected = false; launchIndex = nil; winIndex = 0; appIndex = i }
+            traceCost("  ↳写状态") {
+                if !selectionArmed, !awaitingFirstReveal { selectionArmed = true }
+                if entrySelected { entrySelected = false }
+                if launchIndex != nil { launchIndex = nil }
+                if winIndex != 0 { winIndex = 0 }
+                appIndex = i
+            }
             traceCost("  ↳拍图") { refreshSnapshotForSelection() }
             traceCost("  ↳托盘更新") { updatePreview() }
         }

@@ -50,6 +50,8 @@ public struct DockAttentionTracker: Equatable, Sendable {
     public static let pulseDuration: TimeInterval = 1.8
     /// 启动中呼吸最长时长（秒）：兜底部分应用未及时回传 `didLaunch` 的情况（重型 IDE/Electron 冷启动可达 8~15s）。
     public static let launchingMaxDuration: TimeInterval = 18.0
+    /// 进程 `didFinishLaunching` 后的无可见常规窗口兜底收口时长（秒）：放宽至 8.0s，兼容微信/IDEA 等首窗延后数秒才上屏的重型应用。
+    public static let postDidLaunchWindowlessFallbackSeconds: TimeInterval = 8.0
     /// 外部非角标提醒在静驻态的最长保留时长（秒），防止被忽略的提醒长期滞留把 Dock 染成一片彩色。
     public static let externalQuietHoldMaxDuration: TimeInterval = 120.0
     /// 同一应用连续外部提醒的最小冷却间隔（秒），防高频重复弹窗轰炸。
@@ -125,6 +127,27 @@ public struct DockAttentionTracker: Equatable, Sendable {
     public mutating func noteLaunched(bundleID: String) {
         guard let existing = states[bundleID], existing.kind == .launching else { return }
         states.removeValue(forKey: bundleID)
+    }
+
+    /// 判定 `.launching` 是否应结束：
+    /// - 只要已出现可见常规窗口，立刻收口；
+    /// - 若进程已 `isFinishedLaunching` 且距 `didFinishLaunching` 满 `postDidLaunchWindowlessFallbackSeconds`（8s），
+    ///   作为无窗口常规应用的兜底收口；
+    /// - 严禁仅凭 `frontmostApplication == bundleID`（无可见窗口）提前掐断（2026-12-21 微信冷启病例）。
+    public static func shouldFinishLaunching(
+        hasVisibleStandardWindow: Bool,
+        didFinishLaunchingElapsed: TimeInterval?,
+        isFinishedLaunchingProcess: Bool
+    ) -> Bool {
+        if hasVisibleStandardWindow {
+            return true
+        }
+        if isFinishedLaunchingProcess,
+           let elapsed = didFinishLaunchingElapsed,
+           elapsed >= postDidLaunchWindowlessFallbackSeconds {
+            return true
+        }
+        return false
     }
 
     /// 同步一次来自系统原生 Dock AX 树的角标快照（`bundleID -> AXStatusLabel`）。
@@ -219,7 +242,10 @@ public struct DockAttentionTracker: Equatable, Sendable {
     }
 
     /// 用户切换到该应用：立即清除其轻唤与静驻状态（保留 `lastSeenBadges` 基线，防止切走后误复发）。
-    public mutating func noteActivated(bundleID: String) {
+    public mutating func noteActivated(bundleID: String, hasVisibleStandardWindow: Bool = true) {
+        if states[bundleID]?.kind == .launching && !hasVisibleStandardWindow {
+            return
+        }
         states.removeValue(forKey: bundleID)
     }
 

@@ -723,8 +723,8 @@ struct SettingsView: View {
     private var aboutPane: some View {
         Group {
             KoalaAboutHero(
-                version: bundle("CFBundleShortVersionString"),
-                build: bundle("CFBundleVersion")
+                version: AppBuildIdentity.displayVersion,
+                build: AppBuildIdentity.diagnosticBuildNumber
             )
             SettingsGroup(label: "权限", icon: "lock.shield", anchor: Page.about.anchor("权限")) {
                 SettingsRow(title: "辅助功能", desc: "用于读取与聚焦窗口。缺失时切换器无法工作。") {
@@ -799,10 +799,6 @@ struct SettingsView: View {
             BeamSegmented(options: TapSensitivity.allCases.map { .init(id: $0.rawValue, label: $0.label) },
                           value: sensitivity)
         }
-    }
-
-    private func bundle(_ key: String) -> String {
-        Bundle.main.object(forInfoDictionaryKey: key) as? String ?? "?"
     }
 
     /// 取整到 1pt 的滑杆:不用 `Slider(step:)` —— 带 step 的滑杆会在轨道下方画一排刻度点,

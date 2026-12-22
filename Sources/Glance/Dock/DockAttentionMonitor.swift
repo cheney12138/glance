@@ -33,6 +33,7 @@ final class DockAttentionMonitor {
     private var tracker = DockAttentionTracker()
     private var running = false
     private var pollInFlight = false
+    private var launchWindowCheckInFlight = false
     private var pollTimer: Timer?
     private var decayTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -89,6 +90,7 @@ final class DockAttentionMonitor {
     func stop() {
         guard running else { return }
         running = false
+        launchWindowCheckInFlight = false
         pollTimer?.invalidate()
         pollTimer = nil
         decayTimer?.invalidate()
@@ -256,10 +258,21 @@ final class DockAttentionMonitor {
 
     private func handleWillLaunch(bundleID: String, launchedPID: pid_t) {
         guard running else { return }
+        // 若已由 `notifyUserLaunched` 提前启动动效，无论当前是否已是 `frontmostApplication`，
+        // 仅补记真实 PID 并触发状态同步，绝不覆盖重置 `startedAt`（避免弹跳相位跳变）
+        if tracker.states[bundleID]?.kind == .launching {
+            if launchedPID > 0 {
+                launchedPIDByBundleID[bundleID] = launchedPID
+            }
+            onStateChanged?(tracker.states, [:], [])
+            return
+        }
         // ★ 2026-12-01 病例（微信退登后 143ms 弹出的是 Chrome）：
-        //   已运行的应用（如 Chrome 派生子进程/PWA/更新器）或当前就在前台的应用也会触发 willLaunch，
+        //   已运行的应用（如 Chrome 派生子进程/PWA/更新器）或已有可见窗口就在前台的应用也会触发 willLaunch，
         //   绝不能把它们当成「新打开的应用」顶掉后台真正的提醒！
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID {
+        //   但仅当确实已有可见常规窗口时才跳过，避免 Spotlight/Finder 冷启 0 窗应用刚切前台就漏捕获。
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID,
+           Self.hasVisibleStandardWindow(forBundleID: bundleID, preferredPID: nil) {
             return
         }
         let alreadyRunning = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains {
@@ -269,11 +282,6 @@ final class DockAttentionMonitor {
 
         if launchedPID > 0 {
             launchedPIDByBundleID[bundleID] = launchedPID
-        }
-        // 若已由 `notifyUserLaunched` 提前启动动效，绝不覆盖重置 `startedAt`（避免弹跳相位跳变）
-        if tracker.states[bundleID]?.kind == .launching {
-            onStateChanged?(tracker.states, [:], [])
-            return
         }
 
         let now = CFAbsoluteTimeGetCurrent()
@@ -294,9 +302,8 @@ final class DockAttentionMonitor {
         }
 
         let resolvedPID = launchedPID > 0 ? launchedPID : launchedPIDByBundleID[bundleID]
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID
-            || Self.hasVisibleStandardWindow(forBundleID: bundleID, preferredPID: resolvedPID) {
-            finishLaunching(bundleID: bundleID)
+        if Self.hasVisibleStandardWindow(forBundleID: bundleID, preferredPID: resolvedPID) {
+            finishLaunching(bundleID: bundleID, reason: "didLaunch已见首窗")
             return
         }
 
@@ -310,10 +317,6 @@ final class DockAttentionMonitor {
 
     private func checkLaunchingCompletion(bundleID: String) {
         guard running, tracker.states[bundleID]?.kind == .launching else { return }
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID {
-            finishLaunching(bundleID: bundleID)
-            return
-        }
         let pid = launchedPIDByBundleID[bundleID]
             ?? NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
                 .first(where: { !$0.isTerminated })?
@@ -321,24 +324,28 @@ final class DockAttentionMonitor {
         if let pid, pid > 0 {
             launchedPIDByBundleID[bundleID] = pid
         }
-        if Self.hasVisibleStandardWindow(forBundleID: bundleID, preferredPID: pid) {
-            finishLaunching(bundleID: bundleID)
-            return
-        }
-        if let finishedAt = didFinishLaunchingAtByBundleID[bundleID],
-           CFAbsoluteTimeGetCurrent() - finishedAt >= 3.2,
-           let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-               .first(where: { !$0.isTerminated }),
-           app.isFinishedLaunching {
-            finishLaunching(bundleID: bundleID)
+        let hasVisible = Self.hasVisibleStandardWindow(forBundleID: bundleID, preferredPID: pid)
+        let isFinished = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .contains { !$0.isTerminated && $0.isFinishedLaunching }
+        let elapsed = didFinishLaunchingAtByBundleID[bundleID].map { CFAbsoluteTimeGetCurrent() - $0 }
+        if DockAttentionTracker.shouldFinishLaunching(
+            hasVisibleStandardWindow: hasVisible,
+            didFinishLaunchingElapsed: elapsed,
+            isFinishedLaunchingProcess: isFinished
+        ) {
+            let reason = hasVisible ? "复查已见首窗" : "didLaunch后8s无窗兜底"
+            finishLaunching(bundleID: bundleID, reason: reason)
         }
     }
 
-    private func finishLaunching(bundleID: String) {
+    private func finishLaunching(bundleID: String, reason: String = "就绪") {
         launchedPIDByBundleID.removeValue(forKey: bundleID)
         didFinishLaunchingAtByBundleID.removeValue(forKey: bundleID)
         guard tracker.states[bundleID]?.kind == .launching else { return }
         tracker.noteLaunched(bundleID: bundleID)
+        if isTraceEnabled {
+            glog("[Dock提醒] 结束启动中动效: \(bundleID) (\(reason))")
+        }
         syncDecayTimer()
         onStateChanged?(tracker.states, [:], [])
     }
@@ -346,11 +353,30 @@ final class DockAttentionMonitor {
     private func handleDidActivate(bundleID: String) {
         guard running else { return }
         lastActiveAtByBundleID[bundleID] = CFAbsoluteTimeGetCurrent()
-        launchedPIDByBundleID.removeValue(forKey: bundleID)
-        didFinishLaunchingAtByBundleID.removeValue(forKey: bundleID)
         pollQueue.async { [weak self] in
             self?.attentionTriggerWindowIDsByBundleID.removeValue(forKey: bundleID)
         }
+        if tracker.states[bundleID]?.kind == .launching {
+            let hasWindow = Self.hasVisibleStandardWindow(
+                forBundleID: bundleID,
+                preferredPID: launchedPIDByBundleID[bundleID]
+            )
+            if !hasWindow {
+                if isTraceEnabled {
+                    glog("[Dock提醒] \(bundleID) 已激活但尚无可见窗口，继续保持启动中动效")
+                }
+                for delay in [0.35, 0.85] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        self?.checkLaunchingCompletion(bundleID: bundleID)
+                    }
+                }
+                return
+            }
+            finishLaunching(bundleID: bundleID, reason: "激活且已见首窗")
+            return
+        }
+        launchedPIDByBundleID.removeValue(forKey: bundleID)
+        didFinishLaunchingAtByBundleID.removeValue(forKey: bundleID)
         guard tracker.states[bundleID] != nil else { return }
         tracker.noteActivated(bundleID: bundleID)
         syncDecayTimer()
@@ -386,16 +412,22 @@ final class DockAttentionMonitor {
         let now = CFAbsoluteTimeGetCurrent()
         var changed = false
 
-        let frontBid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         for (bid, item) in tracker.states where item.kind == .launching {
-            let timedOutAfterDidLaunch = didFinishLaunchingAtByBundleID[bid].map { now - $0 >= 3.2 } ?? false
-            let finishedToolApp = timedOutAfterDidLaunch && NSRunningApplication.runningApplications(withBundleIdentifier: bid).contains {
+            let elapsed = didFinishLaunchingAtByBundleID[bid].map { now - $0 }
+            let isFinished = NSRunningApplication.runningApplications(withBundleIdentifier: bid).contains {
                 !$0.isTerminated && $0.isFinishedLaunching
             }
-            if bid == frontBid || finishedToolApp {
+            if DockAttentionTracker.shouldFinishLaunching(
+                hasVisibleStandardWindow: false,
+                didFinishLaunchingElapsed: elapsed,
+                isFinishedLaunchingProcess: isFinished
+            ) {
                 launchedPIDByBundleID.removeValue(forKey: bid)
                 didFinishLaunchingAtByBundleID.removeValue(forKey: bid)
                 tracker.noteLaunched(bundleID: bid)
+                if isTraceEnabled {
+                    glog("[Dock提醒] 结束启动中动效: \(bid) (didLaunch后8s无窗兜底)")
+                }
                 changed = true
             }
         }
@@ -410,6 +442,30 @@ final class DockAttentionMonitor {
         for bid in Array(didFinishLaunchingAtByBundleID.keys) where tracker.states[bid]?.kind != .launching {
             didFinishLaunchingAtByBundleID.removeValue(forKey: bid)
         }
+
+        let remainingLaunching: [(String, pid_t?)] = tracker.states.values
+            .filter { $0.kind == .launching }
+            .map { ($0.bundleID, launchedPIDByBundleID[$0.bundleID]) }
+        if !remainingLaunching.isEmpty, !launchWindowCheckInFlight {
+            launchWindowCheckInFlight = true
+            pollQueue.async { [weak self] in
+                var visibleBundleIDs: [String] = []
+                for (bid, pid) in remainingLaunching {
+                    if Self.hasVisibleStandardWindow(forBundleID: bid, preferredPID: pid) {
+                        visibleBundleIDs.append(bid)
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.launchWindowCheckInFlight = false
+                    guard self.running else { return }
+                    for bid in visibleBundleIDs {
+                        self.finishLaunching(bundleID: bid, reason: "首窗出现")
+                    }
+                }
+            }
+        }
+
         syncDecayTimer()
         if changed {
             onStateChanged?(tracker.states, [:], [])
@@ -461,19 +517,25 @@ final class DockAttentionMonitor {
                 let eventNow = CFAbsoluteTimeGetCurrent()
                 var newlyPulsed: [String] = []
 
-                // 0. 启动中的应用一旦切到前台、出现可见常规窗口、或 `didFinishLaunching` 满 3.2s（无窗口菜单栏兜底）即收口
+                // 0. 启动中的应用一旦出现可见常规窗口、或 `didFinishLaunching` 满 8s（无窗口菜单栏兜底）即收口
                 for (bid, item) in self.tracker.states where item.kind == .launching {
-                    let timedOutAfterDidLaunch = self.didFinishLaunchingAtByBundleID[bid]
-                        .map { eventNow - $0 >= 3.2 } ?? false
-                    let finishedToolApp = timedOutAfterDidLaunch && NSRunningApplication.runningApplications(withBundleIdentifier: bid).contains {
+                    let hasVisible = result.launchingVisibleBundleIDs.contains(bid)
+                    let elapsed = self.didFinishLaunchingAtByBundleID[bid].map { eventNow - $0 }
+                    let isFinished = NSRunningApplication.runningApplications(withBundleIdentifier: bid).contains {
                         !$0.isTerminated && $0.isFinishedLaunching
                     }
-                    if bid == activeBundleID
-                        || result.launchingVisibleBundleIDs.contains(bid)
-                        || finishedToolApp {
+                    if DockAttentionTracker.shouldFinishLaunching(
+                        hasVisibleStandardWindow: hasVisible,
+                        didFinishLaunchingElapsed: elapsed,
+                        isFinishedLaunchingProcess: isFinished
+                    ) {
+                        let reason = hasVisible ? "轮询已见首窗" : "didLaunch后8s无窗兜底"
                         self.launchedPIDByBundleID.removeValue(forKey: bid)
                         self.didFinishLaunchingAtByBundleID.removeValue(forKey: bid)
                         self.tracker.noteLaunched(bundleID: bid)
+                        if isTraceEnabled {
+                            glog("[Dock提醒] 结束启动中动效: \(bid) (\(reason))")
+                        }
                     }
                 }
 

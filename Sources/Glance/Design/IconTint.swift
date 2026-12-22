@@ -8,21 +8,57 @@ import GlanceCore
 ///
 /// 口径只有一份：**像素怎么采**在这里（32×32 + alpha > 0.5 ⇒ 丢掉透明边），
 /// **颜色怎么挑**在 `GlanceCore.VibrantColor`（纯函数 + 单测 ✓）。
-/// 缓存按稳定身份（`pid:bundle` / `launch:<id>`）—— 与 `IconProvider` 同一套纪律 ✓
+/// 缓存按稳定身份（`bundle:<bid>` / `pid:<pid>` / `launch:<id>`）—— 与 `IconProvider` 同一套纪律 ✓
 enum IconTint {
+    nonisolated private static let lock = NSLock()
     /// 值也是可选的：`nil` = 这枚图标基本是灰的（终端 / Finder 那类）⇒ **记住这个结论**，不重复算 ✓
-    private static var cache: [String: NSColor?] = [:]
-    private static let side = 32
+    nonisolated(unsafe) private static var cache: [String: NSColor?] = [:]
+    nonisolated private static let side = 32
+
+    nonisolated static func key(bundleID: String?, pid: pid_t? = nil) -> String {
+        if let bid = bundleID, !bid.isEmpty { return "bundle:\(bid)" }
+        if let pid { return "pid:\(pid)" }
+        return "unknown"
+    }
+
+    nonisolated static func launchKey(id: String) -> String {
+        if id.contains(".") && !id.hasPrefix("/") { return "bundle:\(id)" }
+        return "launch:\(id)"
+    }
+
+    nonisolated static func hasCached(key: String) -> Bool {
+        lock.lock()
+        let hit = cache.index(forKey: key) != nil
+        lock.unlock()
+        return hit
+    }
+
+    nonisolated static func prewarm(image: NSImage, key: String) {
+        guard !hasCached(key: key) else { return }
+        let c = compute(image)
+        lock.lock()
+        if cache.index(forKey: key) == nil {
+            cache[key] = c
+        }
+        lock.unlock()
+    }
 
     /// - Parameters:
     ///   - image: 图标（`IconProvider.art(for:).image` 或未启动名单里的 `icon`）
     ///   - key: 稳定身份 —— 缓存键（pid 会被系统复用 ⇒ 必须带上 bundle id ✓）
     /// - Returns: nil ⇒ 调用方退回白色（宁可不变，也不要灰蒙蒙 ✗）
-    static func color(for image: NSImage, key: String) -> NSColor? {
-        if let hit = cache[key] { return hit }      // 含"上次算出来就是 nil" ✓
+    nonisolated static func color(for image: NSImage, key: String) -> NSColor? {
+        lock.lock()
+        let hit = cache[key]
+        lock.unlock()
+        if let hit { return hit }      // 含"上次算出来就是 nil" ✓
         let t0 = CFAbsoluteTimeGetCurrent()
         let c = compute(image)
-        cache[key] = c
+        lock.lock()
+        if cache.index(forKey: key) == nil {
+            cache[key] = c
+        }
+        lock.unlock()
         // 它**唯一的真实代价**就是这第一次(32×32 位图 + 1024 个采样 ⇒ 每枚图标一次/进程 ✓)
         // ⇒ 把数字打出来,别把它留成"感觉上很贵" ✗(一次查询 = 查表 ⇒ 每帧的成本可忽略 ✓)
         if isTraceEnabled {
@@ -31,7 +67,7 @@ enum IconTint {
         return c
     }
 
-    private static func compute(_ image: NSImage) -> NSColor? {
+    nonisolated private static func compute(_ image: NSImage) -> NSColor? {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
               let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
                                   bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),

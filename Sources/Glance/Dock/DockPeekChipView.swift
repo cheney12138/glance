@@ -64,7 +64,12 @@ final class DockPeekChipController {
         position: DockPosition,
         screen: NSScreen
     ) {
-        guard !DockFullscreenProbe.isScreenInFullscreen(screen) else { return }
+        guard !DockFullscreenProbe.isScreenInFullscreen(screen) else {
+            if isTraceEnabled {
+                glog("[Dock提醒] 跳过屏边探头（当前屏全屏）: \(bundleID)")
+            }
+            return
+        }
 
         hideBeacon(animated: false)
         peekShowGeneration &+= 1
@@ -83,6 +88,9 @@ final class DockPeekChipController {
         IconProvider.resolveArtForBundle(pid: pid, bundleID: bundleID) { [weak self] resolvedArt in
             guard let self, self.peekShowGeneration == gen else { return }
             guard !DockFullscreenProbe.isScreenInFullscreen(screen) else {
+                if isTraceEnabled {
+                    glog("[Dock提醒] 跳过屏边探头（当前屏全屏）: \(bundleID)")
+                }
                 self.currentPeekBundleID = nil
                 return
             }
@@ -92,7 +100,7 @@ final class DockPeekChipController {
             if let resolvedArt {
                 artImage = resolvedArt.image
                 artFill = resolvedArt.fill
-                tintColor = IconTint.color(for: resolvedArt.image, key: "peek:\(bundleID)")
+                tintColor = IconTint.color(for: resolvedArt.image, key: IconTint.key(bundleID: bundleID))
             } else {
                 // 极端兜底（应用已卸载/无任何图标资源）：固化通用包图标，不写进 IconTint 缓存
                 artImage = IconProvider.crispImage(from: NSWorkspace.shared.icon(for: .applicationBundle))
@@ -213,6 +221,9 @@ final class DockPeekChipController {
         panel.ignoresMouseEvents = false
         panel.orderFrontRegardless()
         installRightClickMonitor()
+        if isTraceEnabled {
+            glog("[Dock提醒] 展示屏边探头: \(bundleID) kind=\(kind.rawValue)")
+        }
 
         animatePeek(
             from: panel.frame,
@@ -378,10 +389,10 @@ final class DockPeekChipController {
         if let bid = accentBundleID {
             let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first
             if let cached = IconProvider.cachedArt(for: app?.processIdentifier, bundleID: bid) {
-                tint = IconTint.color(for: cached.image, key: "peek:\(bid)")
+                tint = IconTint.color(for: cached.image, key: IconTint.key(bundleID: bid))
             } else if let url = app?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
                 let crisp = IconProvider.crispImage(from: NSWorkspace.shared.icon(forFile: url.path))
-                tint = IconTint.color(for: crisp, key: "peek:\(bid)")
+                tint = IconTint.color(for: crisp, key: IconTint.key(bundleID: bid))
             }
         }
 

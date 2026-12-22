@@ -200,6 +200,11 @@ enum DoubleOptionJump {
 
         var landed = ""
         if let w = landingWindow(on: targetID) {
+            let bid = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier
+            MruEvidence.shared.bump(w.pid, bundleID: bid)
+            if let targetScreen = NSScreen.screens.first(where: { DisplayOrder.displayID(of: $0) == targetID }) {
+                ScreenRecency.shared.record(pid: w.pid, bundleID: bid, on: targetScreen)
+            }
             WindowFocuser.focus(window: w)
             landed = " · 落焦 \(w.ownerName)"
         }
@@ -301,7 +306,11 @@ enum MoveFocusedWindowToNextScreen {
     /// 天然串行;改成 Task 托管后,连按 ⌘⇧M 会产生 **MainActor 上交错的并发 move** ——
     /// 两个 B 段"屏外泊车"循环同时磨同一个窗,能把窗留在屏外或尺寸磨花。
     /// ⇒ in-flight 守卫:一局未完,新按下直接忽略(不排队 —— 排队会把 1.7s 的延迟叠成 3.4s,更糟)。
+    @MainActor
     private static var inFlight = false
+    /// 跨屏搬窗是否正在执行（供 `InteractionArbiter` 与 `DockWindowReserveGuard` 统一查询让路）。
+    @MainActor
+    static var isInFlight: Bool { inFlight }
 
     /// 目标屏"可用区"的**留白钩子**(常驻程序坞换屏后,条带会占掉那块屏底部一条 ⇒ 窗口不该落进去)。
     ///
@@ -311,6 +320,18 @@ enum MoveFocusedWindowToNextScreen {
     /// 返回 `nil` = 这块屏没有常驻条带占位,按 `WindowEnumerator.quartzVisibleFrame` ✓
     @MainActor
     static var reservedVisibleFrameProvider: ((_ screen: NSScreen) -> CGRect?)?
+    /// 跨屏搬窗即将开始（在任何 AX 写之前触发，供 `InteractionArbiter` 通知常驻避让守卫撤离并作废在途任务）。
+    @MainActor
+    static var onWillMoveWindows: ((_ pid: pid_t, _ wids: Set<CGWindowID>) -> Void)?
+    /// 跨屏搬窗已结束（无论成功与否都会配对触发，供 `InteractionArbiter` 为刚搬走的窗种下短时冷却）。
+    @MainActor
+    static var onDidMoveWindows: ((_ pid: pid_t, _ wids: Set<CGWindowID>) -> Void)?
+
+    @MainActor
+    private static func usableVisibleFrame(of screen: NSScreen, primaryHeight: CGFloat) -> CGRect {
+        reservedVisibleFrameProvider?(screen)
+            ?? WindowEnumerator.quartzVisibleFrame(of: screen, primaryHeight: primaryHeight)
+    }
     @MainActor
     static func run() async {
         guard !inFlight else {
@@ -340,48 +361,47 @@ enum MoveFocusedWindowToNextScreen {
             glog("[T33] 取不到 \(name) 的落焦窗 ⇒ 什么都不做")
             return
         }
-        // 它现在归哪块屏(ADR-0008 的归属判据 ✓ —— 与面板同一套,别另立口径 ✗)
+        if WindowFocuser.isFullScreen(pid: pid, wid: win.wid) {
+            glog("[T33] 单窗送屏跳过原生全屏窗: \(name) wid=\(win.wid)")
+            return
+        }
+        // 它现在归哪块屏(ADR-0008 的归属判据 ✓ —— 与面板同一套,别另立口径 ✗；
+        // 若窗口悬出屏幕导致覆盖率 <80%，退回最大交集屏，避免无故中断搬运)
         guard let srcIdx = screens.firstIndex(where: {
             WindowEnumerator.ownsByContextScreen(win.bounds, contextScreen: $0)
-        }), let dstIdx = ScreenMovePolicy.nextScreenIndex(current: srcIdx, count: screens.count) else {
+        }) ?? ScreenWindowIndex.screen(owning: win.bounds).flatMap({ DisplayOrder.index(of: $0, in: screens) }),
+              let dstIdx = ScreenMovePolicy.nextScreenIndex(current: srcIdx, count: screens.count) else {
             glog("[T33] 认不出这扇窗归哪块屏 ⇒ 什么都不做")
             return
         }
         let src = screens[srcIdx], dst = screens[dstIdx]
-        // ★ 用户口径(2026-09-22):「移动过去之后能**默认撑满整个屏幕**吗, 不是全屏」
-        //   ⇒ 目标 = **目标屏的可见区**（避开菜单栏与 Dock ✓）;`.fillScreen` 是默认档 ✓
-        //   ⚠️ 这不是 macOS 全屏：不进独立 Space、不播全屏动画、也不改窗口的全屏状态 ✓
-        //   想回到"保持原尺寸只挪位置" ⇒ `ScreenMovePolicy.defaultPlacement = .keepSize` 一行 ✓
-        // ⚠️ 用**可见区**(`quartzVisibleFrame`)而不是整块屏:整块屏会把窗口送到菜单栏底下,
-        //    连标题栏都抓不到 ✗(Quartz 坐标里 y 越小越靠上 ✓)
-        // ★ 2026-09-25 用户口径:「有的窗口不适合全屏…超过 1/2 原显示器占比的才全屏」⇒
-        //   默认档从「一律撑满」改成「按占比自适应」(ScreenMovePolicy.adaptive):
-        //   小窗保持原尺寸(按相对位置落),大窗才撑满 ✓。门槛 = 设置项(快捷键页,`Keys.moveFillMinRatio`)
-        let srcVisible = WindowEnumerator.quartzVisibleFrame(of: src)
-        // ★ 常驻程序坞(ADR-0018)占住那块屏时,条带会占掉底部一条 ⇒ 目标可见区要**减去它**,
-        //   否则撑满的窗口会被压在条带后面(标题栏/内容被遮)。`DockController` 给的是
-        //   "Quartz 可见区 − 条带" 的矩形;没占位(或自动隐藏模式)则返回 nil ⇒ 退回系统可见区 ✓
-        let dstVisible = reservedVisibleFrameProvider?(dst) ?? WindowEnumerator.quartzVisibleFrame(of: dst)
-        let fill: Bool
-        switch ScreenMovePolicy.defaultPlacement {
-        case .fillScreen: fill = true
-        case .keepSize: fill = false
-        case .adaptive:
-            fill = ScreenMovePolicy.shouldFill(window: win.bounds.size,
-                                               inVisible: srcVisible.size,
-                                               minRatio: Keys.moveFillMinRatio)
-        }
-        let target = ScreenMovePolicy.targetFrame(current: win.bounds,
-                                                 source: srcVisible,
-                                                 target: dstVisible,
-                                                 placement: fill ? .fillScreen : .keepSize)
+        let primaryH = WindowEnumerator.primaryScreenHeight(in: screens)
+        let srcVisible = usableVisibleFrame(of: src, primaryHeight: primaryH)
+        let dstVisible = usableVisibleFrame(of: dst, primaryHeight: primaryH)
+        let planned = ScreenMovePolicy.planFrame(
+            current: win.bounds,
+            source: srcVisible,
+            target: dstVisible,
+            placement: ScreenMovePolicy.defaultPlacement,
+            landing: ScreenMovePolicy.defaultLanding,
+            fillMinRatio: Keys.moveFillMinRatio
+        )
         // 屏数 >2 时,这行日志就是"循环对不对"的唯一凭据 ⇒ 必须写明"第 i/N 块屏" ✓
         let ratio = win.bounds.width * win.bounds.height / max(srcVisible.width * srcVisible.height, 1)
         glog("[T33] 送屏 第 \(srcIdx + 1)/\(screens.count) 块 → 第 \(dstIdx + 1)/\(screens.count) 块"
              + "(\(src.localizedName) → \(dst.localizedName)):\(name) — \(win.title)"
-             + " \(fill ? "撑满" : "保持尺寸")(占比 \(Int(ratio * 100))% vs 门槛 "
-             + "\(Int(Keys.moveFillMinRatio * 100))%)")
-        _ = await WindowFocuser.move(window: win, to: target, resize: fill)
+             + " intent=\(planned.intent.rawValue) resize=\(planned.resize)"
+             + "(占比 \(Int(ratio * 100))% vs 门槛 \(Int(Keys.moveFillMinRatio * 100))%)")
+        onWillMoveWindows?(pid, [win.wid])
+        defer { onDidMoveWindows?(pid, [win.wid]) }
+        if await WindowFocuser.move(
+            window: win,
+            planned: planned,
+            targetVisible: dstVisible,
+            overflowRule: DebugFlags.moveOverflowRule
+        ) {
+            ScreenRecency.shared.record(pid: pid, bundleID: app.bundleIdentifier, on: dst)
+        }
     }
 
     /// 面板内选中整组跨屏送窗：搬运指定 App 组在该屏的全部可见普通窗口，并在派发前同步回调已规划的 wid 集合。
@@ -457,7 +477,14 @@ enum MoveFocusedWindowToNextScreen {
             let title = (focused?.wid == r.wid && !(focused?.title.isEmpty ?? true)) ? focused!.title : ""
             return WindowRecord(wid: r.wid, pid: pid, ownerName: name, title: title, bounds: r.bounds)
         }
-        return await moveWindowBatchLocked(
+        let dst: NSScreen? = {
+            guard let srcIdx = DisplayOrder.index(of: src, in: screens),
+                  let dstIdx = ScreenMovePolicy.nextScreenIndex(current: srcIdx, count: screens.count) else {
+                return nil
+            }
+            return screens[dstIdx]
+        }()
+        let moved = await moveWindowBatchLocked(
             pid: pid,
             appName: name,
             windows: records,
@@ -465,6 +492,10 @@ enum MoveFocusedWindowToNextScreen {
             screens: screens,
             onDispatched: onDispatched
         )
+        if moved, let dst {
+            ScreenRecency.shared.record(pid: pid, bundleID: app.bundleIdentifier, on: dst)
+        }
+        return moved
     }
 
     @MainActor
@@ -489,21 +520,43 @@ enum MoveFocusedWindowToNextScreen {
             return false
         }
         let dst = screens[dstIdx]
+        let liveBoundsByWID = Dictionary(
+            ScreenWindowIndex.snapshot()
+                .filter { $0.pid == pid }
+                .map { ($0.wid, $0.bounds) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var eligible: [WindowRecord] = []
         for w in windows {
-            guard !w.isMinimized, w.bounds.width > 1, w.bounds.height > 1 else { continue }
-            if WindowFocuser.isFullScreen(pid: w.pid, wid: w.wid) {
-                glog("[T33] 整组送屏跳过原生全屏窗: \(appName) wid=\(w.wid)")
+            let liveBounds = liveBoundsByWID[w.wid] ?? w.bounds
+            let refreshed = WindowRecord(
+                wid: w.wid,
+                pid: w.pid,
+                ownerName: w.ownerName,
+                title: w.title,
+                bounds: liveBounds,
+                isMinimized: w.isMinimized
+            )
+            guard !refreshed.isMinimized, refreshed.bounds.width > 1, refreshed.bounds.height > 1 else { continue }
+            if WindowFocuser.isFullScreen(pid: refreshed.pid, wid: refreshed.wid) {
+                glog("[T33] 整组送屏跳过原生全屏窗: \(appName) wid=\(refreshed.wid)")
                 continue
             }
-            eligible.append(w)
+            eligible.append(refreshed)
         }
         guard !eligible.isEmpty else {
             glog("[T33] 整组送屏无可搬运的普通可见窗: \(appName)")
             return false
         }
-        let srcVisible = WindowEnumerator.quartzVisibleFrame(of: src)
-        let dstVisible = reservedVisibleFrameProvider?(dst) ?? WindowEnumerator.quartzVisibleFrame(of: dst)
+        if let focusedWID = WindowFocuser.focusedWindow(ofPID: pid)?.wid,
+           eligible.contains(where: { $0.wid == focusedWID }) {
+            let nonFocused = eligible.filter { $0.wid != focusedWID }
+            let focused = eligible.filter { $0.wid == focusedWID }
+            eligible = nonFocused + focused
+        }
+        let primaryH = WindowEnumerator.primaryScreenHeight(in: screens)
+        let srcVisible = usableVisibleFrame(of: src, primaryHeight: primaryH)
+        let dstVisible = usableVisibleFrame(of: dst, primaryHeight: primaryH)
         let candidates = eligible.map {
             ScreenMovePolicy.WindowMoveCandidate(id: $0.wid, bounds: $0.bounds, isMinimized: $0.isMinimized)
         }
@@ -520,22 +573,33 @@ enum MoveFocusedWindowToNextScreen {
             return false
         }
         let recordsByID = Dictionary(eligible.map { ($0.wid, $0) }, uniquingKeysWith: { first, _ in first })
-        glog("[T33] 整组送屏 第 \(srcIdx + 1)/\(screens.count) 块 → 第 \(dstIdx + 1)/\(screens.count) 块"
-             + "(\(src.localizedName) → \(dst.localizedName)):\(appName) 共 \(planned.count) 扇可见窗")
-        onDispatched?(Set(planned.map(\.id)))
-        let succeeded = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
-            for plan in planned {
-                guard let record = recordsByID[plan.id] else { continue }
-                group.addTask { @MainActor in
-                    await WindowFocuser.move(window: record, to: plan.targetFrame, resize: plan.resize)
-                }
-            }
-            var count = 0
-            for await ok in group where ok { count += 1 }
-            return count
+        let overflowRule = DebugFlags.moveOverflowRule
+        let requests: [WindowFocuser.WindowMoveRequest] = planned.compactMap { plan in
+            guard let record = recordsByID[plan.id] else { return nil }
+            return WindowFocuser.WindowMoveRequest(
+                window: record,
+                planned: ScreenMovePolicy.PlannedFrame(
+                    frame: plan.targetFrame,
+                    resize: plan.resize,
+                    intent: plan.intent
+                ),
+                targetVisible: dstVisible,
+                overflowRule: overflowRule
+            )
         }
+        guard !requests.isEmpty else {
+            glog("[T33] 整组送屏无可派发请求: \(appName)")
+            return false
+        }
+        let movedWIDSet = Set(requests.map(\.window.wid))
+        glog("[T33] 整组送屏 第 \(srcIdx + 1)/\(screens.count) 块 → 第 \(dstIdx + 1)/\(screens.count) 块"
+             + "(\(src.localizedName) → \(dst.localizedName)):\(appName) 共 \(requests.count) 扇可见窗")
+        onDispatched?(movedWIDSet)
+        onWillMoveWindows?(pid, movedWIDSet)
+        defer { onDidMoveWindows?(pid, movedWIDSet) }
+        let succeeded = await WindowFocuser.moveBatch(pid: pid, requests: requests)
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
-        glog(String(format: "[T33] 整组送屏完成 %d/%d 扇 耗时 %.1fms", succeeded, planned.count, ms))
+        glog(String(format: "[T33] 整组送屏完成 %d/%d 扇 耗时 %.1fms", succeeded, requests.count, ms))
         return succeeded > 0
     }
 }

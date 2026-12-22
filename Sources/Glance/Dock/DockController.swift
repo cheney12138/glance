@@ -66,6 +66,10 @@ final class DockController: ObservableObject {
     @Published private(set) var iconRevision: Int = 0
     @Published var launchables: [DockAppsProvider.LaunchableApp] = []
     @Published var showingLaunchSegment: Bool = false
+    /// 环内内容 3D 翻牌角（0 = 正对用户；±`PanelMetrics.ringFlipLimit` = 侧立不可见；只翻内容，绝不转玻璃壳）。
+    @Published var segmentFlipAngle: Double = 0
+    /// 本次段切换的目标段（点击瞬间即更新，供环尾图标立即响应用；`showingLaunchSegment` 在 88° 侧立中点翻换）。
+    @Published var segmentFlipTarget: Bool = false
     @Published var hoveredAppIndex: Int?
     @Published var hoveredLaunchIndex: Int?
     @Published var hoveredTailToggle: Bool = false
@@ -87,6 +91,7 @@ final class DockController: ObservableObject {
     let attentionMonitor = DockAttentionMonitor()
     let peekChipController = DockPeekChipController()
     private var attentionMonitoringEnabled = false
+    private var preferredPeekDisplayByBundleID: [String: CGDirectDisplayID] = [:]
     private var pendingHandoffBundleID: String? = nil
 
     /// 供 App 层统一判断是否正处于 Dock / 托盘 / 探头交互态（避免关闭窗口焦点归还中途抢焦）。
@@ -95,7 +100,7 @@ final class DockController: ObservableObject {
         if trayPanel?.isVisible == true { return true }
         if peekChipController.isPeekVisible { return true }
         if isShowingPersistentStrip && (
-            hoveredAppIndex != nil || hoveredLaunchIndex != nil || hoveredTailToggle || showingLaunchSegment
+            hoveredAppIndex != nil || hoveredLaunchIndex != nil || hoveredTailToggle || showingLaunchSegment || segmentFlipTarget || segmentFlipAngle != 0
         ) {
             return true
         }
@@ -111,6 +116,16 @@ final class DockController: ObservableObject {
     var onWillOpen: (() -> Void)?
     /// 收起后回调（通知边缘传感器复位）。
     var onDidDismiss: (() -> Void)?
+    /// 外部跨屏搬窗期间抑制常驻窗口边界避让（由 `InteractionArbiter` 注入）。
+    var isReserveGuardSuppressed: (() -> Bool)? {
+        get { windowReserveGuard.isSuppressed }
+        set { windowReserveGuard.isSuppressed = newValue }
+    }
+
+    /// 外部跨屏搬窗前/后抑制避让守卫并写入短时窗口冷却，防止延迟 AX 通知将窗拽回。
+    func suppressReserveGuardDuringExternalMove(wids: Set<CGWindowID>) {
+        windowReserveGuard.suppressWindowsDuringExternalMove(wids)
+    }
 
     // MARK: - 常驻模式状态（ADR-0018 方案 A：悬浮常驻 + 全屏自动避让）
 
@@ -169,6 +184,9 @@ final class DockController: ObservableObject {
     var activeScreen: NSScreen?
     var activeDisplayID: CGDirectDisplayID?
     var currentStripContentRect: CGRect?
+    /// 自动隐藏态条带因切段（运行环 ↔ 未启动环）或列表缩短重居中时，把指针甩出新条带后的
+    /// 沿边过渡保活走廊（`oldStripRect ∪ newStripRect`）。指针进入新条带、点外部或收起时即清零。
+    var stripShrinkKeepAliveRect: CGRect?
     var currentTrayContentRect: CGRect?
     /// 侧边 `.rail` 多窗叠卡预先算好的展开内容区：托盘 `NSPanel` 一次性按该高度预分配，
     /// 展开叠卡时零 `setFrame` / 零 backing-store 重建，仅把命中区从收起态扩到此矩形 ✓
@@ -183,6 +201,12 @@ final class DockController: ObservableObject {
     /// morph 的**目标**窗框；非 nil = 正活在「包络窗框」里演弹簧（收尾后清空）。
     /// 它同时是「当前是否处于 morph」的唯一判据（`layoutAndShowStrip` 靠它让路）✓
     var stripMorphTargetWindowFrame: CGRect?
+
+    // MARK: - 段切换翻牌（运行环 ↔ 未启动环内容 3D 翻牌，玻璃壳只做平滑尺寸形变）
+
+    var segmentFlipGeneration: Int = 0
+    var segmentFlipMidWork: DispatchWorkItem?
+    var segmentFlipFinishWork: DispatchWorkItem?
 
     struct CachedGroups {
         var groups: [AppGroup]
@@ -270,6 +294,8 @@ final class DockController: ObservableObject {
         // 不取消就得在队列里白躺到 0.36s（与上面 4 枚定时器同一条纪律）✓
         stripMorphStartWork?.cancel()
         stripMorphFinishWork?.cancel()
+        segmentFlipMidWork?.cancel()
+        segmentFlipFinishWork?.cancel()
         autoHideRefreshWork?.cancel()
         // 4 枚点击/Esc 监听同理：不移除就永久挂着闭包（P3 deinit 泄漏）✗
         if let monitor = outsideGlobalClickMonitor { NSEvent.removeMonitor(monitor) }
@@ -314,6 +340,23 @@ final class DockController: ObservableObject {
         !launchables.isEmpty || showingLaunchSegment
     }
 
+    /// 立即收束在途段切换翻牌（取消中点/收尾任务、递增代次、对齐目标标志并无动画归零翻牌角）。
+    func resetSegmentFlipImmediately() {
+        segmentFlipMidWork?.cancel()
+        segmentFlipMidWork = nil
+        segmentFlipFinishWork?.cancel()
+        segmentFlipFinishWork = nil
+        segmentFlipGeneration &+= 1
+        segmentFlipTarget = showingLaunchSegment
+        if segmentFlipAngle != 0 {
+            var instant = Transaction()
+            instant.disablesAnimations = true
+            withTransaction(instant) {
+                segmentFlipAngle = 0
+            }
+        }
+    }
+
     // MARK: - 公开生命周期接口
 
     /// 开启或关闭程序坞应用提醒微动效（常驻轻探 + 自动隐藏单图标探头与静态微光边线）。
@@ -325,9 +368,32 @@ final class DockController: ObservableObject {
         } else {
             attentionMonitor.stop()
             peekChipController.hideAll()
+            preferredPeekDisplayByBundleID.removeAll()
             attentionByBundleID = [:]
             badgesByBundleID = [:]
         }
+    }
+
+    /// 记录指定应用期望展示屏边探头的显示器 ID（用于从多屏 Dock / ⌘Tab 启动后精准落屏）。
+    func recordPreferredPeekDisplay(_ displayID: CGDirectDisplayID?, forBundleID bundleID: String) {
+        guard !bundleID.isEmpty, let displayID else { return }
+        preferredPeekDisplayByBundleID[bundleID] = displayID
+    }
+
+    /// 供 App 层转发外部（如 ⌘Tab / 三指未启动环）发起的应用启动，0ms 驱动 Dock 启动中动效。
+    func notifyUserLaunched(bundleID: String, preferredDisplayID: CGDirectDisplayID? = nil) {
+        guard attentionMonitoringEnabled, !bundleID.isEmpty, !bundleID.hasPrefix("/") else { return }
+        recordPreferredPeekDisplay(preferredDisplayID, forBundleID: bundleID)
+        attentionMonitor.notifyUserLaunched(bundleID: bundleID)
+        if !isVisible && !isShowingPersistentStrip
+            && peekChipController.currentPeekBundleID != bundleID
+            && !peekChipController.isPeekVisible {
+            resumePeekOrBeaconIfNeeded()
+        }
+    }
+
+    private func preferredPeekScreen(for bundleID: String) -> NSScreen? {
+        preferredPeekDisplayByBundleID[bundleID].flatMap(Self.screen(for:))
     }
 
     func dismissAttention(bundleID: String) {
@@ -339,6 +405,9 @@ final class DockController: ObservableObject {
             guard let self else { return }
             self.attentionByBundleID = states
             self.badgesByBundleID = badges
+            for bid in Array(self.preferredPeekDisplayByBundleID.keys) where states[bid] == nil {
+                self.preferredPeekDisplayByBundleID.removeValue(forKey: bid)
+            }
 
             if self.isVisible && !self.isShowingPersistentStrip {
                 // 自动隐藏态 Dock 正展开在屏上：同步占位槽位与未启动列表
@@ -359,7 +428,7 @@ final class DockController: ObservableObject {
 
             if let latestBid = newlyPulsed.last,
                let item = states[latestBid],
-               let screen = CursorScreenAnchor.cursorScreen ?? NSScreen.main {
+               let screen = self.preferredPeekScreen(for: latestBid) ?? CursorScreenAnchor.cursorScreen ?? NSScreen.main {
                 let slotRect = self.slotIconRect(forBundleID: latestBid, on: screen, position: position)
                 self.peekChipController.showPeek(
                     bundleID: latestBid,
@@ -378,7 +447,7 @@ final class DockController: ObservableObject {
                let candidateBid = self.attentionMonitor.activePeekCandidateBundleID,
                let item = states[candidateBid],
                item.kind == .launching,
-               let screen = CursorScreenAnchor.cursorScreen ?? NSScreen.main {
+               let screen = self.preferredPeekScreen(for: candidateBid) ?? CursorScreenAnchor.cursorScreen ?? NSScreen.main {
                 let slotRect = self.slotIconRect(forBundleID: candidateBid, on: screen, position: position)
                 self.peekChipController.showPeek(
                     bundleID: candidateBid,
@@ -453,7 +522,7 @@ final class DockController: ObservableObject {
         }
         if let candidateBid = attentionMonitor.activePeekCandidateBundleID,
            let item = attentionByBundleID[candidateBid],
-           let screen = CursorScreenAnchor.cursorScreen ?? NSScreen.main {
+           let screen = preferredPeekScreen(for: candidateBid) ?? CursorScreenAnchor.cursorScreen ?? NSScreen.main {
             if peekChipController.currentPeekBundleID != candidateBid || !peekChipController.isPeekVisible {
                 let position = Keys.currentDockPosition
                 let slotRect = slotIconRect(forBundleID: candidateBid, on: screen, position: position)
@@ -903,9 +972,11 @@ final class DockController: ObservableObject {
         guard isVisible, !isShowingPersistentStrip else { return }
         let oldHasToggle = showsTailToggleButton
         let newLaunchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
-        guard !showingLaunchSegment else {
+        guard !showingLaunchSegment, !segmentFlipTarget, segmentFlipAngle == 0 else {
             launchables = newLaunchables
-            if oldHasToggle != showsTailToggleButton,
+            if showingLaunchSegment,
+               segmentFlipAngle == 0, segmentFlipMidWork == nil, segmentFlipFinishWork == nil,
+               oldHasToggle != showsTailToggleButton,
                let screen = activeScreen ?? activeDisplayID.flatMap(Self.screen(for:)) {
                 layoutAndShowStrip(on: screen)
             }
@@ -1135,11 +1206,13 @@ final class DockController: ObservableObject {
         hasRevealedInSession = false
 
         showingLaunchSegment = false
+        resetSegmentFlipImmediately()
         hoveredAppIndex = nil
         hoveredLaunchIndex = nil
         hoveredTailToggle = false
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
+        stripShrinkKeepAliveRect = nil
         resetDiagonalGuard()
         isVisible = true
         LivePreviewPool.shared.setAccepting(true, owner: .dock, gateDelay: 0)
@@ -1443,6 +1516,7 @@ final class DockController: ObservableObject {
         autoHideRefreshWork?.cancel()
         autoHideRefreshWork = nil
         autoHideNeedsCandidatesRefresh = false
+        resetSegmentFlipImmediately()
         stripMorphGeneration &+= 1
         stripMorphStartWork?.cancel()
         stripMorphStartWork = nil
@@ -1475,6 +1549,7 @@ final class DockController: ObservableObject {
 
         // 退场动画期间冻结视觉 @Published 状态，避免第 0 帧触发全体图标弹簧落位与托盘闪空
         currentStripContentRect = nil
+        stripShrinkKeepAliveRect = nil
         currentTrayContentRect = nil
         expandedSideTrayContentRect = nil
         activeScreen = nil
@@ -1497,6 +1572,7 @@ final class DockController: ObservableObject {
             self.selectedWindowIndex = 0
             self.isSideChipStackExpanded = false
             self.showingLaunchSegment = false
+            self.resetSegmentFlipImmediately()
             self.resetDiagonalGuard()
             self.trayContentSize = .zero
             self.groups = []
@@ -1608,6 +1684,13 @@ final class DockController: ObservableObject {
         debouncedRefreshWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isVisible else { return }
+            // ★★ 2026-12-15（病例：⌘Q 退出应用触发系统 didTerminate / didActivate，450ms 后程序坞后台续鲜在
+            //   ⌘Tab 面板悬停途中冲进全屏 AX 枚举 + Dock plist 扫描 + 主线程排序，直接打出 +32.6ms 掉帧）：
+            //   只要 ⌘Tab 面板仍在台上，就让路并延后再刷，绝不抢占面板悬停带宽 ✓
+            if PanelStageProbe.isVisible() {
+                self.scheduleCacheRefreshSoon(markDirty: false)
+                return
+            }
             self.refreshAllDisplaysCacheInBackground()
         }
         debouncedRefreshWork = work
@@ -1616,6 +1699,10 @@ final class DockController: ObservableObject {
     }
 
     private func refreshAllDisplaysCacheInBackground() {
+        if PanelStageProbe.isVisible() {
+            scheduleCacheRefreshSoon(markDirty: false)
+            return
+        }
         let screensSnapshot: [(CGDirectDisplayID, NSScreen)] = NSScreen.screens.compactMap { screen in
             guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
                 return nil
@@ -1634,6 +1721,10 @@ final class DockController: ObservableObject {
 
             await MainActor.run { [weak self] in
                 guard let self, epochAtStart == self.cacheEpoch else { return }
+                if PanelStageProbe.isVisible() {
+                    self.scheduleCacheRefreshSoon(markDirty: false)
+                    return
+                }
                 DockAppsProvider.storeCandidates(candidates)
                 DockAppsProvider.storeRunningSet(running)
                 let updatedAt = CFAbsoluteTimeGetCurrent()
@@ -1808,6 +1899,40 @@ final class DockController: ObservableObject {
             }
         }
         observers.append(iconToken)
+
+        let candidatesToken = NotificationCenter.default.addObserver(
+            forName: DockAppsProvider.candidatesDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let oldHasToggle = self.showsTailToggleButton
+                self.launchables = DockAppsProvider.launchables(excluding: self.effectiveRunningSet())
+                guard self.isVisible,
+                      self.segmentFlipAngle == 0,
+                      self.segmentFlipMidWork == nil,
+                      self.segmentFlipFinishWork == nil,
+                      self.showingLaunchSegment || oldHasToggle != self.showsTailToggleButton,
+                      let screen = self.activeScreen ?? self.activeDisplayID.flatMap(Self.screen(for:)) else {
+                    return
+                }
+                self.layoutAndShowStrip(on: screen)
+            }
+        }
+        observers.append(candidatesToken)
+
+        let ringBlacklistToken = NotificationCenter.default.addObserver(
+            forName: DockAppsProvider.ringBlacklistDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.scheduleCacheRefreshSoon(markDirty: true)
+            }
+        }
+        observers.append(ringBlacklistToken)
     }
 
     static func screen(for displayID: CGDirectDisplayID) -> NSScreen? {

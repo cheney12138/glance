@@ -104,8 +104,41 @@ func mirrorStdoutToLogFileIfTracing() {
     let fmt = DateFormatter()
     fmt.locale = Locale(identifier: "zh_CN"); fmt.dateFormat = "MM-dd HH:mm:ss"
     let rotateNote = rotated ? "（旧日志已轮转至 \(LogRotationPolicy.backupFilename)）" : ""
-    print("──────── 新一次启动 \(fmt.string(from: Date())) \(TimeZone.current.identifier)\(rotateNote) ────────")
+    print("──────── 新一次启动 v\(AppBuildIdentity.displayVersion) (\(AppBuildIdentity.diagnosticBuildNumber)) \(fmt.string(from: Date())) \(TimeZone.current.identifier)\(rotateNote) ────────")
     FileHandle.standardError.write("Glance trace 日志 → \(url.path)\n".data(using: .utf8)!)
+}
+
+/// 应用版本展示口径（全 App 唯一出处）。
+///
+/// 病例（2026-12-22）：本地工作区在 `v1.3.1.3` 发版后继续开发并跑 `Tools/run.sh`（Debug 配置），
+/// `CFBundleShortVersionString` 仍停留在 `1.3.1.3`，导致本机界面与用户线上正式版撞号却界面不同。
+/// 约定：凡 Debug 配置或直接从 `DerivedData` 启动的本地构建一律自动附加 `-dev` 后缀；
+/// 正式发版（`Tools/release.sh` → Release DMG 安装包）不带 `-dev`。
+enum AppBuildIdentity {
+    static let isLocalDevBuild: Bool = {
+        #if DEBUG
+        return true
+        #else
+        return Bundle.main.bundlePath.contains("/DerivedData/")
+        #endif
+    }()
+
+    static let rawShortVersion: String = {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    }()
+
+    static let rawBuildNumber: String = {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+    }()
+
+    static var displayVersion: String {
+        guard !rawShortVersion.isEmpty else { return isLocalDevBuild ? "dev" : "?" }
+        return isLocalDevBuild ? "\(rawShortVersion)-dev" : rawShortVersion
+    }
+
+    static var diagnosticBuildNumber: String {
+        rawBuildNumber.isEmpty ? "?" : rawBuildNumber
+    }
 }
 
 /// 事件级 / 帧级诊断的**总开关**(全 App 唯一来源)。两个入口:

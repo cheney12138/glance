@@ -59,40 +59,179 @@ public enum ScreenMovePolicy {
     /// 撑满门槛(**面积占比**,默认 0.5):0 = 全部撑满(≈ 09-22 旧默认),1 = 全部保持(≈ keepSize)。
     /// `var` 只是给 App 侧喂档位的口子;纯函数一律走参数 ✓
     public static var fillMinRatio: Double = 0.5
+    /// 贴边吸附容差（与 `DockAlwaysOnPolicy` 保持一致，覆盖 macOS Sequoia 8pt 平铺边距）。
+    public static let snapTolerance: CGFloat = 12
+
+    /// 跨屏搬窗的尺寸意图分类，供执行器与事后对位器（`reconcileAchievedOrigin`）共用。
+    public enum SizingIntent: String, Equatable, Sendable {
+        case fillScreen
+        case preserveTiledProportion
+        case fitToTarget
+        case keepSize
+    }
+
+    /// `planFrame` 的纯函数输出：目标整点矩形、是否需要调整尺寸、以及此次尺寸意图。
+    public struct PlannedFrame: Equatable, Sendable {
+        public var frame: CGRect
+        public var resize: Bool
+        public var intent: SizingIntent
+
+        public init(frame: CGRect, resize: Bool, intent: SizingIntent) {
+            self.frame = frame
+            self.resize = resize
+            self.intent = intent
+        }
+    }
+
+    private static func roundedRect(_ rect: CGRect) -> CGRect {
+        CGRect(
+            x: rect.origin.x.rounded(),
+            y: rect.origin.y.rounded(),
+            width: max(1, rect.width.rounded()),
+            height: max(1, rect.height.rounded())
+        )
+    }
 
     /// **要不要撑满**(纯函数):窗口面积 / 源屏可见区面积 > 门槛(**严格大于**)。
     /// 用**面积**而不是宽/高分别卡:半屏贴边的窗(50%×100%)占比正好 0.5 ——
     /// 用户口径是"**超过** 1/2 才全屏" ⇒ 边界归**保持**(0.5 不撑 ✓);
     /// 想让它撑 ⇒ 门槛调低一格(如 49)✓
     public static func shouldFill(window: CGSize, inVisible source: CGSize, minRatio: Double) -> Bool {
+        guard minRatio < 1.0 else { return false }
         let wa = max(window.width, 0) * max(window.height, 0)
         let sa = max(source.width, 1) * max(source.height, 1)
         return wa / sa > minRatio
     }
 
-    /// 目标 frame：
-    ///  · `.fillScreen` ⇒ **就是目标矩形本身**（可见区 ⇒ 自动避开菜单栏与 Dock ✓；位置与源尺寸无关 ✓）
-    ///  · `.keepSize`   ⇒ 尺寸不变，位置按 `landing` 算，再夹紧 ✓
+    /// 跨屏落点与尺寸规划（三姿态纯函数，输出均为整点坐标）：
+    ///  1. **Full-Fill**（`.fillScreen`，或 `.adaptive` 且面积占比超限 / 宽高均 ≥ 92%）：铺满目标可见区。
+    ///  2. **Edge-Tiled / Axis-Spanning**（`.adaptive` 且贴合源屏轴/边）：按比例与贴边边距重铺至目标屏。
+    ///  3. **Floating / KeepSize**：不超过目标可见区尺寸（超限则缩至能放下），并按剩余活动空间双射映射位置。
+    public static func planFrame(current: CGRect, source: CGRect, target: CGRect,
+                                 placement: Placement = defaultPlacement,
+                                 landing: Landing = defaultLanding,
+                                 fillMinRatio: Double = ScreenMovePolicy.fillMinRatio) -> PlannedFrame {
+        let isNearFullSource = fillMinRatio < 1.0
+            && source.width > 1 && source.height > 1
+            && current.width >= source.width * 0.92
+            && current.height >= source.height * 0.92
+        let isFullFill = placement == .fillScreen
+            || (placement == .adaptive
+                && (shouldFill(window: current.size, inVisible: source.size, minRatio: fillMinRatio)
+                    || isNearFullSource))
+        if isFullFill {
+            return PlannedFrame(frame: roundedRect(target), resize: true, intent: .fillScreen)
+        }
+
+        if placement == .adaptive, fillMinRatio < 1.0, source.width > 1, source.height > 1 {
+            let touchesTop = current.minY <= source.minY + snapTolerance
+            let touchesBottom = current.maxY >= source.maxY - snapTolerance
+            let touchesLeft = current.minX <= source.minX + snapTolerance
+            let touchesRight = current.maxX >= source.maxX - snapTolerance
+            let spansHeight = touchesTop && touchesBottom
+            let spansWidth = touchesLeft && touchesRight
+
+            if spansHeight && (touchesLeft || touchesRight) {
+                let topMargin = min(max(current.minY - source.minY, 0), snapTolerance)
+                let bottomMargin = min(max(source.maxY - current.maxY, 0), snapTolerance)
+                let newH = max(1, (target.height - topMargin - bottomMargin).rounded())
+                let newY = (target.minY + topMargin).rounded()
+                let widthRatio = min(max(current.width / source.width, 0.05), 1.0)
+                var newW = max(1, min(target.width.rounded(), max(1, (target.width * widthRatio).rounded())))
+                let newX: CGFloat
+                if touchesLeft && !touchesRight {
+                    let leftMargin = min(max(current.minX - source.minX, 0), snapTolerance)
+                    newX = (target.minX + leftMargin).rounded()
+                    newW = max(1, min(newW, (target.maxX - newX).rounded()))
+                } else if touchesRight && !touchesLeft {
+                    let rightMargin = min(max(source.maxX - current.maxX, 0), snapTolerance)
+                    newW = max(1, min(newW, (target.width - rightMargin).rounded()))
+                    newX = (target.maxX - rightMargin - newW).rounded()
+                } else {
+                    newX = target.minX.rounded()
+                }
+                let out = roundedRect(CGRect(x: newX, y: newY, width: newW, height: newH))
+                let needsResize = abs(out.width - current.width) > 0.5 || abs(out.height - current.height) > 0.5
+                return PlannedFrame(frame: out, resize: needsResize, intent: .preserveTiledProportion)
+            } else if spansHeight {
+                let topMargin = min(max(current.minY - source.minY, 0), snapTolerance)
+                let bottomMargin = min(max(source.maxY - current.maxY, 0), snapTolerance)
+                let newH = max(1, (target.height - topMargin - bottomMargin).rounded())
+                let newY = (target.minY + topMargin).rounded()
+                let newW = max(1, min(current.width, target.width).rounded())
+                let rawX: CGFloat
+                switch landing {
+                case .relative:
+                    let slackSrcX = source.width - current.width
+                    let rx = slackSrcX > 1 ? min(max((current.minX - source.minX) / slackSrcX, 0), 1) : 0.5
+                    rawX = (target.minX + rx * max(0, target.width - newW)).rounded()
+                case .center:
+                    rawX = (target.midX - newW / 2).rounded()
+                }
+                let clampedX = min(max(rawX, target.minX), max(target.minX, target.maxX - newW)).rounded()
+                let out = roundedRect(CGRect(x: clampedX, y: newY, width: newW, height: newH))
+                let needsResize = abs(out.width - current.width) > 0.5 || abs(out.height - current.height) > 0.5
+                return PlannedFrame(frame: out, resize: needsResize, intent: .preserveTiledProportion)
+            } else if spansWidth && (touchesTop || touchesBottom) {
+                let leftMargin = min(max(current.minX - source.minX, 0), snapTolerance)
+                let rightMargin = min(max(source.maxX - current.maxX, 0), snapTolerance)
+                let newW = max(1, (target.width - leftMargin - rightMargin).rounded())
+                let newX = (target.minX + leftMargin).rounded()
+                let heightRatio = min(max(current.height / source.height, 0.05), 1.0)
+                var newH = max(1, min(target.height.rounded(), max(1, (target.height * heightRatio).rounded())))
+                let newY: CGFloat
+                if touchesTop && !touchesBottom {
+                    let topMargin = min(max(current.minY - source.minY, 0), snapTolerance)
+                    newY = (target.minY + topMargin).rounded()
+                    newH = max(1, min(newH, (target.maxY - newY).rounded()))
+                } else if touchesBottom && !touchesTop {
+                    let bottomMargin = min(max(source.maxY - current.maxY, 0), snapTolerance)
+                    newH = max(1, min(newH, (target.height - bottomMargin).rounded()))
+                    newY = (target.maxY - bottomMargin - newH).rounded()
+                } else {
+                    newY = target.minY.rounded()
+                }
+                let out = roundedRect(CGRect(x: newX, y: newY, width: newW, height: newH))
+                let needsResize = abs(out.width - current.width) > 0.5 || abs(out.height - current.height) > 0.5
+                return PlannedFrame(frame: out, resize: needsResize, intent: .preserveTiledProportion)
+            }
+        }
+
+        // Posture 3: Floating / KeepSize
+        let outW = max(1, min(current.width, target.width).rounded())
+        let outH = max(1, min(current.height, target.height).rounded())
+        let needsResize = abs(outW - current.width) > 0.5 || abs(outH - current.height) > 0.5
+        let x: CGFloat
+        let y: CGFloat
+        switch landing {
+        case .relative:
+            let slackSrcX = source.width - current.width
+            let rx = slackSrcX > 1 ? min(max((current.minX - source.minX) / slackSrcX, 0), 1) : 0.5
+            x = (target.minX + rx * max(0, target.width - outW)).rounded()
+            let slackSrcY = source.height - current.height
+            let ry = slackSrcY > 1 ? min(max((current.minY - source.minY) / slackSrcY, 0), 1) : 0.0
+            y = (target.minY + ry * max(0, target.height - outH)).rounded()
+        case .center:
+            x = (target.midX - outW / 2).rounded()
+            y = (target.midY - outH / 2).rounded()
+        }
+        let clamped = roundedRect(clamp(CGRect(x: x, y: y, width: outW, height: outH), into: target))
+        return PlannedFrame(frame: clamped, resize: needsResize, intent: needsResize ? .fitToTarget : .keepSize)
+    }
+
+    /// 目标 frame：委托 `planFrame(...).frame`。
     public static func targetFrame(current: CGRect, source: CGRect, target: CGRect,
                                    placement: Placement = defaultPlacement,
                                    landing: Landing = defaultLanding,
                                    fillMinRatio: Double = ScreenMovePolicy.fillMinRatio) -> CGRect {
-        let effective: Placement = placement == .adaptive
-            ? (shouldFill(window: current.size, inVisible: source.size, minRatio: fillMinRatio)
-               ? .fillScreen : .keepSize)
-            : placement
-        if effective == .fillScreen { return target }
-        let size = current.size
-        var origin: CGPoint
-        switch landing {
-        case .relative:
-            let rx = source.width > 0 ? (current.minX - source.minX) / source.width : 0
-            let ry = source.height > 0 ? (current.minY - source.minY) / source.height : 0
-            origin = CGPoint(x: target.minX + rx * target.width, y: target.minY + ry * target.height)
-        case .center:
-            origin = CGPoint(x: target.midX - size.width / 2, y: target.midY - size.height / 2)
-        }
-        return clamp(CGRect(origin: origin, size: size), into: target)
+        planFrame(
+            current: current,
+            source: source,
+            target: target,
+            placement: placement,
+            landing: landing,
+            fillMinRatio: fillMinRatio
+        ).frame
     }
 
     /// 夹进目标矩形（见文件头第 3 条 ✓）
@@ -123,7 +262,7 @@ public enum ScreenMovePolicy {
     /// ⇒ 24pt 是切定了,唯一能选的是**切哪边**。按本仓"锚定只能用固定边 / 或居中"的口径,给三档 ✓
     ///
     /// ⚠️ 这是个**视觉决定**,所以做成可试档位、默认 = 现状(切右边)✓ —— 由用户看过再定 ✓
-    public enum OverflowRule: String, CaseIterable {
+    public enum OverflowRule: String, CaseIterable, Sendable {
         /// **保住左沿**(现状 ✓ = 左边不切,右边超出去)。macOS 的红绿灯在左边 ⇒ 这一档不碰它们 ✓
         case keepLeft
         /// **居中**:两边各切一半(本例各 12pt)—— 读起来像"故意的" ✓
@@ -154,8 +293,78 @@ public enum ScreenMovePolicy {
             case .keepRight: x = target.maxX - achieved.width
             }
         }
-        let y = achieved.height > target.height ? target.minY : target.minY
-        return CGPoint(x: x, y: y)
+        let y = target.minY.rounded()
+        return CGPoint(x: x.rounded(), y: y)
+    }
+
+    /// 根据 App 实际接受的尺寸（受最小/最大尺寸、固定宽高或字符网格约束）重新校准落点原点：
+    ///  1. 超出目标矩形（`> target + 2pt`）：宽超按 `overflowRule`，高超保住上沿 `target.minY`；未超那轴夹进目标区。
+    ///  2. 本意撑满（`.fillScreen`）但 App 上限导致显著偏小（`> 16pt`）：居中显示而非悬在左上角。
+    ///  3. 其余情况：夹进目标区，并在右贴边平铺场景保持右侧对齐。
+    public static func reconcileAchievedOrigin(planned: PlannedFrame,
+                                               achieved: CGSize,
+                                               in target: CGRect,
+                                               overflowRule: OverflowRule) -> CGPoint {
+        if achieved.width > target.width + 2 || achieved.height > target.height + 2 {
+            let x: CGFloat
+            if achieved.width > target.width + 2 {
+                switch overflowRule {
+                case .keepLeft:  x = target.minX
+                case .center:    x = target.midX - achieved.width / 2
+                case .keepRight: x = target.maxX - achieved.width
+                }
+            } else {
+                x = min(max(planned.frame.minX, target.minX), max(target.minX, target.maxX - achieved.width))
+            }
+
+            let y: CGFloat
+            if achieved.height > target.height + 2 {
+                y = target.minY
+            } else {
+                y = min(max(planned.frame.minY, target.minY), max(target.minY, target.maxY - achieved.height))
+            }
+            return CGPoint(x: x.rounded(), y: y.rounded())
+        }
+
+        if planned.intent == .fillScreen
+            && (target.width - achieved.width > 16 || target.height - achieved.height > 16) {
+            return CGPoint(
+                x: max(target.minX, target.midX - achieved.width / 2).rounded(),
+                y: max(target.minY, target.midY - achieved.height / 2).rounded()
+            )
+        }
+
+        let isRightSnapped = planned.intent == .preserveTiledProportion
+            && abs(planned.frame.maxX - target.maxX) <= snapTolerance
+            && planned.frame.minX > target.minX + snapTolerance
+        let desiredX: CGFloat
+        if isRightSnapped {
+            let rightMargin = max(0, target.maxX - planned.frame.maxX)
+            desiredX = target.maxX - rightMargin - achieved.width
+        } else {
+            desiredX = planned.frame.minX
+        }
+        let isBottomSnapped = planned.intent == .preserveTiledProportion
+            && abs(planned.frame.maxY - target.maxY) <= snapTolerance
+            && planned.frame.minY > target.minY + snapTolerance
+        let desiredY: CGFloat
+        if isBottomSnapped {
+            let bottomMargin = max(0, target.maxY - planned.frame.maxY)
+            desiredY = target.maxY - bottomMargin - achieved.height
+        } else {
+            desiredY = planned.frame.minY
+        }
+        let x = min(max(desiredX, target.minX), max(target.minX, target.maxX - achieved.width))
+        let y = min(max(desiredY, target.minY), max(target.minY, target.maxY - achieved.height))
+        return CGPoint(x: x.rounded(), y: y.rounded())
+    }
+
+    /// 判断两帧矩形在容差内是否已收敛，供执行器探测 App 约束上限并提前结束重试。
+    public static func hasConverged(first: CGRect, second: CGRect, tolerance: CGFloat = 1.5) -> Bool {
+        abs(first.minX - second.minX) <= tolerance
+            && abs(first.minY - second.minY) <= tolerance
+            && abs(first.width - second.width) <= tolerance
+            && abs(first.height - second.height) <= tolerance
     }
 
     /// 下一块屏（多屏循环 ✓；只有一块屏 ⇒ nil ⇒ 调用方什么都不做 ✓）
@@ -182,11 +391,13 @@ public enum ScreenMovePolicy {
         public var id: UInt32
         public var targetFrame: CGRect
         public var resize: Bool
+        public var intent: SizingIntent
 
-        public init(id: UInt32, targetFrame: CGRect, resize: Bool) {
+        public init(id: UInt32, targetFrame: CGRect, resize: Bool, intent: SizingIntent = .keepSize) {
             self.id = id
             self.targetFrame = targetFrame
             self.resize = resize
+            self.intent = intent
         }
     }
 
@@ -204,24 +415,20 @@ public enum ScreenMovePolicy {
         for c in candidates {
             guard seen.insert(c.id).inserted else { continue }
             guard !c.isMinimized, c.bounds.width > 1, c.bounds.height > 1 else { continue }
-            let resize: Bool
-            switch placement {
-            case .fillScreen:
-                resize = true
-            case .keepSize:
-                resize = false
-            case .adaptive:
-                resize = shouldFill(window: c.bounds.size, inVisible: sourceVisible.size, minRatio: fillMinRatio)
-            }
-            let frame = targetFrame(
+            let plannedFrame = planFrame(
                 current: c.bounds,
                 source: sourceVisible,
                 target: targetVisible,
-                placement: resize ? .fillScreen : .keepSize,
+                placement: placement,
                 landing: landing,
                 fillMinRatio: fillMinRatio
             )
-            planned.append(PlannedWindowMove(id: c.id, targetFrame: frame, resize: resize))
+            planned.append(PlannedWindowMove(
+                id: c.id,
+                targetFrame: plannedFrame.frame,
+                resize: plannedFrame.resize,
+                intent: plannedFrame.intent
+            ))
         }
         return planned
     }

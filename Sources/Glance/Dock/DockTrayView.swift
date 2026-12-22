@@ -96,7 +96,9 @@ struct DockTrayView: View {
                             metrics: m,
                             selected: index == selIndex,
                             showsChip: true,
-                            sessionToken: controller.glassEpoch
+                            sessionToken: controller.glassEpoch,
+                            allowOpticalGhost: windows.count == 1,
+                            opticalAnchor: .bottom
                         )
                         .onHover { inside in
                             if inside {
@@ -147,7 +149,9 @@ struct DockTrayView: View {
                                 selected: index == selIndex,
                                 showsChip: true,
                                 chipWidthOverride: m.sideChipWidth(forMaxCardWidth: box.width),
-                                sessionToken: controller.glassEpoch
+                                sessionToken: controller.glassEpoch,
+                                allowOpticalGhost: windows.count == 1,
+                                opticalAnchor: .bottom
                             )
                             .onHover { inside in
                                 if inside {
@@ -186,7 +190,9 @@ struct DockTrayView: View {
                 metrics: m,
                 selected: true,
                 showsChip: false,
-                sessionToken: controller.glassEpoch
+                sessionToken: controller.glassEpoch,
+                allowOpticalGhost: true,
+                opticalAnchor: .center
             )
             .frame(width: slotW, height: slotH, alignment: .center)
             .contentShape(Rectangle())
@@ -230,7 +236,9 @@ struct DockTrayView: View {
                 metrics: m,
                 selected: true,
                 showsChip: false,
-                sessionToken: controller.glassEpoch
+                sessionToken: controller.glassEpoch,
+                allowOpticalGhost: true,
+                opticalAnchor: .bottom
             )
             .frame(width: geom.columnWidth, height: geom.slotHeight, alignment: .bottom)
             .contentShape(Rectangle())
@@ -270,9 +278,10 @@ private struct DockThumbCard: View {
     /// 侧边程序坞单窗芯片与多窗叠卡芯片共用同一自适应宽度；底部模式传 nil 维持与卡片等宽。
     var chipWidthOverride: CGFloat? = nil
     var sessionToken: Int = 0
+    var allowOpticalGhost: Bool = true
+    var opticalAnchor: UnitPoint = .center
 
     @State private var hovered = false
-    @State private var morphBlur = CardMorphBlurState()
 
     private var image: NSImage? {
         window.isMinimized ? nil : snapshotter.cache[window.wid]
@@ -283,11 +292,6 @@ private struct DockThumbCard: View {
     private var liveFrame: CGImage? {
         guard !window.isMinimized else { return nil }
         return LivePreviewPool.enabled ? liveBox.image : nil
-    }
-
-    private var morphSourceCG: CGImage? {
-        if let liveFrame { return liveFrame }
-        return image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
     }
 
     private var displayTitle: String {
@@ -339,7 +343,6 @@ private struct DockThumbCard: View {
         .opacity(isActive ? 1.0 : 0.86)
         .saturation(window.isMinimized ? 0 : (isActive ? 1.0 : 0.90))
         .brightness(window.isMinimized ? -0.05 : 0)
-        .cardMorphBlur(morphBlur, box: box)
         .frame(width: box.width, height: box.height)
         .clipped()
         .overlay(alignment: .topTrailing) {
@@ -375,16 +378,25 @@ private struct DockThumbCard: View {
                 .fill(PanelColors.thumbBg)
                 .elevation(isActive ? .thumbLift : .thumb)
         }
-        .scaleEffect(isActive ? 1.02 : 0.98, anchor: .bottom)
-        .animation(MotionPolicy.animation(.easeOut(duration: 0.14)), value: isActive)
-        .cardSizeMorph(
+        .cardOpticalSwap(
             box: box,
             wid: window.wid,
             sessionToken: sessionToken,
-            anchor: .bottom,
-            blurState: $morphBlur,
-            sourceImage: { morphSourceCG }
+            cornerRadius: metrics.rThumb,
+            anchor: opticalAnchor,
+            isHidden: false,
+            isMinimized: window.isMinimized,
+            allowGhost: allowOpticalGhost,
+            shadowLevel: isActive ? .thumbLift : .thumb,
+            imageForWindow: { targetWID, _ in
+                if LivePreviewPool.enabled, let live = LivePreviewPool.shared.box(for: targetWID).image {
+                    return live
+                }
+                return snapshotter.cache[targetWID]?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            }
         )
+        .scaleEffect(isActive ? 1.02 : 0.98, anchor: .bottom)
+        .animation(MotionPolicy.animation(.easeOut(duration: 0.14)), value: isActive)
     }
 
     private var chipView: some View {

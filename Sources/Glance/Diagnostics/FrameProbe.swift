@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import GlanceCore
 import QuartzCore
 
@@ -33,6 +34,19 @@ final class FrameProbe: NSObject {
     private var label = ""
     /// 本轮探针开跑时的进程时刻(ms)—— 长帧直方图的事件对时锚点
     private var startUptimeMs: Double = 0
+    private var preCAObserver: CFRunLoopObserver?
+    private var postCAObserver: CFRunLoopObserver?
+    private var runLoopWakeAt: CFTimeInterval = 0
+    private var runLoopWakeCpu: Double = 0
+    private var preCAEndAt: CFTimeInterval = 0
+    private var maxBusyWall: Double = 0
+    private var maxBusyPreCA: Double = 0
+    private var maxBusyCA: Double = 0
+    private var maxBusyCpu: Double = 0
+
+    private static func currentThreadCpuSeconds() -> Double {
+        Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1_000_000_000.0
+    }
 
     private var enabled: Bool { isTraceEnabled }
 
@@ -43,7 +57,58 @@ final class FrameProbe: NSObject {
         // 面板在哪块屏上,就按哪块屏的节拍判定(`maximumFramesPerSecond`,macOS 12+)
         nominalFps = Double((view.window?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 60)
         last = 0
+        runLoopWakeAt = 0
+        runLoopWakeCpu = 0
+        preCAEndAt = 0
+        maxBusyWall = 0
+        maxBusyPreCA = 0
+        maxBusyCA = 0
+        maxBusyCpu = 0
         intervals.removeAll(keepingCapacity: true)
+        // order = 1_500_000（早于 CoreAnimation `CA::Transaction::commit` 的 2_000_000）用来切分「事件/Swift 代码」与「CA 提交」
+        let preObs = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            true,
+            1_500_000
+        ) { [weak self] _, _ in
+            guard let self, self.runLoopWakeAt > 0 else { return }
+            self.preCAEndAt = CACurrentMediaTime()
+        }
+        if let preObs {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), preObs, .commonModes)
+            preCAObserver = preObs
+        }
+        let activities: CFRunLoopActivity = [.afterWaiting, .beforeWaiting]
+        // order = 3_000_000（晚于 CoreAnimation `CA::Transaction::commit` 的 2_000_000），完整覆盖 SwiftUI 布局与提交耗时
+        let obs = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, activities.rawValue, true, 3_000_000) { [weak self] _, activity in
+            guard let self else { return }
+            if activity.contains(.afterWaiting) {
+                self.runLoopWakeAt = CACurrentMediaTime()
+                self.runLoopWakeCpu = Self.currentThreadCpuSeconds()
+                self.preCAEndAt = 0
+            } else if activity.contains(.beforeWaiting), self.runLoopWakeAt > 0 {
+                let now = CACurrentMediaTime()
+                let cpuNow = Self.currentThreadCpuSeconds()
+                let totalWall = max(0, now - self.runLoopWakeAt)
+                let totalCpu = max(0, cpuNow - self.runLoopWakeCpu)
+                let preWall = self.preCAEndAt > 0 ? max(0, self.preCAEndAt - self.runLoopWakeAt) : totalWall
+                let caWall = self.preCAEndAt > 0 ? max(0, now - self.preCAEndAt) : 0
+                if totalWall > self.maxBusyWall {
+                    self.maxBusyWall = totalWall
+                    self.maxBusyPreCA = preWall
+                    self.maxBusyCA = caWall
+                    self.maxBusyCpu = totalCpu
+                }
+                self.runLoopWakeAt = 0
+                self.runLoopWakeCpu = 0
+                self.preCAEndAt = 0
+            }
+        }
+        if let obs {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), obs, .commonModes)
+            postCAObserver = obs
+        }
         let l = view.displayLink(target: self, selector: #selector(tick(_:)))
         l.add(to: .main, forMode: .common)
         link = l
@@ -54,6 +119,21 @@ final class FrameProbe: NSObject {
         guard link != nil else { return }
         link?.invalidate()
         link = nil
+        if let obs = preCAObserver {
+            CFRunLoopRemoveObserver(CFRunLoopGetMain(), obs, .commonModes)
+            preCAObserver = nil
+        }
+        if let obs = postCAObserver {
+            CFRunLoopRemoveObserver(CFRunLoopGetMain(), obs, .commonModes)
+            postCAObserver = nil
+        }
+        runLoopWakeAt = 0
+        runLoopWakeCpu = 0
+        preCAEndAt = 0
+        maxBusyWall = 0
+        maxBusyPreCA = 0
+        maxBusyCA = 0
+        maxBusyCpu = 0
         guard enabled, intervals.count > 5 else { intervals.removeAll(); return }
         // ★★ 2026-09-24 病例(用户实报「点空白处关面板响应很慢、指针 loading」):
         //   `longFrame`/`cadenceMs` 是**计算属性**,每取一次 = suffix(240)+filter+sorted 一套;
@@ -132,19 +212,47 @@ final class FrameProbe: NSObject {
     @objc private func tick(_ link: CADisplayLink) {
         let now = CACurrentMediaTime()
         defer { last = now }
-        guard last > 0 else { return }
+        guard last > 0 else {
+            maxBusyWall = 0
+            maxBusyPreCA = 0
+            maxBusyCA = 0
+            maxBusyCpu = 0
+            return
+        }
         let dt = now - last
         intervals.append(dt)
         // ★ 归因计数:**每一拍都取走**(不然计数会跨拍累积 —— 2026-09-21 实测把自己骗了一次:
         //   日志里出现"直播新帧 8",而 10fps 的一扇窗**不可能**在一拍里交 8 张 ⇒
         //   那是我自己攒出来的 ✗。现在:每拍取走、只在悬停窗口里打印。
         let live = MainActor.assumeIsolated { LivePreviewPool.shared.takeIngested() }
-        // 悬停后 200ms 内的每一拍都单独记一行 ⇒ hover 的真实代价(含 SwiftUI 重建卡片/取图/布局/绘制)
+        var frameBusy = maxBusyWall
+        var framePreCA = maxBusyPreCA
+        var frameCA = maxBusyCA
+        var frameCpu = maxBusyCpu
+        if runLoopWakeAt > 0 {
+            let curWall = max(0, now - runLoopWakeAt)
+            if curWall > frameBusy {
+                frameBusy = curWall
+                framePreCA = curWall
+                frameCA = 0
+                frameCpu = max(0, Self.currentThreadCpuSeconds() - runLoopWakeCpu)
+            }
+        }
+        maxBusyWall = 0
+        maxBusyPreCA = 0
+        maxBusyCA = 0
+        maxBusyCpu = 0
+        // 悬停后 320ms 内的每一拍都单独记一行（覆盖 260ms 退场/滑动弹簧）⇒ hover 的真实代价(含 SwiftUI 重建卡片/取图/布局/绘制)
         let sinceHover = now - Self.lastHoverMark
-        if Self.lastHoverMark > 0, sinceHover < 0.2 {
+        if Self.lastHoverMark > 0, sinceHover < 0.32 {
+            let busySuffix = dt * 1000 >= 22.0
+                ? String(format: " · 主线程忙 %.1fms(前 %.1f · CA %.1f · CPU %.1f)",
+                         frameBusy * 1000, framePreCA * 1000, frameCA * 1000, frameCpu * 1000)
+                : ""
             // 读法:`+33.2ms (悬停后 8ms · 直播新帧 2)` ⇒ 这一拍确实在换卡面图 ✓;
             //       `… 直播新帧 0` 却慢 ⇒ 与收帧无关,去查布局/阴影/玻璃/重绘。
-            glog(String(format: "[悬停拍] +%.1fms (悬停后 %.0fms · 直播新帧 %d)", dt * 1000, sinceHover * 1000, live))
+            glog(String(format: "[悬停拍] +%.1fms (悬停后 %.0fms · 直播新帧 %d)%@",
+                        dt * 1000, sinceHover * 1000, live, busySuffix))
         }
     }
 }

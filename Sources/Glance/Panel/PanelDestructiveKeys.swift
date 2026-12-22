@@ -38,26 +38,47 @@ extension PanelController {
         invalidateWarmScreenCaches()
         guard isVisible, !movedWIDs.isEmpty else { return }
         var next: [AppGroup] = []
-        for group in groups {
+        var removedGroup: (index: Int, group: AppGroup)?
+        for (index, group) in groups.enumerated() {
             guard group.pid == pid else { next.append(group); continue }
             let remaining = group.windows.filter { !movedWIDs.contains($0.wid) }
             if !remaining.isEmpty {
                 next.append(AppGroup(pid: group.pid, appName: group.appName,
                                      bundleID: group.bundleID, windows: remaining))
+            } else {
+                removedGroup = (index: index, group: group)
             }
         }
         let before = groups.reduce(0) { $0 + $1.windows.count }
         let after = next.reduce(0) { $0 + $1.windows.count }
         guard next.count != groups.count || after != before else { return }
-        applyList(next, keepPID: nil, keepWin: 0, forceReshoot: false, resizeWindow: false)
+        purgedWIDs.formUnion(movedWIDs)
+        if let removed = removedGroup, next.count < groups.count, !next.isEmpty {
+            let wasSelected = (removed.index == appIndex && !entrySelected)
+            let removedMark = mark(for: removed.group.pid)
+            applyList(next, keepPID: nil, keepWin: 0, forceReshoot: false, resizeWindow: false)
+            startExitingRingSlot(for: removed.group, removedIndex: removed.index,
+                                 wasSelected: wasSelected, mark: removedMark)
+        } else {
+            applyList(next, keepPID: nil, keepWin: 0, forceReshoot: false, resizeWindow: false)
+        }
     }
 
-    /// 整组送屏落地后失效热缓存；若面板仍可见则异步重枚举对账。
-    func reconcileAfterScreenMove() {
+    /// 整组送屏落地后失效热缓存；延迟释放 `purgedWIDs` 并若面板仍可见则异步重枚举对账。
+    func reconcileAfterScreenMove(movedWIDs: Set<CGWindowID> = []) {
         invalidateWarmScreenCaches()
-        if isVisible {
-            refreshAfterAction(delay: 0.15, resizeWindow: false)
+        guard isVisible else {
+            purgedWIDs.subtract(movedWIDs)
+            return
         }
+        if !movedWIDs.isEmpty {
+            let generation = beginGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                guard let self, self.beginGeneration == generation else { return }
+                self.purgedWIDs.subtract(movedWIDs)
+            }
+        }
+        refreshAfterAction(delay: 0.15, resizeWindow: false)
     }
 
     /// **乐观本地摘除** —— 这一条是病例逼出来的,别删:
@@ -106,7 +127,16 @@ extension PanelController {
               + "\(next.count) 个 App / \(after) 窗")
         // 乐观摘除直接落本地列表，不走 `applyRefreshed`（跳过主线程同步 `reconcileMinimizedMarks` AX IPC、
         // 冗余 MRU 重排与强制重拍；真实系统对账交给 0.18s 后的异步 `refreshAfterAction` ✓）
-        applyList(next, keepPID: nil, keepWin: winIndex, forceReshoot: false, resizeWindow: resizeWindow)
+        if op == .quit, next.count < groups.count, !next.isEmpty,
+           let removedIndex = groups.firstIndex(where: { $0.pid == g.pid }) {
+            let wasSelected = (removedIndex == appIndex && !entrySelected)
+            let removedMark = mark(for: g.pid)
+            applyList(next, keepPID: nil, keepWin: winIndex, forceReshoot: false, resizeWindow: resizeWindow)
+            startExitingRingSlot(for: g, removedIndex: removedIndex,
+                                 wasSelected: wasSelected, mark: removedMark)
+        } else {
+            applyList(next, keepPID: nil, keepWin: winIndex, forceReshoot: false, resizeWindow: resizeWindow)
+        }
     }
 
     private func trafficOp(_ wid: CGWindowID, _ op: DestructiveOp) {
@@ -138,14 +168,18 @@ extension PanelController {
         switch op {
         case .quit:
             glog("[T12] 退出应用: \(g.appName)")
+            FrameProbe.lastHoverMark = CACurrentMediaTime()
             quitPIDs.insert(g.pid) // 先记后杀:0.18s 后那次重枚举不许把它捞回来(见 quitPIDs 的病例)
-            WindowFocuser.quitApp(pid: g.pid)
             // ★ 立即摘组(不再"留空位再补"):留位那版实测读起来是
             //   「App 已经没了 → 等一下 → 环才变形」,中间那段空档用户直接点了出来
             //   (「到环缩短动效有个间隔,间隔有点长了,杀掉 app 消失同步去变形」)。
-            //   ⇒ 退出与变形**同一拍**:摘组 + `resizeWindow: false`(窗框不动 ⇒ 玻璃靠
-            //     SwiftUI 的宽度动画平滑收窄,图标跟着缓缓左移 ✓ 不碰 AppKit 的窗口 resize ✓)
+            //   ⇒ 退出与变形**同一拍**:摘组 + `resizeWindow: false`(窗框不动 ⇒ 玻璃与退场槽
+            //     由同一根弹簧同步收窄 ✓ 不碰 AppKit 的窗口 resize ✓)
             optimisticRemoval(op, in: g, resizeWindow: false)
+            let targetPID = g.pid
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                WindowFocuser.quitApp(pid: targetPID)
+            }
             refreshAfterAction()
             verifyQuit(pid: g.pid, name: g.appName, group: g, restoreAt: appIndex) // 0.9s 后问进程:真死了没?
         case .close:
@@ -409,18 +443,28 @@ extension PanelController {
     private func refreshAfterAction(delay: TimeInterval = 0.18, resizeWindow: Bool = false) {
         guard let screen = contextScreen else { return }
         let generation = beginGeneration
-        let keepPID = groups.indices.contains(appIndex) ? groups[appIndex].pid : nil
-        let keepWin = winIndex
+        let fallbackPID = groups.indices.contains(appIndex) ? groups[appIndex].pid : nil
+        let fallbackWin = winIndex
         refreshAfterActionWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isVisible, self.beginGeneration == generation else { return }
             self.refreshAfterActionWork = nil
+            let minimizedPIDs = Set(self.minimizedWIDs.values)
             Task.detached(priority: .userInitiated) {
                 let raw = WindowEnumerator.rawGroups(on: screen)
+                var axTucked: [pid_t: Bool?] = [:]
+                for pid in minimizedPIDs {
+                    axTucked[pid] = WindowFocuser.hasMinimizedWindow(ofPID: pid)
+                }
+                let precomputedAX = axTucked
                 await MainActor.run {
                     guard self.isVisible, self.beginGeneration == generation else { return }
-                    self.applyRefreshed(raw, keepPID: keepPID, keepWin: keepWin,
-                                        forceReshoot: false, resizeWindow: resizeWindow)
+                    // 异步枚举期间用户可能已经挪动了 hover/Tab 选中，优先保住当下选中而非旧快照 ✓
+                    let currentPID = self.groups.indices.contains(self.appIndex) ? self.groups[self.appIndex].pid : fallbackPID
+                    let currentWin = self.groups.indices.contains(self.appIndex) ? self.winIndex : fallbackWin
+                    self.applyRefreshed(raw, keepPID: currentPID, keepWin: currentWin,
+                                        forceReshoot: false, resizeWindow: resizeWindow,
+                                        precomputedAX: precomputedAX)
                 }
             }
         }
@@ -432,14 +476,16 @@ extension PanelController {
     ///   · 那扇窗**回到屏幕上了**(从 Dock 点回来 / 别的路还原了)⇒ 它不再"在 Dock 里" ⇒ 剪掉 ✓
     ///   · 它的 App 已经不在了 ⇒ 剪掉 ✓(wid 会被系统复用,必须靠 pid 判断,不能只认 wid ✓)
     /// 隐藏标记同理:现读 `isHidden` ⇒ 只有"还藏着"的才留 ✓
-    func reconcileMinimizedMarks(_ raw: [AppGroup]) {
+    func reconcileMinimizedMarks(_ raw: [AppGroup], precomputedAX: [pid_t: Bool?]? = nil) {
         let before = minimizedWIDs.count
         var onScreen = Set<CGWindowID>()
         for g in raw { for w in g.windows where !w.isMinimized { onScreen.insert(w.wid) } }
-        // 每个被标记的 App 问一次 AX 真相(只有 1–2 个 App ✓;问不到就 nil ⇒ 不据此下结论 ✓)
-        var axTucked: [pid_t: Bool?] = [:]
-        for pid in Set(minimizedWIDs.values) where axTucked[pid] == nil {
-            axTucked[pid] = WindowFocuser.hasMinimizedWindow(ofPID: pid)
+        // 优先消费后台预查结果，避免在主线程同步发 AX IPC 阻塞悬停帧率 ✓
+        var axTucked: [pid_t: Bool?] = precomputedAX ?? [:]
+        if precomputedAX == nil {
+            for pid in Set(minimizedWIDs.values) where axTucked[pid] == nil {
+                axTucked[pid] = WindowFocuser.hasMinimizedWindow(ofPID: pid)
+            }
         }
         minimizedWIDs = minimizedWIDs.filter { wid, pid in
             // ⚠️ **不许拿 purgedWIDs 里的窗当"回来了"** ✗
@@ -534,13 +580,40 @@ extension PanelController {
     /// - Parameter forceReshoot: true = 显示组强制重拍(处决等真变化);
     ///   false = 只补缺图 —— 「陈旧名单 → 新鲜枚举」那一趟用它,免得在入场那几帧里重拍已有的图
     func applyRefreshed(_ raw: [AppGroup], keepPID: pid_t?, keepWin: Int,
-                        forceReshoot: Bool = true, resizeWindow: Bool = true) {
+                        forceReshoot: Bool = true, resizeWindow: Bool = true,
+                        precomputedAX: [pid_t: Bool?]? = nil) {
         // ★★ 2026-11-25:重枚举里冒出来的新 App(刚启动/刚接活的)先派后台预热 ——
         //   已命中 bundleID 二级缓存的当场 0ms 回填,其余抢在本帧之后尽快落账 ✓
         IconProvider.prewarmMissing(for: raw.map { (pid: $0.pid, bundleID: $0.bundleID) })
-        reconcileMinimizedMarks(raw)
-        applyList(mergeRefreshed(raw), keepPID: keepPID, keepWin: keepWin,
+        reconcileMinimizedMarks(raw, precomputedAX: precomputedAX)
+        let merged = mergeRefreshed(raw)
+        // ★ 2026-12-15（病例：⌘Q 乐观摘除后 +180ms 对账重枚举拿到完全一致的 8 个 App，仍重写 `@Published groups` + `updatePreview` 白耗 11ms 撞上悬停）：
+        //   结构完全一致且非强制重拍时直接短路，零状态重写、零托盘抖动 ✓
+        if !forceReshoot, Self.groupsStructurallyEqual(groups, merged) {
+            return
+        }
+        applyList(merged, keepPID: keepPID, keepWin: keepWin,
                   forceReshoot: forceReshoot, resizeWindow: resizeWindow)
+    }
+
+    private static func groupsStructurallyEqual(_ lhs: [AppGroup], _ rhs: [AppGroup]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (a, b) in zip(lhs, rhs) {
+            guard a.pid == b.pid,
+                  a.appName == b.appName,
+                  a.bundleID == b.bundleID,
+                  a.windows.count == b.windows.count else { return false }
+            for (wa, wb) in zip(a.windows, b.windows) {
+                guard wa.wid == wb.wid,
+                      wa.title == wb.title,
+                      wa.isMinimized == wb.isMinimized,
+                      abs(wa.bounds.minX - wb.bounds.minX) < 1,
+                      abs(wa.bounds.minY - wb.bounds.minY) < 1,
+                      abs(wa.bounds.width - wb.bounds.width) < 1,
+                      abs(wa.bounds.height - wb.bounds.height) < 1 else { return false }
+            }
+        }
+        return true
     }
 
     /// 一局之内**顺序冻结**:本局的 App 顺序在开局那一刻定下(开局那次才走 MRU 排序),
@@ -666,6 +739,11 @@ extension PanelController {
             dismiss(reason: "处决后无窗可切")
             return
         }
+        let previousPID = currentGroup?.pid
+        let oldCount = groups.count
+        let oldMaxWins = groups.map(\.windows.count).max() ?? 0
+        let oldWIDs = Set(groups.flatMap { $0.windows.map(\.wid) })
+        pruneExitingRingSlots(presentIn: fresh)
         groups = fresh
         if let keepPID, let ai = fresh.firstIndex(where: { $0.pid == keepPID }) {
             appIndex = ai
@@ -674,6 +752,9 @@ extension PanelController {
         }
         let windowCount = fresh[appIndex].windows.count
         winIndex = min(keepWin, max(windowCount - 1, 0))
+        if currentGroup?.pid != previousPID {
+            contentSwapUntil = CFAbsoluteTimeGetCurrent() + Self.contentSwapSeconds
+        }
         // ⚠️ 2026-10-20 崩过一次,别再这么写:把这几笔包进 `withAnimation` 会让
         //   "列表变化 + 选中变化 + 同一拍里的 setFrame(35ms)"一起进显示刷新 ⇒ AppKit 在
         //   `__NSWindowGetDisplayCycleObserverForLayout` 里 abort:
@@ -682,30 +763,39 @@ extension PanelController {
         //     不许动列表/窗口尺寸 ✗
         // 列表变了 → 截图重拍。同样**剪枝不清场**:别的窗的图还有效,只有被处决那扇会被剪掉
         // (T87 v3 起交给 `reapAlive()`:后台全量保活,被处决的窗在系统清单里消失即被 reap)
-        Snapshotter.shared.reapAlive()
-        let shown = groups.first?.windows ?? []
-        let shownIDs = Set(shown.map(\.wid))
-        Snapshotter.shared.precapture(shown, force: forceReshoot)
-        Snapshotter.shared.precapture(groups.flatMap { $0.windows }.filter { !shownIDs.contains($0.wid) })
+        // 面板在台上期间不再因单次 ⌘Q/⌘W 额外发一轮 CGWindowList 扫描 + prune，留待收场/下局统一清理 ✓
+        if !isVisible {
+            Snapshotter.shared.reapAlive()
+        }
+        let hasNewWindows = fresh.contains { $0.windows.contains { !oldWIDs.contains($0.wid) } }
+        if forceReshoot || hasNewWindows {
+            let shown = groups.first?.windows ?? []
+            let shownIDs = Set(shown.map(\.wid))
+            Snapshotter.shared.precapture(shown, force: forceReshoot)
+            Snapshotter.shared.precapture(groups.flatMap { $0.windows }.filter { !shownIDs.contains($0.wid) })
+        }
         // ★★ 2026-09-25 病例(用户实报「面板偶发超长,伸到屏幕外面去了」):
         //   sessionCap 原来只在 finishBegin 按**当时的 App 数**算一次,而这里每次刷新都按
         //   paddedSize() 重开窗框 —— 局中 App **变多**(「陈旧名单先上屏」⇒ 枚举带回更多;
         //   钉住期间新 App 冒头)⇒ 窗框按旧 cap 一路撑出屏外 ✗
         //   ⇒ 局中**只收紧、不放松**:重算一次,更紧才采纳(变少 ⇒ 保持原档,
         //     图标不当着用户的面跳大;trayMaxContentSize 的"整局不变"也一并守住 ✓)
-        let savedCap = PanelMetrics.sessionCap
-        let savedTrayCap = PanelMetrics.trayCap
-        let savedTrayMax = trayMaxContentSize
-        recomputeSessionFit(on: contextScreen)
-        if PanelMetrics.sessionCap >= savedCap {
-            PanelMetrics.sessionCap = savedCap
-            trayMaxContentSize = savedTrayMax
-        } else {
-            trace(String(format: "[尺寸] 局中名单变多 ⇒ 收紧 %.2f → %.2f(玻璃不超屏)",
-                         savedCap == .greatestFiniteMagnitude ? -1 : savedCap, PanelMetrics.sessionCap))
+        let newMaxWins = fresh.map(\.windows.count).max() ?? 0
+        if fresh.count > oldCount || newMaxWins > oldMaxWins {
+            let savedCap = PanelMetrics.sessionCap
+            let savedTrayCap = PanelMetrics.trayCap
+            let savedTrayMax = trayMaxContentSize
+            recomputeSessionFit(on: contextScreen)
+            if PanelMetrics.sessionCap >= savedCap {
+                PanelMetrics.sessionCap = savedCap
+                trayMaxContentSize = savedTrayMax
+            } else {
+                trace(String(format: "[尺寸] 局中名单变多 ⇒ 收紧 %.2f → %.2f(玻璃不超屏)",
+                             savedCap == .greatestFiniteMagnitude ? -1 : savedCap, PanelMetrics.sessionCap))
+            }
+            // ★ 托盘那把尺子同上:**只收紧、不放松**(卡片不当着用户的面变大 ✓)
+            if PanelMetrics.trayCap >= savedTrayCap { PanelMetrics.trayCap = savedTrayCap }
         }
-        // ★ 托盘那把尺子同上:**只收紧、不放松**(卡片不当着用户的面变大 ✓)
-        if PanelMetrics.trayCap >= savedTrayCap { PanelMetrics.trayCap = savedTrayCap }
         // App 数可能变了 → 长条尺寸变、托盘内容也换;两窗各自就位(banner 不滑)
         // ★ 环变短这一拍**可以不动窗框**(2026-10-20 用户:「环的长度缩短没有动画,是直接生硬地缩短」):
         //   窗框保持不变 ⇒ 玻璃在窗里居中、按 SwiftUI 动画**平滑收窄** ⇒ 有动画、又碰不到
@@ -734,12 +824,20 @@ extension PanelController {
     /// 中间会经过"离开面板"的一段,`entrySelected` 可能已被复位 ⇒ `hoverLaunch` 的
     /// `guard entrySelected` 挡下 ⇒ `launchIndex` 留不下来 ⇒ `confirmSelection` 静默 no-op。
     /// 用户实报「那俩 app 也点不了」就是这么来的 —— 点击必须自带它的对象,不靠 hover 的记忆。
-    func launchAt(_ i: Int) {
-        guard launchables.indices.contains(i) else { return }
-        let app = launchables[i]
+    private func launchUnlaunchedApp(_ app: DockAppsProvider.LaunchableApp) {
+        let displayID = contextScreen.flatMap(DisplayOrder.displayID(of:))
+        let bundleID = app.id.hasPrefix("/")
+            ? (Bundle(path: app.path)?.bundleIdentifier ?? app.id)
+            : app.id
         glog("[T83] 启动未启动 App: \(app.name)(\(app.path))")
         dismiss(reason: "确认(启动 \(app.name))")                  // ★ 先收面板 ✓
+        onUserLaunchedApp?(bundleID, displayID)
         DockAppsProvider.launch(at: app.path)
+    }
+
+    func launchAt(_ i: Int) {
+        guard launchables.indices.contains(i) else { return }
+        launchUnlaunchedApp(launchables[i])
     }
 
     /// ## ⚡ 关闭顺序:**先收面板,再聚焦**(2026-09-22 用户实报「关闭不干脆, 慢一拍 / 像有残留」)
@@ -763,10 +861,7 @@ extension PanelController {
                 dismiss(reason: "确认(入口槽,未进到某格)")
                 return
             }
-            let app = launchables[j]
-            glog("[T83] 启动未启动 App: \(app.name)(\(app.path))")
-            dismiss(reason: "确认(启动 \(app.name))")              // ★ 先收面板 ✓(启动要等几百 ms ✗)
-            DockAppsProvider.launch(at: app.path)
+            launchUnlaunchedApp(launchables[j])
             return
         }
         if !listReady, applyCleanStaleListForImmediateConfirm() {
@@ -821,13 +916,14 @@ extension PanelController {
             return
         }
         // 无窗应用(T15)不是"空列表"——确认 = 激活(App 自己处理开窗与还原)
+        let targetScreen = contextScreen
         if !g.windows.indices.contains(winIndex) {
+            dismiss(reason: "确认(无窗应用)", deferStreamTeardown: 0.25) // ★ 第 0 拍先收面板 ✓
             MruEvidence.shared.bump(g.pid, bundleID: g.bundleID)
-            if let screen = contextScreen {
-                ScreenRecency.shared.record(pid: g.pid, bundleID: g.bundleID, on: screen)
+            if let targetScreen {
+                ScreenRecency.shared.record(pid: g.pid, bundleID: g.bundleID, on: targetScreen)
             }
-            dismiss(reason: "确认(无窗应用)")                       // ★ 先收面板 ✓
-            WindowFocuser.focusWindowlessApp(pid: g.pid, contextScreen: contextScreen)
+            WindowFocuser.focusWindowlessApp(pid: g.pid, contextScreen: targetScreen)
             return
         }
         let w = g.windows[winIndex]
@@ -835,11 +931,11 @@ extension PanelController {
             dismiss(reason: "确认(刚被缩小收纳的单窗 ⇒ 本局不唤醒)")
             return
         }
+        dismiss(reason: "确认", deferStreamTeardown: 0.25)         // ★ 第 0 拍先收面板 ✓
         MruEvidence.shared.bump(g.pid, bundleID: g.bundleID)
-        if let screen = contextScreen {
-            ScreenRecency.shared.record(pid: g.pid, bundleID: g.bundleID, on: screen)
+        if let targetScreen {
+            ScreenRecency.shared.record(pid: g.pid, bundleID: g.bundleID, on: targetScreen)
         }
-        dismiss(reason: "确认")                                     // ★ 先收面板 ✓
         WindowFocuser.focus(window: w)
     }
 

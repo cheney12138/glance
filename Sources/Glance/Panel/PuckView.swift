@@ -91,9 +91,10 @@ struct Puck: View {
         let bodyLayer = shape
             .fill(LinearGradient(colors: [p.top, p.bottom], startPoint: .top, endPoint: .bottom))
             .overlay(
-                shape
-                    .strokeBorder(p.lip, lineWidth: 1)
-                    .mask(LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .center))
+                shape.strokeBorder(
+                    LinearGradient(colors: [p.lip, .clear], startPoint: .top, endPoint: .center),
+                    lineWidth: 1
+                )
             )
             .overlay(alignment: .bottom) {
                 LinearGradient(colors: [.clear, p.bellyShadow], startPoint: .top, endPoint: .bottom)

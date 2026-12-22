@@ -16,6 +16,7 @@ final class MruEvidence {
     private(set) var order: [pid_t] = []
     private var bundleOrder: [String] = []
     private var started = false
+    private let persistQueue = DispatchQueue(label: "com.cheney12138.glance.mru.persist", qos: .utility)
 
     func start() {
         guard !started else { return }
@@ -52,7 +53,10 @@ final class MruEvidence {
                 if bundleOrder.count > Self.maxEntries {
                     bundleOrder.removeLast(bundleOrder.count - Self.maxEntries)
                 }
-                UserDefaults.standard.set(bundleOrder, forKey: Self.defaultsKey)
+                let snapshot = bundleOrder
+                persistQueue.async {
+                    UserDefaults.standard.set(snapshot, forKey: Self.defaultsKey)
+                }
             }
         }
     }

@@ -10,9 +10,9 @@ import GlanceCore
 /// 职责边界：
 /// - 子系统 A（主动边缘压制）：通过仅监听移动/拖拽事件的 `CGEventTap` 拦截对侧停靠边缘的过度推入，
 ///   消除屏边触碰与拖拽顶出原生 Dock 的机会（永不拦截点击、滚轮或键盘事件）；
-/// - 子系统 B（逃逸/卡死后台看门狗）：在独立串行后台队列巡检 `com.apple.dock` 的 `AXList` 帧位置，
-///   仅在确认越界入侵且非 Mission Control、非用户 `⌥⌘D` 主动放行时，先尝试无闪烁温和收起，
-///   连续两次确认仍卡住再触发 `NativeDockTakeover.forceRehideStuckDock`。
+/// - 子系统 B（逃逸/卡死后台看门狗）：在独立串行后台队列联合巡检 `CGWindowList` 与 `com.apple.dock` AX 树，
+///   仅在确认越界入侵且非 Mission Control / Exposé / Launchpad、非用户 `⌥⌘D` 主动放行时，
+///   经两步且持续时间达标的二次确认后触发 `NativeDockTakeover.forceRehideStuckDock` 自愈。
 @MainActor
 final class NativeDockGuard {
     static let shared = NativeDockGuard()
@@ -51,8 +51,9 @@ final class NativeDockGuard {
     private nonisolated let probeQueue = DispatchQueue(label: "glance.dock.nativeGuard.probe", qos: .utility)
     private nonisolated(unsafe) var safetyTimer: DispatchSourceTimer?
     private nonisolated(unsafe) var edgeContactWorkItems: [DispatchWorkItem] = []
-    private nonisolated(unsafe) var gentleVerifyWorkItem: DispatchWorkItem?
+    private nonisolated(unsafe) var intrusionConfirmWorkItem: DispatchWorkItem?
     private nonisolated(unsafe) var consecutiveIntrusionCount = 0
+    private nonisolated(unsafe) var firstIntrusionAt: Double?
     private nonisolated(unsafe) var lastRecoveryAt: Double?
     private nonisolated(unsafe) var manualEscapeActive = false
     private nonisolated(unsafe) var lastManualToggleAt: Double?
@@ -67,7 +68,8 @@ final class NativeDockGuard {
 
     private nonisolated static let safetyTimerIntervalSeconds: TimeInterval = 3.0
     private nonisolated static let edgeContactThrottleSeconds: CFAbsoluteTime = 0.3
-    private nonisolated static let gentleVerifyDelaySeconds: TimeInterval = 0.35
+    private nonisolated static let intrusionConfirmDelaySeconds: TimeInterval = 0.22
+    private nonisolated static let autoHideRestoreVerifyDelaySeconds: TimeInterval = 0.35
     private nonisolated static let manualToggleConfirmDelaySeconds: TimeInterval = 0.20
     private nonisolated static let missionControlWatchIntervalSeconds: TimeInterval = 0.25
     private nonisolated static let missionControlWatchGraceSeconds: CFAbsoluteTime = 2.5
@@ -481,13 +483,14 @@ final class NativeDockGuard {
         }
     }
 
-    private nonisolated func scheduleGentleVerifyProbeOnQueue(generation: UInt64) {
-        gentleVerifyWorkItem?.cancel()
+    private nonisolated func scheduleIntrusionConfirmProbeOnQueue(generation: UInt64) {
+        intrusionConfirmWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            self?.runProbeOnQueue(reason: "温和收起后复核", generation: generation)
+            self?.intrusionConfirmWorkItem = nil
+            self?.runProbeOnQueue(reason: "持续入侵二次确认", generation: generation)
         }
-        gentleVerifyWorkItem = item
-        probeQueue.asyncAfter(deadline: .now() + Self.gentleVerifyDelaySeconds, execute: item)
+        intrusionConfirmWorkItem = item
+        probeQueue.asyncAfter(deadline: .now() + Self.intrusionConfirmDelaySeconds, execute: item)
     }
 
     private nonisolated func isActiveGeneration(_ generation: UInt64) -> Bool {
@@ -509,12 +512,12 @@ final class NativeDockGuard {
             let autohideEnabled = Self.readAutoHideEnabled()
             if !autohideEnabled {
                 self.manualEscapeActive = true
-                self.consecutiveIntrusionCount = 0
+                self.resetConsecutiveCountOnQueue()
                 glog("[Dock守卫] 检测到用户按下 ⌥⌘D，临时放行原生 Dock（再次按 ⌥⌘D 自动恢复拦截）")
             } else {
                 self.manualEscapeActive = false
                 self.lastManualToggleAt = nil
-                self.consecutiveIntrusionCount = 0
+                self.resetConsecutiveCountOnQueue()
                 if isTraceEnabled {
                     glog("[Dock守卫] 检测到用户再次按 ⌥⌘D 收起原生 Dock，恢复守卫")
                 }
@@ -571,7 +574,7 @@ final class NativeDockGuard {
         }
         postMissionControlWorkItems.removeAll()
 
-        let delays: [TimeInterval] = [0.12, 0.38, 0.80]
+        let delays: [TimeInterval] = [0.12, 0.34, 0.75]
         postMissionControlWorkItems = delays.map { delay in
             let item = DispatchWorkItem { [weak self] in
                 self?.runProbeOnQueue(reason: "退出调度中心复核", generation: generation)
@@ -583,12 +586,14 @@ final class NativeDockGuard {
 
     private nonisolated func resetConsecutiveCountOnQueue() {
         consecutiveIntrusionCount = 0
-        gentleVerifyWorkItem?.cancel()
-        gentleVerifyWorkItem = nil
+        firstIntrusionAt = nil
+        intrusionConfirmWorkItem?.cancel()
+        intrusionConfirmWorkItem = nil
     }
 
     private nonisolated func resetProbeStateOnQueue() {
         consecutiveIntrusionCount = 0
+        firstIntrusionAt = nil
         lastRecoveryAt = nil
         manualEscapeActive = false
         lastManualToggleAt = nil
@@ -609,8 +614,8 @@ final class NativeDockGuard {
             item.cancel()
         }
         edgeContactWorkItems.removeAll()
-        gentleVerifyWorkItem?.cancel()
-        gentleVerifyWorkItem = nil
+        intrusionConfirmWorkItem?.cancel()
+        intrusionConfirmWorkItem = nil
     }
 
     private nonisolated func runProbeOnQueue(reason: String, generation: UInt64) {
@@ -624,13 +629,15 @@ final class NativeDockGuard {
         guard active, !displayFrames.isEmpty else { return }
 
         guard let dockPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier else {
-            consecutiveIntrusionCount = 0
+            resetConsecutiveCountOnQueue()
             return
         }
 
-        let inMissionControl = Self.detectMissionControlActive(dockPID: dockPID, displayFrames: displayFrames)
+        let cgInExpose = Self.detectMissionControlActive(dockPID: dockPID, displayFrames: displayFrames)
+        let axState = cgInExpose ? nil : Self.inspectDockAXState(dockPID: dockPID)
+        let inMissionControl = cgInExpose || (axState?.hasExposeOrLaunchpad == true)
         if inMissionControl {
-            consecutiveIntrusionCount = 0
+            resetConsecutiveCountOnQueue()
             if !wasInMissionControl {
                 wasInMissionControl = true
                 missionControlActiveSince = CFAbsoluteTimeGetCurrent()
@@ -661,11 +668,11 @@ final class NativeDockGuard {
             }
 
         case .allowManualEscape:
-            consecutiveIntrusionCount = 0
+            resetConsecutiveCountOnQueue()
             return
 
         case .restoreAutoHide:
-            consecutiveIntrusionCount = 0
+            resetConsecutiveCountOnQueue()
             HIServicesDockBridge.setAutoHideEnabled?(true)
             let cooldownElapsed = lastAutoHideRestoreAt.map {
                 now < $0 || now - $0 >= NativeDockGuardPolicy.recoveryCooldownSeconds
@@ -687,13 +694,13 @@ final class NativeDockGuard {
                     }
                 }
                 autoHideRestoreVerifyWorkItem = verifyItem
-                probeQueue.asyncAfter(deadline: .now() + Self.gentleVerifyDelaySeconds, execute: verifyItem)
+                probeQueue.asyncAfter(deadline: .now() + Self.autoHideRestoreVerifyDelaySeconds, execute: verifyItem)
             }
             return
         }
 
-        guard let dockListFrame = Self.readDockListFrame(dockPID: dockPID) else {
-            consecutiveIntrusionCount = 0
+        guard let dockListFrame = axState?.listFrame else {
+            resetConsecutiveCountOnQueue()
             return
         }
 
@@ -703,33 +710,44 @@ final class NativeDockGuard {
             orientation: parkedOrientation
         )
         guard intruding else {
-            consecutiveIntrusionCount = 0
+            resetConsecutiveCountOnQueue()
+            return
+        }
+
+        if consecutiveIntrusionCount == 0 || firstIntrusionAt == nil || now < firstIntrusionAt! {
+            // 2026-12-21 日志实锤：autohide 已为 1 时再调 setAutoHideEnabled(true) 会被系统
+            // "Skipping no-op autohide change" 吞掉且白重载 controls；严禁 false→true 双写以免收缩 visibleFrame。
+            firstIntrusionAt = now
+            consecutiveIntrusionCount = 1
+            scheduleIntrusionConfirmProbeOnQueue(generation: generation)
             return
         }
 
         consecutiveIntrusionCount += 1
-
-        if consecutiveIntrusionCount == 1 {
-            HIServicesDockBridge.setAutoHideEnabled?(true)
-            scheduleGentleVerifyProbeOnQueue(generation: generation)
-            return
-        }
-
         if NativeDockGuardPolicy.shouldRecoverStuckDock(
             autohideEnabled: true,
             inMissionControl: false,
             isIntruding: true,
             consecutiveIntrusionCount: consecutiveIntrusionCount,
             now: now,
-            lastRecoveryAt: lastRecoveryAt
+            lastRecoveryAt: lastRecoveryAt,
+            firstIntrusionAt: firstIntrusionAt
         ) {
             lastRecoveryAt = now
-            consecutiveIntrusionCount = 0
+            resetConsecutiveCountOnQueue()
+            for item in postMissionControlWorkItems {
+                item.cancel()
+            }
+            postMissionControlWorkItems.removeAll()
             glog("[Dock守卫] 检测到原生 Dock 异常弹出/卡住(\(reason)): AXList=(\(Int(dockListFrame.minX)),\(Int(dockListFrame.minY)) \(Int(dockListFrame.width))x\(Int(dockListFrame.height))) parked=\(parkedOrientation) ⇒ 自动自愈收起")
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning else { return }
                 NativeDockTakeover.forceRehideStuckDock(glancePosition: glancePos)
             }
+        } else if intrusionConfirmWorkItem == nil,
+                  let firstAt = firstIntrusionAt,
+                  (now - firstAt) < NativeDockGuardPolicy.minIntrusionDurationSeconds {
+            scheduleIntrusionConfirmProbeOnQueue(generation: generation)
         }
     }
 
@@ -746,25 +764,40 @@ final class NativeDockGuard {
         return true
     }
 
-    private nonisolated static func readDockListFrame(dockPID: pid_t) -> CGRect? {
+    private nonisolated static func inspectDockAXState(dockPID: pid_t) -> (listFrame: CGRect?, hasExposeOrLaunchpad: Bool) {
         let dockApp = AXUIElementCreateApplication(dockPID)
         AXUIElementSetMessagingTimeout(dockApp, 0.25)
 
         var childrenRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(dockApp, kAXChildrenAttribute as CFString, &childrenRef) == .success,
               let children = childrenRef as? [AXUIElement] else {
-            return nil
+            return (nil, false)
         }
 
+        var listFrame: CGRect?
         for child in children {
             var roleRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
-                  (roleRef as? String) == "AXList" else {
+                  let role = roleRef as? String else {
                 continue
             }
-            return readAXFrame(child)
+            if role == "AXList" {
+                if listFrame == nil {
+                    listFrame = readAXFrame(child)
+                }
+                continue
+            }
+            if NativeDockGuardPolicy.isExposeOrLaunchpadAXIdentifier(role) {
+                return (listFrame, true)
+            }
+            var subroleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(child, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+               let subrole = subroleRef as? String,
+               NativeDockGuardPolicy.isExposeOrLaunchpadAXIdentifier(subrole) {
+                return (listFrame, true)
+            }
         }
-        return nil
+        return (listFrame, false)
     }
 
     private nonisolated static func readAXFrame(_ element: AXUIElement) -> CGRect? {
@@ -792,35 +825,29 @@ final class NativeDockGuard {
             return false
         }
 
-        let fallbackMinArea = displayFrames.map { $0.width * $0.height }.min() ?? 1
         for info in infoList {
             guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                   ownerPID == dockPID else {
                 continue
             }
-            guard let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  (18...20).contains(layer) else {
+            guard let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue else {
                 continue
             }
             let name = (info[kCGWindowName as String] as? String) ?? ""
-            if name.localizedCaseInsensitiveContains("Mission Control")
-                || name.localizedCaseInsensitiveContains("Spaces")
-                || name.localizedCaseInsensitiveContains("Exposé")
-                || name.localizedCaseInsensitiveContains("调度中心") {
-                return true
-            }
-            if name != "Dock",
-               let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+            let bounds: CGRect
+            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                let rect = CGRect(dictionaryRepresentation: boundsDict) {
-                let hostArea = displayFrames
-                    .first {
-                        let inter = $0.intersection(rect)
-                        return !inter.isNull && !inter.isEmpty
-                    }
-                    .map { $0.width * $0.height } ?? fallbackMinArea
-                if rect.width * rect.height >= hostArea * 0.45 {
-                    return true
-                }
+                bounds = rect
+            } else {
+                bounds = .zero
+            }
+            if NativeDockGuardPolicy.isMissionControlWindow(
+                name: name,
+                layer: layer,
+                bounds: bounds,
+                displayFrames: displayFrames
+            ) {
+                return true
             }
         }
         return false

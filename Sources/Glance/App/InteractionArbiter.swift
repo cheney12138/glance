@@ -32,7 +32,7 @@ final class InteractionArbiter {
 
     /// 是否有任何预览舞台在台上（供 `Snapshotter` 预拍门禁退让，覆盖 ⌘Tab 与 Dock 托盘两边）。
     var isPreviewStageBusy: Bool {
-        panelController.isVisible || dockController.isTrayVisible
+        panelController.isStageActive || dockController.isTrayVisible
     }
 
     /// 是否有任何前景交互在进行（供 `FocusReturnOnWindowClose` 抑制中途抢焦）。
@@ -40,6 +40,7 @@ final class InteractionArbiter {
         panelController.isVisible
             || dockController.isInteractionActive
             || hotkeys.state == .navigating
+            || MoveFocusedWindowToNextScreen.isInFlight
     }
 
     /// 边缘传感器是否应被抑制（切换器面板或导航热键活跃时禁止误触程序坞）。
@@ -55,9 +56,21 @@ final class InteractionArbiter {
         FocusReturnOnWindowClose.shared.isInteractionBusy = { [weak self] in
             self?.isAnyInteractionBusy ?? false
         }
+        dockController.isReserveGuardSuppressed = {
+            MoveFocusedWindowToNextScreen.isInFlight
+        }
+        MoveFocusedWindowToNextScreen.onWillMoveWindows = { [weak dockController] _, wids in
+            dockController?.suppressReserveGuardDuringExternalMove(wids: wids)
+        }
+        MoveFocusedWindowToNextScreen.onDidMoveWindows = { [weak dockController] _, wids in
+            dockController?.suppressReserveGuardDuringExternalMove(wids: wids)
+        }
 
         dockController.onWillOpen = { [weak self] in
             self?.yieldSwitcherForDock()
+        }
+        panelController.onUserLaunchedApp = { [weak dockController] bundleID, displayID in
+            dockController?.notifyUserLaunched(bundleID: bundleID, preferredDisplayID: displayID)
         }
         dockController.onDidDismiss = { [weak self] in
             guard let self, !self.isClosingDockFromSensor else { return }

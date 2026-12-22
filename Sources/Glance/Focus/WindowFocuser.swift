@@ -1,5 +1,5 @@
 import AppKit
-import GlanceCore   // `ScreenMovePolicy.anchorOversized`(塞不下时切哪边 ⇒ 判据在领域层 ✓)
+import GlanceCore   // `ScreenMovePolicy.PlannedFrame` / `reconcileAchievedOrigin` / `hasConverged`（落点与约束判据在领域层 ✓）
 import ApplicationServices
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -64,6 +64,13 @@ enum WindowFocuser {
     private static var degradedWarned = false
     /// 聚焦代号:每次 `focus(window:)` 自增,用于取消过期的延迟核验与重试(绝不抢走用户新切的 App ✓)
     private static var focusEpoch: UInt64 = 0
+    /// 专用高优串行切焦队列：把 CGWindowList + SLPS + makeKeyWindow（实测 20–62ms 同步 IPC）
+    /// 移出主线程，让主线程在 1ms 内把 `orderOut` 立即刷新给 WindowServer，同时并行零延迟切焦 ✓
+    private static let focusQueue = DispatchQueue(label: "com.cheney12138.glance.focus", qos: .userInteractive)
+    /// 专用高优串行搬窗队列：把跨屏搬窗的全部 AX 读写卸载出 `@MainActor`，避免卡顿主线程与事件 tap。
+    private nonisolated static let moveQueue = DispatchQueue(label: "com.cheney12138.glance.move", qos: .userInteractive)
+    private static let focusEpochLock = NSLock()
+    private nonisolated(unsafe) static var latestFocusEpoch: UInt64 = 0
     /// 后台 AX raise 独立超时(秒):覆盖全仓 0.5s 全局短超时,避免 Chrome/Electron 收到激活重绘时被 500ms 一刀切超时
     private static let raiseMessagingTimeout: Float = 1.2
 
@@ -224,13 +231,12 @@ enum WindowFocuser {
         }
         focusEpoch &+= 1
         let epoch = focusEpoch
+        focusEpochLock.lock()
+        latestFocusEpoch = epoch
+        focusEpochLock.unlock()
         let beforePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let beforeName = NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
 
-        // 隐藏态 App(⌘H)的缓存条目万一被点到,先 unhide 再前置,避免菜单栏换了却不出窗 ✓
-        if let app = NSRunningApplication(processIdentifier: w.pid), app.isHidden {
-            app.unhide()
-        }
         yieldActivationIfWeAreActive(pid: w.pid)   // ★ 见上:不让位的话后面全是"成功谎言" ✗
         var psn = ProcessSerialNumber()
         guard getProcessForPID(w.pid, &psn) == noErr else {
@@ -241,62 +247,86 @@ enum WindowFocuser {
             degrade(w, reason: "私有符号 _SLPSSetFrontProcessWithOptions 不存在(系统版本抽风?)")
             return
         }
-        // ★★ 2026-11-27 三修（361 笔 trace.log 实测证据）：
-        //   ① 二修传 `0x100 | 0x200`（0x300）配非零 `w.wid`，在 macOS 26 SkyLight 里仍按单窗 `kCPSUserGenerated`
-        //      处理（focus-without-raise）：360 次「单窗SLPS直抬」里凡是后台 `kAXRaiseAction > 60ms`
-        //      100% 触发 60ms Z 序未置顶 —— 证明 `0x300 + wid` 并未在 t=0ms 抬窗 ✗；
-        //   ② `SLPSMode` 是互斥枚举（0x100 allWindows / 0x200 userGenerated / 0x400 noWindows）：
-        //      确认全系统该进程仅有 `w.wid` 这一扇可见窗（零级联拉起风险）时，传 `(wid: 0, mode: 0x100)`
-        //      走纯粹的 `allWindows` 直抬路，失败再退回 `(wid: w.wid, mode: 0x200)`；
-        //      多窗 / 跨屏多窗 App 严格保持 `(wid: w.wid, mode: 0x200)` 单窗语义，走预缓存 AXUIElement 快路 ✓
-        let singleWindowFastPath = isSingleVisibleWindowSystemWide(pid: w.pid, wid: w.wid)
-        let primaryWid: CGWindowID = singleWindowFastPath ? 0 : w.wid
-        let primaryMode: UInt32 = singleWindowFastPath ? modeAllWindows : modeUserGenerated
-        let t0 = CFAbsoluteTimeGetCurrent()
-        var frontErr = setFront(&psn, primaryWid, primaryMode)
-        if singleWindowFastPath, frontErr != .success {
-            frontErr = setFront(&psn, w.wid, modeUserGenerated)
-        }
-        guard frontErr == .success else {
-            degrade(w, reason: "_SLPSSetFrontProcessWithOptions err=\(frontErr.rawValue)")
-            return
-        }
-        let t1 = CFAbsoluteTimeGetCurrent()
-        makeKeyWindow(&psn, wid: w.wid)
-        let t2 = CFAbsoluteTimeGetCurrent()
-        // ★★ 2026-09-24:**AX raise 挪到后台**。
-        // ★★ 2026-11-25 / 11-27:
-        //   ① 后台 raise 独立设 1.2s 超时 + `.userInteractive` 优先级 + `AXUIElement` 缓存快路（命中跳过 kAXWindowsAttribute 扫描）；
-        //   ② 失败时若仍在同一聚焦代号,0.12s 后补重试一次；
-        //   ③ 0.06s 快检 + 0.18s 兜底核验(`verifyFronted`):应对 macOS 26 偶发“进程已前台且 AX 返回 success 但窗仍被压住”(AltTab #6064) ✓
-        let pid = w.pid, wid = w.wid, owner = w.ownerName
-        DispatchQueue.global(qos: .userInteractive).async {
-            let t3 = CFAbsoluteTimeGetCurrent()
-            let outcome = raiseWithinApp(pid: pid, wid: wid, timeout: Self.raiseMessagingTimeout)
-            if isTraceEnabled, (CFAbsoluteTimeGetCurrent() - t3) * 1000 >= 20 {
-                glog(String(format: "[T7] AX raise(后台) 用时 %.0fms ok=%@ cache=%@ @%@",
-                            (CFAbsoluteTimeGetCurrent() - t3) * 1000,
-                            outcome.raised ? "true" : "false",
-                            outcome.cacheHit ? "hit" : "miss",
-                            owner))
+        let targetPSN = psn
+        let pid = w.pid, wid = w.wid, owner = w.ownerName, title = w.title
+        // ★★ 2026-12-15 根治「松手后面板延迟 40–80ms 才消失」：
+        //   trace.log 实锤 130 局里 `isSingleVisibleWindowSystemWide` + `setFront` + `makeKeyWindow`
+        //   合计在主线程同步阻塞 20–62ms，导致同拍 `orderOut` 迟迟无法随 RunLoop 提交给 WindowServer。
+        //   现把纯 C/CG/SkyLight 切焦段卸载到 `.userInteractive` 串行队列与主线程并行推进：
+        //   主线程 <1ms 返回 RunLoop 立即隐窗，后台同毫秒零延迟直抬目标窗 ✓
+        focusQueue.async {
+            focusEpochLock.lock()
+            let currentEpoch = latestFocusEpoch
+            focusEpochLock.unlock()
+            guard epoch == currentEpoch else { return }
+
+            // 隐藏态 App(⌘H)的缓存条目万一被点到,先 unhide 再前置,避免菜单栏换了却不出窗 ✓
+            if let app = NSRunningApplication(processIdentifier: pid), app.isHidden {
+                app.unhide()
             }
-            if !outcome.raised {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    guard epoch == Self.focusEpoch else { return }
-                    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                    guard front == pid || front == beforePID else { return }
-                    DispatchQueue.global(qos: .userInteractive).async {
-                        _ = raiseWithinApp(pid: pid, wid: wid, timeout: Self.raiseMessagingTimeout)
+            var mutablePSN = targetPSN
+            // ★★ 2026-11-27 三修（361 笔 trace.log 实测证据）：
+            //   ① 二修传 `0x100 | 0x200`（0x300）配非零 `w.wid`，在 macOS 26 SkyLight 里仍按单窗 `kCPSUserGenerated`
+            //      处理（focus-without-raise）：360 次「单窗SLPS直抬」里凡是后台 `kAXRaiseAction > 60ms`
+            //      100% 触发 60ms Z 序未置顶 —— 证明 `0x300 + wid` 并未在 t=0ms 抬窗 ✗；
+            //   ② `SLPSMode` 是互斥枚举（0x100 allWindows / 0x200 userGenerated / 0x400 noWindows）：
+            //      确认全系统该进程仅有 `w.wid` 这一扇可见窗（零级联拉起风险）时，传 `(wid: 0, mode: 0x100)`
+            //      走纯粹的 `allWindows` 直抬路，失败再退回 `(wid: w.wid, mode: 0x200)`；
+            //      多窗 / 跨屏多窗 App 严格保持 `(wid: w.wid, mode: 0x200)` 单窗语义，走预缓存 AXUIElement 快路 ✓
+            let singleWindowFastPath = isSingleVisibleWindowSystemWide(pid: pid, wid: wid)
+            let primaryWid: CGWindowID = singleWindowFastPath ? 0 : wid
+            let primaryMode: UInt32 = singleWindowFastPath ? modeAllWindows : modeUserGenerated
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var frontErr = setFront(&mutablePSN, primaryWid, primaryMode)
+            if singleWindowFastPath, frontErr != .success {
+                frontErr = setFront(&mutablePSN, wid, modeUserGenerated)
+            }
+            guard frontErr == .success else {
+                let rawErr = frontErr.rawValue
+                DispatchQueue.main.async {
+                    Self.degrade(w, reason: "_SLPSSetFrontProcessWithOptions err=\(rawErr)")
+                }
+                return
+            }
+            let t1 = CFAbsoluteTimeGetCurrent()
+            makeKeyWindow(&mutablePSN, wid: wid)
+            let t2 = CFAbsoluteTimeGetCurrent()
+            // ★★ 2026-09-24:**AX raise 挪到后台**。
+            // ★★ 2026-11-25 / 11-27:
+            //   ① 后台 raise 独立设 1.2s 超时 + `.userInteractive` 优先级 + `AXUIElement` 缓存快路（命中跳过 kAXWindowsAttribute 扫描）；
+            //   ② 失败时若仍在同一聚焦代号,0.12s 后补重试一次；
+            //   ③ 0.06s 快检 + 0.18s 兜底核验(`verifyFronted`):应对 macOS 26 偶发“进程已前台且 AX 返回 success 但窗仍被压住”(AltTab #6064) ✓
+            DispatchQueue.global(qos: .userInteractive).async {
+                let t3 = CFAbsoluteTimeGetCurrent()
+                let outcome = raiseWithinApp(pid: pid, wid: wid, timeout: Self.raiseMessagingTimeout)
+                if isTraceEnabled, (CFAbsoluteTimeGetCurrent() - t3) * 1000 >= 20 {
+                    glog(String(format: "[T7] AX raise(后台) 用时 %.0fms ok=%@ cache=%@ @%@",
+                                (CFAbsoluteTimeGetCurrent() - t3) * 1000,
+                                outcome.raised ? "true" : "false",
+                                outcome.cacheHit ? "hit" : "miss",
+                                owner))
+                }
+                if !outcome.raised {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        guard epoch == Self.focusEpoch else { return }
+                        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                        guard front == pid || front == beforePID else { return }
+                        DispatchQueue.global(qos: .userInteractive).async {
+                            _ = raiseWithinApp(pid: pid, wid: wid, timeout: Self.raiseMessagingTimeout)
+                        }
                     }
                 }
             }
+            if isTraceEnabled, (t2 - t0) * 1000 >= 20 {
+                glog(String(format: "[T7] 切焦段 %.0fms(设前台 %.0f · 补 key %.0f · mode=0x%X) @%@ —— 全程后台不堵隐窗 ✓",
+                            (t2 - t0) * 1000, (t1 - t0) * 1000, (t2 - t1) * 1000, primaryMode, owner))
+            }
+            glog("[T7] 已聚焦\(singleWindowFastPath ? "(单窗SLPS-0x100)" : ""): \(owner) — \(title)")
+            DispatchQueue.main.async {
+                guard epoch == Self.focusEpoch else { return }
+                Self.verifyFronted(w, beforePID: beforePID, beforeName: beforeName, epoch: epoch, singleWindowFastPath: singleWindowFastPath)
+            }
         }
-        if isTraceEnabled, (t2 - t0) * 1000 >= 20 {
-            glog(String(format: "[T7] 同步段 %.0fms(设前台 %.0f · 补 key %.0f · mode=0x%X) @%@ —— AX raise 已挪后台 ✓",
-                        (t2 - t0) * 1000, (t1 - t0) * 1000, (t2 - t1) * 1000, primaryMode, owner))
-        }
-        glog("[T7] 已聚焦\(singleWindowFastPath ? "(单窗SLPS-0x100)" : ""): \(w.ownerName) — \(w.title)")
-        verifyFronted(w, beforePID: beforePID, beforeName: beforeName, epoch: epoch, singleWindowFastPath: singleWindowFastPath)
     }
 
     /// ★★ 聚焦**事后核验 + Z 序复核 + 降级补发**(2026-09-25 首建,2026-11-25 补齐 Z 序盲区,2026-11-27 补 60ms 快检)。
@@ -456,7 +486,7 @@ enum WindowFocuser {
     /// macOS 14 之后公共 API 无法跨进程设 key 窗。向 WindowServer 投递配对的合成 mouse-down + mouse-up，
     /// 全局坐标（0x10）与窗内坐标（0x20）均落在内容区之外的 (300000, 300000)——对齐 AltTab WindowFocusEventSpecs：
     /// 成对 down/up 避免 Chromium/Electron/SDL 停留在悬空 mouse-down 状态，且离内容区落点永不误触任何控件 ✓
-    private static func makeKeyWindow(_ psn: inout ProcessSerialNumber, wid: CGWindowID) {
+    nonisolated private static func makeKeyWindow(_ psn: inout ProcessSerialNumber, wid: CGWindowID) {
         guard let postEvent = SLPS.postEventRecord else { return }
         var mutableWid = wid
         var point = CGPoint(x: 300_000, y: 300_000)
@@ -652,164 +682,267 @@ enum WindowFocuser {
         return app.hide()
     }
 
-    /// **搬窗**。`resize = true` 时**连尺寸一起设**(撑满用 ✓),否则只挪位置 ✓
-    ///
-    /// ⚠️ **顺序有讲究:位置 → 尺寸 → 再钉一次位置**（这条被实机证伪过两轮 ✓）：
-    ///
-    /// 病例（2026-09-22 用户实报「没有撑满屏幕」+ 日志铁证）：
-    /// ```text
-    /// 搬到外接屏: 请求 0,30 1920x1050 · 实得 0,30 **1728**x1050   ← 宽被夹成**内建屏**的宽 ✗
-    /// 搬到内建屏: 请求 -1728,33 1728x1084 · 实得 -1728,33 1728x**1050** ← 高被夹成**外接屏**的高 ✗
-    /// ```
-    /// 真因：**窗口还在源屏上时设尺寸，会被源屏夹住** ✗
-    /// 我上一版把顺序定成"先尺寸后位置"（想避免"先挪到小屏被夹小再变大"的闪 ✗）——
-    /// 那个担忧是假的，这个夹才是真的 ✓
-    /// ⇒ 正解：**先把它挪过去**（此刻它归目标屏 ✓）⇒ 再设尺寸 ⇒ 尺寸变化可能让系统重排/夹位置，
-    ///   所以最后**再钉一次位置** ✓；仍不一致就再补一轮（最多两轮 ✓）
-    ///
-    /// ★★ 2026-11-12 三修~六修(同日连环,用户实报:「cmd shift m移动的时候全屏铺满的尺寸
-    ///   计算有问题,大屏→小屏、小屏→大屏都不对」「窗口自己很诡异的上下移动…跟活了一样」):
-    ///
-    ///   隔离实验(raw AX 对同一扇 ELYTerminal)把机理拼齐了:
-    ///   · AX 的 setSize/setPosition 返回 .success ≠ 已落地 —— Electron 类 App 是**异步重入**的:
-    ///     它自己的"字符网格重排"与我们的写请求竞速,晚到的写会被它更晚的重排覆盖(实测同序列
-    ///     间隔 80ms 被吃、400ms 落地;同序列不同起点结果不同)
-    ///   · "活了一样"的上下抖动 = 我们的 setPos 与 App 的**底部锚定**打架:它把窗往下踢 34pt,
-    ///     我们每轮拉回 33pt,循环 6 轮 = 窗口撞底又弹回 6 次 ✗
-    ///   ⇒ 六修:**每步验证式** —— 不再"发完就当成功":
-    ///     ① 需要缩的先在源屏上缩,**等到真的缩了**才挪(每轮 200ms 读回,最多 5 轮;
-    ///        缩不过去就不挪 —— 硬挪过去也是塞不下 ✗)
-    ///     ② 挪到最终位置,**等到真的到位**才发尺寸
-    ///     ③ 目标屏上补终值(尺寸与位置**分开发、各自验证** —— 实验 A 证明单发高度能落地,
-    ///        而 pos+size 连发触发底部锚定竞速 ✗)
-    ///     ④ 任一步连发 5 轮不落地 = 放弃(记日志,别把用户窗口抖成"活的" ✗)
-    ///   → 函数为 async:唯一调用方(送窗 run())已 @MainActor,每步等一拍无感 ✓
-    ///
-    /// 设完**回读**:有些 App 有最小尺寸/贴边约束 ⇒ 实得 ≠ 请求是**它的属性**，不是 bug ✗
-    /// ⇒ 这就是这行日志存在的意义（`[T33] 搬窗: … 请求 … · 实得 …`）✓
+    struct WindowMoveRequest: Sendable {
+        let window: WindowRecord
+        let planned: ScreenMovePolicy.PlannedFrame
+        let targetVisible: CGRect
+        let overflowRule: ScreenMovePolicy.OverflowRule
+    }
+
+    private struct UncheckedAXRef<Value>: @unchecked Sendable {
+        let value: Value
+    }
+
+    private struct Pass1MoveEntry: @unchecked Sendable {
+        let request: WindowMoveRequest
+        let element: AXUIElement
+        let shouldResize: Bool
+        let sizeSettable: Bool
+        let frame0: CGRect?
+        let writeOK: Bool
+    }
+
+    /// 跨屏搬窗（无闪烁一跳直达 + 60ms 不动点复核）：
+    ///  1. 在专用 `.userInteractive` 串行队列 `moveQueue` 执行全部 AX 读写，绝不阻塞 `@MainActor`；
+    ///  2. 按 PID 一次性扫描 `kAXWindowsAttribute` 建表（缺席时回查缓存），全程包裹 `AXEnhancedUserInterface` 开关；
+    ///  3. Pass 1：`shouldResize` 时按 `setSize → setPosition → setSize` 预缩后落位再放开尺寸，否则 `setPosition`（混合 DPI 尺寸漂移时补齐尺寸与位置），并即时 0ms 回读按 `reconcileAchievedOrigin` 对齐原点；
+    ///  4. Pass 2：单次共享 60ms `asyncAfter` 复核（不阻塞线程），若已到位或按 `hasConverged` 收敛则 0 重试，仅在异步重排漂移时于目标屏原地至多修正 1 次。
+    @discardableResult
+    static func moveBatch(pid: pid_t, requests: [WindowMoveRequest]) async -> Int {
+        guard !requests.isEmpty else { return 0 }
+        return await withCheckedContinuation { continuation in
+            moveQueue.async {
+                performMoveBatchOnMoveQueue(pid: pid, requests: requests, continuation: continuation)
+            }
+        }
+    }
+
+    @discardableResult
+    static func move(
+        window w: WindowRecord,
+        planned: ScreenMovePolicy.PlannedFrame,
+        targetVisible: CGRect,
+        overflowRule: ScreenMovePolicy.OverflowRule
+    ) async -> Bool {
+        let req = WindowMoveRequest(
+            window: w,
+            planned: planned,
+            targetVisible: targetVisible,
+            overflowRule: overflowRule
+        )
+        return await moveBatch(pid: w.pid, requests: [req]) > 0
+    }
+
     @discardableResult
     static func move(window w: WindowRecord, to frame: CGRect, resize: Bool = false) async -> Bool {
-        guard let element = axWindowElement(pid: w.pid, wid: w.wid) else { return false }
+        let intent: ScreenMovePolicy.SizingIntent = resize ? .fillScreen : .keepSize
+        let planned = ScreenMovePolicy.PlannedFrame(frame: frame, resize: resize, intent: intent)
+        return await move(
+            window: w,
+            planned: planned,
+            targetVisible: frame,
+            overflowRule: DebugFlags.moveOverflowRule
+        )
+    }
 
-        func setPosition(_ p: CGPoint) -> Bool {
-            var p = p
-            guard let value = AXValueCreate(.cgPoint, &p) else { return false }
-            return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success
-        }
-        func setSize(_ s: CGSize) -> Bool {
-            var s = s
-            guard let value = AXValueCreate(.cgSize, &s) else { return false }
-            return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value) == .success
-        }
-        /// 期望 frame 是否已经达到（宽高各容 2pt:AX 会取整 ✓）
-        func reached() -> Bool {
-            guard let now = readFrame(element) else { return false }
-            return abs(now.minX - frame.minX) <= 2 && abs(now.minY - frame.minY) <= 2
-                && abs(now.width - frame.width) <= 2 && abs(now.height - frame.height) <= 2
-        }
-        var ok = true
-        if resize {
-            // ★★ 七修(2026-11-12,用户:「ok了. 但是很僵硬, 会有一个明显的铺满过程, 尝试做到无感的」):
-            //   六修的"每步验证式"功能对了但观感僵硬 —— 四步串行、每步等验证,中间态全裸奔在
-            //   用户眼前(缩→滑→长→钉,一段看得见的"铺满过程" ✗)
-            //   ⇒ 两段式:**A 段(快路)** = 一次性连发(原生手感:窗直接跳到终态,无中间过程);
-            //   大多数 App/大多数方向一跳就位 ✓ 250ms 内验证,不达标才进 B 段 ——
-            //   **B 段(顽固窗,Electron 等) = 屏外停车场**:把窗挪到目标屏**正下方屏外**
-            //   (用户视野里它直接消失),在看不见的地方把尺寸磨到位(屏外无屏幕约束,连"先缩
-            //   再挪"都不需要了 ✓),最后一步落位 = 窗以**最终尺寸**出现在目标位置 ——
-            //   全程用户只看见"一跳",没有任何铺满过程 ✓
-
-            // —— A 段:一次性连发(pos→size→pos,旧三连的老姿势,大多数 App 够用 ✓)——
-            _ = setPosition(frame.origin)
-            _ = setSize(frame.size)
-            _ = setPosition(frame.origin)
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            if !reached() {
-                // —— B 段:屏外停车场 ——
-                // ① 停到目标屏正下方屏外(窗顶在**目标屏可见区底**之下再让 60pt,整扇不可见)
-                //   (同方向同列:用户看到的不是"往下滑",而是"直接消失" ✓)
-                //   ⚠️ 2026-11-14 审查修正:原来 y = frame.maxY + 60 按**窗**算 —— 纵向堆叠双屏时
-                //   "目标屏下方 60pt"可能落在隔壁那块屏上,用户看见窗闪现 ✗ ⇒ 按目标屏 visibleFrame 算,
-                //   并对全部屏幕的 min/maxY 取包络 —— 停车点必须在**任何一块屏**之外 ✓
-                let targetScreen = NSScreen.screens.first { $0.frame.intersects(CGRect(origin: frame.origin, size: CGSize(width: 1, height: 1))) }
-                    ?? NSScreen.screens.first { $0.visibleFrame.contains(CGPoint(x: frame.midX, y: frame.midY)) }
-                let screenBottom = targetScreen?.visibleFrame.maxY
-                    ?? NSScreen.screens.map(\.frame).map(\.maxY).max() ?? frame.maxY
-                let allScreensTopEnvelope = NSScreen.screens.map(\.frame).map(\.maxY).max() ?? 0
-                let allScreensBottomEnvelope = NSScreen.screens.map(\.frame).map(\.minY).min() ?? 0
-                // 泊车 y:目标屏底之下;若那还在某块屏的包络内,再压到全局包络之下
-                var parkY = min(screenBottom, frame.maxY) + 60
-                if parkY < allScreensTopEnvelope && parkY > allScreensBottomEnvelope {
-                    parkY = allScreensBottomEnvelope - frame.height - 60
+    nonisolated private static func performMoveBatchOnMoveQueue(
+        pid: pid_t,
+        requests: [WindowMoveRequest],
+        continuation: CheckedContinuation<Int, Never>
+    ) {
+        let appEl = AXUIElementCreateApplication(pid)
+        var elementsByWID: [CGWindowID: AXUIElement] = [:]
+        var windowsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+           let elements = windowsRef as? [AXUIElement] {
+            for element in elements {
+                var elementWid: CGWindowID = 0
+                if _AXUIElementGetWindow(element, &elementWid) == .success, elementWid != 0 {
+                    elementsByWID[elementWid] = element
+                    storeAXElement(element, pid: pid, wid: elementWid)
                 }
-                let park = CGPoint(x: frame.minX, y: parkY)
-                _ = setPosition(park)
-                // ② 在停车场把尺寸磨到位(每轮发一次、等一拍、读回验证;屏外无约束,
-                //    增缩都自由 ✓ Electron 的网格圆整也在看不见的地方完成 ✓)
-                var sized = false
-                for _ in 0..<5 {
-                    _ = setSize(frame.size)
-                    try? await Task.sleep(nanoseconds: 200_000_000)
-                    if let now = readFrame(element),
-                       abs(now.width - frame.width) <= 2, abs(now.height - frame.height) <= 2 {
-                        sized = true; break
+            }
+        }
+
+        var resolved: [(request: WindowMoveRequest, element: AXUIElement)] = []
+        resolved.reserveCapacity(requests.count)
+        for req in requests {
+            if let element = elementsByWID[req.window.wid] ?? cachedAXElement(pid: pid, wid: req.window.wid) {
+                resolved.append((req, element))
+            }
+        }
+        guard !resolved.isEmpty else {
+            continuation.resume(returning: 0)
+            return
+        }
+
+        var enhancedVal: CFTypeRef?
+        let wasEnhanced: Bool
+        if AXUIElementCopyAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, &enhancedVal) == .success,
+           let enhancedVal {
+            wasEnhanced = (enhancedVal as? Bool) == true || (enhancedVal as? NSNumber)?.boolValue == true
+        } else {
+            wasEnhanced = false
+        }
+        if wasEnhanced {
+            _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+        }
+
+        var entries: [Pass1MoveEntry] = []
+        entries.reserveCapacity(resolved.count)
+
+        for (req, element) in resolved {
+            var sizeSettableFlag: DarwinBoolean = false
+            let sizeAttrResult = AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &sizeSettableFlag)
+            let sizeSettable = (sizeAttrResult == .success) && sizeSettableFlag.boolValue
+            let shouldResize = req.planned.resize && sizeSettable
+
+            var writeOK = false
+            var frame0: CGRect?
+
+            if shouldResize {
+                // 先缩再挪再扩：在源屏预缩超界维度，跨屏瞬间不骑跨屏缝，落入目标屏后再放开尺寸。
+                let s1 = setAXSize(req.planned.frame.size, on: element)
+                let p1 = setAXPosition(req.planned.frame.origin, on: element)
+                let s2 = setAXSize(req.planned.frame.size, on: element)
+                writeOK = p1 && (s1 || s2)
+                frame0 = readFrame(element)
+            } else {
+                var p1 = setAXPosition(req.planned.frame.origin, on: element)
+                frame0 = readFrame(element)
+                // 混合 DPI 跨屏只挪位时，系统可能重算逻辑尺寸；若偏离 >2pt 则补回目标尺寸并重钉原点。
+                if sizeSettable,
+                   req.planned.intent == .keepSize,
+                   let f0 = frame0,
+                   abs(f0.width - req.planned.frame.width) > 2 || abs(f0.height - req.planned.frame.height) > 2 {
+                    _ = setAXSize(req.planned.frame.size, on: element)
+                    p1 = setAXPosition(req.planned.frame.origin, on: element) || p1
+                    frame0 = readFrame(element)
+                }
+                writeOK = p1
+            }
+
+            if let f0 = frame0 {
+                let expectedOrigin = ScreenMovePolicy.reconcileAchievedOrigin(
+                    planned: req.planned,
+                    achieved: f0.size,
+                    in: req.targetVisible,
+                    overflowRule: req.overflowRule
+                )
+                if abs(f0.minX - expectedOrigin.x) > 2 || abs(f0.minY - expectedOrigin.y) > 2 {
+                    _ = setAXPosition(expectedOrigin, on: element)
+                    frame0 = readFrame(element) ?? f0
+                }
+            }
+
+            entries.append(Pass1MoveEntry(
+                request: req,
+                element: element,
+                shouldResize: shouldResize,
+                sizeSettable: sizeSettable,
+                frame0: frame0,
+                writeOK: writeOK
+            ))
+        }
+
+        let appBox = UncheckedAXRef(value: appEl)
+        moveQueue.asyncAfter(deadline: .now() + 0.06) {
+            defer {
+                if wasEnhanced {
+                    _ = AXUIElementSetAttributeValue(appBox.value, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                }
+            }
+
+            var succeeded = 0
+            for entry in entries {
+                let req = entry.request
+                let element = entry.element
+                let shouldResize = entry.shouldResize
+
+                let frameFinal: CGRect?
+                let settleNote: String
+
+                if let f1 = readFrame(element) {
+                    let expected1 = ScreenMovePolicy.reconcileAchievedOrigin(
+                        planned: req.planned,
+                        achieved: f1.size,
+                        in: req.targetVisible,
+                        overflowRule: req.overflowRule
+                    )
+                    let reached = abs(f1.minX - expected1.x) <= 2
+                        && abs(f1.minY - expected1.y) <= 2
+                        && (!shouldResize || (abs(f1.width - req.planned.frame.width) <= 2
+                                               && abs(f1.height - req.planned.frame.height) <= 2))
+                    if reached {
+                        frameFinal = f1
+                        settleNote = "60ms到位"
+                    } else if let f0 = entry.frame0,
+                              ScreenMovePolicy.hasConverged(first: f0, second: f1, tolerance: 1.5) {
+                        if abs(f1.minX - expected1.x) > 2 || abs(f1.minY - expected1.y) > 2 {
+                            _ = setAXPosition(expected1, on: element)
+                            frameFinal = readFrame(element) ?? f1
+                        } else {
+                            frameFinal = f1
+                        }
+                        settleNote = "不动点收敛(0重试)"
+                    } else {
+                        if shouldResize || (entry.sizeSettable && req.planned.intent == .keepSize
+                                            && (abs(f1.width - req.planned.frame.width) > 2
+                                                || abs(f1.height - req.planned.frame.height) > 2)) {
+                            _ = setAXSize(req.planned.frame.size, on: element)
+                        }
+                        let f2 = readFrame(element) ?? f1
+                        let expected2 = ScreenMovePolicy.reconcileAchievedOrigin(
+                            planned: req.planned,
+                            achieved: f2.size,
+                            in: req.targetVisible,
+                            overflowRule: req.overflowRule
+                        )
+                        if abs(f2.minX - expected2.x) > 2 || abs(f2.minY - expected2.y) > 2 {
+                            _ = setAXPosition(expected2, on: element)
+                            frameFinal = readFrame(element) ?? f2
+                        } else {
+                            frameFinal = f2
+                        }
+                        settleNote = "异步漂移单次修正"
+                    }
+                } else {
+                    frameFinal = nil
+                    settleNote = "读回失败"
+                }
+
+                if frameFinal?.intersects(req.targetVisible) ?? entry.writeOK {
+                    succeeded += 1
+                }
+
+                let modeTag = shouldResize ? "含尺寸" : "只挪位"
+                var line = "[T33] 搬窗: \(req.window.title) [\(req.planned.intent.rawValue)] → 请求 \(Int(req.planned.frame.minX)),\(Int(req.planned.frame.minY)) \(Int(req.planned.frame.width))x\(Int(req.planned.frame.height))(\(modeTag))"
+                if let final = frameFinal {
+                    line += " · 实得 \(Int(final.minX)),\(Int(final.minY)) \(Int(final.width))x\(Int(final.height))"
+                    if final.width > req.targetVisible.width + 2 {
+                        let over = final.width - req.targetVisible.width
+                        line += String(format: " · ⚠️ 塞不下(比屏宽 %.0fpt)⇒ 按「%@」对位",
+                                       over, req.overflowRule.displayName)
                     }
                 }
-                // ③ 落位:以(已磨好的)尺寸直接出现在目标位置 —— 用户只看见这一跳 ✓
-                var landed = false
-                for _ in 0..<3 {
-                    _ = setPosition(frame.origin)
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                    if let now = readFrame(element),
-                       abs(now.minX - frame.minX) <= 2, abs(now.minY - frame.minY) <= 2 { landed = true; break }
-                }
-                // 停车被 App 拽回可见区(Electron 底部锚定那类行为)⇒ 尺寸大概率也没磨成;
-                // 不再重试 —— 重复请求正是六修里"窗口活了"的燃料 ✗,认账交给日志 ✓
-                // ⚠️ 2026-11-14 审查修正:give-up 路径原先只看 sized —— 定位循环失败照样
-                //   ok=true,窗可能**永远留在停车场(屏外)** 而日志报"成功" ✗。
-                //   现在:① 定位失败也置 false;② 最后无条件再 setPosition 一次 ——
-                //   这是最后一次尝试,不发重试循环(不重演"窗口活了"),发完读回记日志,
-                //   若仍不到位,窗至少离目标位置只剩一次 setPosition 的距离,不会被遗忘在屏外。
-                if !sized { ok = false }
-                if !landed {
-                    ok = false
-                    _ = setPosition(frame.origin)
-                    let final = readFrame(element).map { "(\(Int($0.minX)),\(Int($0.minY)))" } ?? "?"
-                    glog("[搬窗] 落位 3 轮未到位,已最后补发一次;终态=(\(final)) 期望=(\(Int(frame.minX)),\(Int(frame.minY)))")
-                }
+                line += " · \(settleNote)"
+                glog(line)
             }
-        } else {
-            ok = setPosition(frame.origin)
+
+            continuation.resume(returning: succeeded)
         }
-        // ★ 2026-09-24:「塞不下」要按**实测尺寸**重新对位(用户实报 DataGrip 右沿跑出去 ✓)
-        //   病例:请求内建屏可见区 1728 宽,这扇窗只肯给 1752(它自己的最小宽度 > 屏宽 ✗)
-        //   ⇒ 原来两轮都"未达预期"就收工,左缘钉着 ⇒ 多出来的 24pt 从**右沿**跑出去 ✗
-        //   ⇒ 现在:量到实测尺寸后,按 `moveOverflowRule` 档位重新钉一次位置
-        //     (默认 keepLeft = **现状,一个字都不变** ✓;换边只是试档位 ✓)
-        //   ⚠️ 顺序放在两轮**之后**:先让它把尺寸定下来(第二轮可能还在变),再对位 ✓
-        var overflowNote = ""
-        if resize, let now = readFrame(element),
-           now.width > frame.width + 2 || now.height > frame.height + 2 {
-            let rule = DebugFlags.moveOverflowRule
-            let anchored = ScreenMovePolicy.anchorOversized(achieved: now.size, in: frame, rule: rule)
-            let over = now.width - frame.width
-            if abs(anchored.x - now.minX) > 2 {
-                _ = setPosition(anchored)
-                overflowNote = String(format: " · ⚠️ 塞不下(比屏宽 %.0fpt)⇒ 按「%@」重新对位",
-                                      over, rule.displayName)
-            } else {
-                overflowNote = String(format: " · ⚠️ 塞不下(比屏宽 %.0fpt,按「%@」保持不动 ✓)",
-                                      over, rule.displayName)
-            }
-        }
-        var line = "[T33] 搬窗: \(w.title) → 请求 \(Int(frame.minX)),\(Int(frame.minY))"
-            + " \(Int(frame.width))x\(Int(frame.height))\(resize ? "(含尺寸)" : "(只挪位)")"
-        if let now = readFrame(element) {
-            line += " · 实得 \(Int(now.minX)),\(Int(now.minY)) \(Int(now.width))x\(Int(now.height))"
-            if resize, !reached() { line += " ⚠️ 未达预期(多半是这扇窗有自己的尺寸约束)" }
-        }
-        glog(line + overflowNote)
-        return ok
+    }
+
+    nonisolated private static func setAXPosition(_ p: CGPoint, on element: AXUIElement) -> Bool {
+        var point = p
+        guard let value = AXValueCreate(.cgPoint, &point) else { return false }
+        return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success
+    }
+
+    nonisolated private static func setAXSize(_ s: CGSize, on element: AXUIElement) -> Bool {
+        var size = s
+        guard let value = AXValueCreate(.cgSize, &size) else { return false }
+        return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value) == .success
     }
 
     /// 取某个 App 的**落焦窗**(`AXFocusedWindow` ⇒ `_AXUIElementGetWindow` 拿 wid ✓)
@@ -839,7 +972,7 @@ enum WindowFocuser {
     ///   · 也踩过"唤起面板那条路根本不跑剪枝"(见 `finishBegin` ✓)
     /// AX 这条是**真相**:窗还在不在 Dock 里,系统自己知道 ✓(代价:每个被标记的 App 一次 IPC ✓
     /// 只有 1–2 个 App 有标记 ⇒ 可以忽略 ✓);问不到就返回 nil,宁可留着记号也不乱摘 ✓
-    static func hasMinimizedWindow(ofPID pid: pid_t) -> Bool? {
+    nonisolated static func hasMinimizedWindow(ofPID pid: pid_t) -> Bool? {
         let app = AXUIElementCreateApplication(pid)
         // ⚠️ 这条查询会跑在**主线程**(唤起面板那一拍)⇒ 不能让它等全局的 0.5s 超时 ✗
         //    (全仓默认 0.5s 见 installGlobalMessagingTimeout ✓;一个卡死的 App 会把面板拖住 ✗)
@@ -858,7 +991,7 @@ enum WindowFocuser {
     }
 
     /// 读一扇窗当前的 frame(AX 属性 → CGRect;读不到就 nil)
-    private static func readFrame(_ element: AXUIElement) -> CGRect? {
+    nonisolated private static func readFrame(_ element: AXUIElement) -> CGRect? {
         var posRef: CFTypeRef?, sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,

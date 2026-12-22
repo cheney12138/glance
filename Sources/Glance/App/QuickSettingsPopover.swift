@@ -322,6 +322,7 @@ private final class PopoverHostingView<Content: View>: NSHostingView<Content> {
 /// 菜单栏快捷设置弹窗（紧凑 Control Center 网格布局，宽 246pt）。
 ///
 /// 布局结构（10pt 边距，6pt 间距）：
+/// - 极简品牌点缀头：左侧 Glance 考拉 Logo + 名称，右侧精巧版本号胶囊（不占高度、无廉价色带）
 /// - 条件警示槽（仅 `!permissions.allGranted` 时出现；权限齐备 0pt 隐藏）
 /// - 顶部 3×1 开关阵：保持面板 / 芯片轨道 / 替代程序坞（蓝底图标即开启态）
 /// - 悬停触感单行复合卡：左侧总开关 + 右侧「关 / 轻 / 中 / 强」四段药丸（任意档位随时可点）
@@ -339,6 +340,8 @@ struct QuickSettingsPopover: View {
     let onDockConfigChanged: () -> Void
     let onQuit: () -> Void
 
+    @Environment(\.displayScale) private var displayScale
+
     @AppStorage(Keys.panelPinOnRelease) private var pin = KeyDefaults.pinOnRelease
     @AppStorage(Keys.panelWindowLayout) private var windowLayoutRaw = KeyDefaults.windowLayout
     @AppStorage(Keys.dockEnabled) private var dockEnabled = KeyDefaults.dockEnabled
@@ -354,7 +357,74 @@ struct QuickSettingsPopover: View {
         return cur > 0 ? cur : 15
     }()
     @State private var hoveringHapticToggle = false
+    @State private var hoveringBrandLogo = false
+    @State private var brandBoopScale: CGFloat = 1.0
     @State private var activeTrackpadKind: TrackpadKind = TrackpadProfileStore.lastActiveKind ?? .builtIn
+
+    private static let brandLogoSize: CGFloat = 20
+    @MainActor private static var brandLogoCache: [Int: CGImage] = [:]
+
+    private static var appVersion: String { AppBuildIdentity.displayVersion }
+
+    /// 16-bit 线性光逐级半采样（512 → 256 → 128 → 64 → 目标像素）预烘品牌小标。
+    ///
+    /// 病例（2026-12-15 用户反馈 20×20pt logo 锐化很严重）：
+    /// `AboutLogo@2x` 为 512×512px，SwiftUI `Image("AboutLogo").resizable().interpolation(.high)`
+    /// 在 Metal/CA 单层纹理上直接做 12.8× 下采样且无 mipmap，触发奈奎斯特混叠与三次滤波负瓣振铃
+    /// （实测截图拉普拉斯均值 28.37，几乎等同单步双线性 27.83），考拉耳朵与眼镜出现刺眼白边和锯齿。
+    /// 改在 16-bit `linearSRGB` 空间逐级折半预烘为 1:1 物理像素位图后，拉普拉斯均值降至 ~15.4，
+    /// 静止态 1:1 像素对齐零二次重采样，hover 微缩放（1.07×）仅走温和双线性，边缘自然柔和。
+    @MainActor
+    private static func downsampledBrandLogo(pixels: Int) -> CGImage? {
+        if let cached = brandLogoCache[pixels] { return cached }
+        guard let raw = NSImage(named: NSImage.Name("AboutLogo")) else { return nil }
+        var proposed = NSRect(x: 0, y: 0, width: 256, height: 256)
+        let hints: [NSImageRep.HintKey: Any] = [.ctm: AffineTransform(scale: 2)]
+        guard var current = raw.cgImage(forProposedRect: &proposed, context: nil, hints: hints)
+            ?? raw.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        guard let linearCS = CGColorSpace(name: CGColorSpace.linearSRGB),
+              let srgbCS = CGColorSpace(name: CGColorSpace.sRGB) else {
+            return current
+        }
+        let linearBitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
+
+        if let liftCtx = CGContext(
+            data: nil, width: current.width, height: current.height,
+            bitsPerComponent: 16, bytesPerRow: 0,
+            space: linearCS, bitmapInfo: linearBitmapInfo
+        ) {
+            liftCtx.draw(current, in: CGRect(x: 0, y: 0, width: current.width, height: current.height))
+            if let lifted = liftCtx.makeImage() { current = lifted }
+        }
+
+        while current.width > pixels * 2 {
+            let next = max(pixels, current.width / 2)
+            guard let stepCtx = CGContext(
+                data: nil, width: next, height: next,
+                bitsPerComponent: 16, bytesPerRow: 0,
+                space: linearCS, bitmapInfo: linearBitmapInfo
+            ) else { break }
+            stepCtx.interpolationQuality = .medium
+            stepCtx.draw(current, in: CGRect(x: 0, y: 0, width: next, height: next))
+            guard let stepped = stepCtx.makeImage() else { break }
+            current = stepped
+        }
+
+        guard let outCtx = CGContext(
+            data: nil, width: pixels, height: pixels,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: srgbCS, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        outCtx.interpolationQuality = .medium
+        outCtx.draw(current, in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
+        guard let final = outCtx.makeImage() else { return nil }
+        brandLogoCache[pixels] = final
+        return final
+    }
 
     private var isChipRail: Bool { windowLayoutRaw == WindowLayout.rail.rawValue }
     private var currentStrength: HapticStrength {
@@ -389,6 +459,8 @@ struct QuickSettingsPopover: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let cardContent = VStack(spacing: 6) {
+            brandHeader
+
             if !permissions.allGranted {
                 permissionBanner
             }
@@ -481,6 +553,74 @@ struct QuickSettingsPopover: View {
         .onReceive(NotificationCenter.default.publisher(for: TrackpadProfileStore.activeKindDidChangeNotification)) { _ in
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind ?? .builtIn
         }
+    }
+
+    // MARK: - 极简品牌点缀头（考拉 Logo + 名称 + 轻版本号胶囊）
+
+    @ViewBuilder
+    private var brandLogoImage: some View {
+        let scale = max(1, displayScale)
+        let pixels = max(20, Int((Self.brandLogoSize * scale).rounded()))
+        if let cg = Self.downsampledBrandLogo(pixels: pixels) {
+            Image(decorative: cg, scale: scale)
+                .frame(width: Self.brandLogoSize, height: Self.brandLogoSize)
+        } else {
+            Image("AboutLogo")
+                .resizable()
+                .interpolation(.medium)
+                .frame(width: Self.brandLogoSize, height: Self.brandLogoSize)
+        }
+    }
+
+    private var brandHeader: some View {
+        HStack(spacing: 7) {
+            brandLogoImage
+                .shadow(color: .black.opacity(hoveringBrandLogo ? 0.16 : 0.10), radius: hoveringBrandLogo ? 2.5 : 1.5, y: hoveringBrandLogo ? 1 : 0.75)
+                .scaleEffect(brandBoopScale * (hoveringBrandLogo ? 1.07 : 1.0))
+                .onHover { over in
+                    withAnimation(MotionPolicy.animation(.easeOut(duration: 0.14))) {
+                        hoveringBrandLogo = over
+                    }
+                }
+                .onTapGesture {
+                    withAnimation(MotionPolicy.animation(.spring(response: 0.18, dampingFraction: 0.55))) {
+                        brandBoopScale = 0.88
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        withAnimation(MotionPolicy.animation(.spring(response: 0.28, dampingFraction: 0.55))) {
+                            brandBoopScale = 1.0
+                        }
+                    }
+                }
+
+            Text("Glance")
+                .font(.system(size: 12.5, weight: .semibold))
+                .tracking(-0.15)
+                .foregroundStyle(SettingsTheme.ink)
+
+            Spacer(minLength: 4)
+
+            if !Self.appVersion.isEmpty {
+                let isDev = AppBuildIdentity.isLocalDevBuild
+                Text("v\(Self.appVersion)")
+                    .font(.system(size: 10, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(isDev ? Color.orange : SettingsTheme.ink2)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(isDev ? Color.orange.opacity(0.11) : Color.primary.opacity(0.055))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(isDev ? Color.orange.opacity(0.32) : SettingsTheme.hairline, lineWidth: 0.5)
+                            )
+                    )
+            }
+        }
+        .padding(.horizontal, 2)
+        .padding(.top, 1)
+        .padding(.bottom, 2)
     }
 
     // MARK: - 顶部条件权限警示条（缺权才出现）

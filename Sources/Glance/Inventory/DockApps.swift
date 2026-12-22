@@ -25,7 +25,7 @@ enum DockAppsProvider {
     /// ⚠️ 自 2026-10-09 起它会在**后台线程**被读写(候选名单的重活挪去了后台 ✓)
     ///   ⇒ 加锁;代价可忽略(每局几次字典访问 ✓)
     nonisolated(unsafe) private static var iconCache: [String: IconProvider.Art] = [:]
-    nonisolated(unsafe) private static let iconLock = NSLock()
+    private static let iconLock = NSLock()
     /// 取图标与边距补偿(命中就回;未命中就后台加载并算 fillRatio 存入 ✓ 锁只圈字典、不圈加载 ✓)
     /// - Returns: `art` 与 `isNew`(**这一条是不是首次加载**)。
     ///   调用方拿到 `isNew` 就顺手把真图标预填进 `IconProvider` 的 bundleID 二级缓存 ——
@@ -40,9 +40,9 @@ enum DockAppsProvider {
         if let hit { return (hit, false) }
         let raw = NSWorkspace.shared.icon(forFile: path)
         let crisp = IconProvider.crispImage(from: raw)
-        // `smallImage` = **原始多分辨率 .icns**(与 `IconProvider.Art` 的口径一致)⇒
-        // 15pt 迷你芯片能命中系统原生 32px 手绘表示,不拿 256px 大图硬降采样 ✓
-        let art = IconProvider.Art(image: crisp, smallImage: raw, fill: IconProvider.fillRatio(of: crisp))
+        // `smallImage` = 64×64px（32pt @2x）后台固化位图，兼顾 15pt 柔和清晰度与主线程零 IconServices XPC ✓
+        let small = IconProvider.crispImage(from: raw, pixels: 64)
+        let art = IconProvider.Art(image: crisp, smallImage: small, fill: IconProvider.fillRatio(of: crisp))
         iconLock.lock(); iconCache[path] = art; iconLock.unlock()
         return (art, true)
     }
@@ -56,18 +56,21 @@ enum DockAppsProvider {
                                      smallImage: art.smallImage, fill: art.fill)
     }
 
+    /// 未启动环候选名单（白/黑名单）修改并重算完成后发出，通知主面板与程序坞同步刷新
+    static let candidatesDidChange = Notification.Name("glance.dockApps.candidatesDidChange")
+    /// 切换器主环黑名单修改后发出，通知面板与程序坞即时作废陈旧热缓存
+    static let ringBlacklistDidChange = Notification.Name("glance.dockApps.ringBlacklistDidChange")
+
     /// **白名单**(2026-09-19):不在 Dock 常驻的 App 也进未启动环。存 bundle id(见 spec note 6)。
     /// 名单在设置页编辑;两名单互斥由选择器保证(已在对方名单的 App 根本不出现)。
     nonisolated static var whitelist: [String] { UserDefaults.standard.stringArray(forKey: Keys.launchWhitelist) ?? [] }
     static func setWhitelist(_ ids: [String]) {
-        UserDefaults.standard.set(ids, forKey: Keys.launchWhitelist)
-        invalidateCandidates()   // 设置一改 ⇒ 下一局重算(设置是绝对权威 ✓)
+        setList(ids, forKey: Keys.launchWhitelist)
     }
     /// **黑名单**:Dock 常驻也不进未启动环。
     nonisolated static var blacklist: [String] { UserDefaults.standard.stringArray(forKey: Keys.launchBlacklist) ?? [] }
     static func setBlacklist(_ ids: [String]) {
-        UserDefaults.standard.set(ids, forKey: Keys.launchBlacklist)
-        invalidateCandidates()
+        setList(ids, forKey: Keys.launchBlacklist)
     }
 
     /// **切换器黑名单**(2026-10-28):在运行的 App 只要在名单里,也不进切换器。
@@ -75,7 +78,7 @@ enum DockAppsProvider {
     /// 过滤点在 `WindowEnumerator.rawGroups` 的总口(环/托盘/陈旧名单全走那一份)✓
     nonisolated static var ringBlacklist: [String] { UserDefaults.standard.stringArray(forKey: Keys.ringBlacklist) ?? [] }
     static func setRingBlacklist(_ ids: [String]) {
-        UserDefaults.standard.set(ids, forKey: Keys.ringBlacklist)
+        setList(ids, forKey: Keys.ringBlacklist)
     }
 
     /// 名单条目(bundle id)在盘上解析出的展示信息。找不到(已卸载)= path 空串,调用方灰显
@@ -91,9 +94,34 @@ enum DockAppsProvider {
         UserDefaults.standard.stringArray(forKey: key)?.count ?? 0
     }
 
-    /// 通用名单写入(编辑器的 save 走这里;上面两个具名入口留给语义调用方)
+    /// 通用名单写入(编辑器的 save 走这里;上面三个具名入口统一收口于此，避免漏清缓存)
     static func setList(_ ids: [String], forKey key: String) {
         UserDefaults.standard.set(ids, forKey: key)
+        if key == Keys.launchWhitelist || key == Keys.launchBlacklist {
+            // 立刻清缓存（1ms 后唤起面板也不会读到旧名单），并立刻高优后台重算兼广播刷新
+            invalidateCandidates()
+            refreshCandidatesInBackground()
+        } else if key == Keys.ringBlacklist {
+            NotificationCenter.default.post(name: Self.ringBlacklistDidChange, object: nil)
+        }
+    }
+
+    private static var candidatesRefreshGen = 0
+
+    /// 用户在设置里增删白/黑名单后立即在后台重算候选集并广播，保证下次唤起 0ms 热命中且常驻程序坞即时更新 ✓
+    static func refreshCandidatesInBackground() {
+        candidatesRefreshGen &+= 1
+        let gen = candidatesRefreshGen
+        Task.detached(priority: .userInitiated) {
+            let list = computeCandidates()
+            let running = computeRunningSet()
+            await MainActor.run {
+                guard gen == Self.candidatesRefreshGen else { return }
+                storeCandidates(list)
+                storeRunningSet(running)
+                NotificationCenter.default.post(name: Self.candidatesDidChange, object: nil)
+            }
+        }
     }
 
     /// bundle id → 展示信息。查不到(已卸载)给名字/id 兜底 + 通用图标,别让编辑器开天窗
@@ -211,6 +239,7 @@ enum DockAppsProvider {
             seen.insert(bid)
             let (art, isNew) = cachedArt(pinned.path)
             seedIconCacheIfNeeded(art, isNew: isNew, bundleID: resolvedBundleID)
+            IconTint.prewarm(image: art.image, key: IconTint.launchKey(id: bid))
             let name = pinned.name
                 ?? Bundle(url: URL(fileURLWithPath: pinned.path))?.localizedInfoDictionary?["CFBundleDisplayName"] as? String
                 ?? Bundle(url: URL(fileURLWithPath: pinned.path))?.infoDictionary?["CFBundleName"] as? String
@@ -227,6 +256,7 @@ enum DockAppsProvider {
             seen.insert(bid)
             let (art, isNew) = cachedArt(path)
             seedIconCacheIfNeeded(art, isNew: isNew, bundleID: bid)
+            IconTint.prewarm(image: art.image, key: IconTint.launchKey(id: bid))
             let name = Bundle(url: url)?.localizedInfoDictionary?["CFBundleDisplayName"] as? String
                 ?? Bundle(url: url)?.infoDictionary?["CFBundleName"] as? String
                 ?? url.deletingPathExtension().lastPathComponent

@@ -80,7 +80,7 @@ extension DockController {
                 guard let self, self.isVisible else { return }
                 let loc = NSEvent.mouseLocation
                 if self.isShowingPersistentStrip {
-                    guard !self.isPointInInteractiveRegion(loc) else { return }
+                    guard !self.isPointInInteractiveRegion(loc, includeShrinkKeepAlive: false) else { return }
                     _ = self.endPersistentInteractionIfNeeded()
                     return
                 }
@@ -356,6 +356,11 @@ extension DockController {
         guard isVisible, !isExitingStrip else { return }
         let mouse = NSEvent.mouseLocation
         syncPanelMousePassthrough(at: mouse)
+        if stripShrinkKeepAliveRect != nil,
+           (currentStripContentRect?.contains(mouse) == true)
+            || (trayPanel?.isVisible == true && currentTrayContentRect?.contains(mouse) == true) {
+            stripShrinkKeepAliveRect = nil
+        }
         let now = CFAbsoluteTimeGetCurrent()
         let previousMousePoint = lastMousePoint
         lastMousePoint = mouse

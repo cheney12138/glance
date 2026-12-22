@@ -65,7 +65,7 @@ struct GlanceApp: App {
         }
         // 预拍要知道"面板或 Dock 托盘在不在台上"(避免重型预拍与前台预览抢 GPU)
         PanelStageProbe.isVisible = { [weak panelController, weak dockController] in
-            (panelController?.isVisible ?? false) || (dockController?.isTrayVisible ?? false)
+            (panelController?.isStageActive ?? false) || (dockController?.isTrayVisible ?? false)
         }
         _ = stdoutIsLineBuffered
         mirrorStdoutToLogFileIfTracing()   // trace 时把 stdout 落到 ~/Library/Logs/Glance/trace.log
@@ -343,19 +343,19 @@ struct GlanceApp: App {
             Task { @MainActor in
                 if panelController?.isVisible == true {
                     if let target = panelController?.selectedAppGroupForScreenMove() {
-                        var didDispatch = false
+                        var dispatchedWIDs: Set<CGWindowID>?
                         await MoveFocusedWindowToNextScreen.runForAppGroup(
                             pid: target.pid,
                             appName: target.appName,
                             windows: target.windows,
                             sourceScreen: target.screen,
                             onDispatched: { movedWIDs in
-                                didDispatch = true
+                                dispatchedWIDs = movedWIDs
                                 panelController?.applyOptimisticAppGroupMoved(pid: target.pid, movedWIDs: movedWIDs)
                             }
                         )
-                        if didDispatch {
-                            panelController?.reconcileAfterScreenMove()
+                        if let dispatchedWIDs {
+                            panelController?.reconcileAfterScreenMove(movedWIDs: dispatchedWIDs)
                         }
                     }
                     return

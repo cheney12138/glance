@@ -392,16 +392,22 @@ struct KoalaAboutHero: View {
                     Text("Glance")
                         .font(.system(size: 19, weight: .bold))
                         .foregroundStyle(SettingsTheme.ink)
+                    let isDev = AppBuildIdentity.isLocalDevBuild
                     Text("v\(version) (\(build))")
                         .font(.system(size: 11, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(SettingsTheme.ink2)
+                        .foregroundStyle(isDev ? Color.orange : SettingsTheme.ink2)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2.5)
                         .background(
                             Capsule()
-                                .fill(SettingsTheme.tabRail)
-                                .overlay(Capsule().strokeBorder(SettingsTheme.hairline, lineWidth: SettingsMetrics.hairline))
+                                .fill(isDev ? Color.orange.opacity(0.11) : SettingsTheme.tabRail)
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        isDev ? Color.orange.opacity(0.32) : SettingsTheme.hairline,
+                                        lineWidth: SettingsMetrics.hairline
+                                    )
+                                )
                         )
                 }
 

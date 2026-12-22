@@ -192,12 +192,12 @@ extension PanelController {
         let color: NSColor?
         if entrySelected, let li = launchIndex, launchables.indices.contains(li) {
             let app = launchables[li]
-            key = "launch:\(app.id)"
+            key = IconTint.launchKey(id: app.id)
             color = IconTint.color(for: app.icon, key: key)
         } else {
             guard groups.indices.contains(appIndex) else { return nil }
             let g = groups[appIndex]
-            key = "pid:\(g.pid):\(g.bundleID ?? "")"
+            key = IconTint.key(bundleID: g.bundleID, pid: g.pid)
             if let m = Self.sheenTintMemo, m.key == key { return m.color }
             color = IconTint.color(for: IconProvider.art(for: g.pid, bundleID: g.bundleID).image, key: key)
         }

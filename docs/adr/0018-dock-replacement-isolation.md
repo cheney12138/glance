@@ -50,6 +50,12 @@ V1 只做自动隐藏。「常驻占屏(永不隐藏)」三案评估后裁定:
 - **侧边通知式不透明阶梯叠卡**:`left` / `right` + 芯片轨道多窗时,托盘 = 上「选中窗预览卡」+ 下「一列真芯片叠卡」;收起态露 2 层底边，采用不透明阶梯灰阶 + 阶梯发丝边 + 层间接触阴影(`PanelColors.chipStackBg/Border/Shadow`)消除深/浅模式透穿，悬停按参数 `fan: 0 → 1` 逐枚错峰弹簧滑出，芯片宽在组内恒定、切窗不跳位。
 - **点击落焦极速交接**:条带悬停采用 120ms 驻留去抖后再起 `SCStream` 与抓图（0ms 先垫缓存帧与预热 `AXUIElement`）；点击确认时立即摘屏 `trayPanel`/`stripPanel`、延后 250ms 拆系统级 `SCStream` 并延迟 450ms 续鲜后台枚举；单可见窗 App 走纯 `(wid: 0, mode: 0x100)` SLPS 前置路径，实测 Dock 落焦 AX 中位数由 79ms 降至 36ms、消除 500ms 级主线程卡顿。
 
+## 原生 Dock 平台硬边界（2026-12-21 实测固化，将来有人再提先读本节）
+
+1. **Mission Control / App Exposé 期间无法压制原生 Dock**：macOS `Dock.app` 的 `DockVisibility` 将 `overrideFlags`（`Override to show: expose`）置于 `autohide`、`autohide-delay`、`Suppressed UI Mode` 与 `Space Forces Hidden` 之上，无任何偏好键或 `CoreDock` API 可关闭；且 Exposé 由 `Dock.app` 自身渲染，停留期间 `killall Dock` 会直接闪退调度中心。
+2. **退场卡死自愈的 `CoreDockSetAutoHideEnabled` 限制**：当系统在退出 Exposé 后偶发 `Not autohiding; mouse not in rect` 卡在屏边时，内部 `autoHideOn` 已是 `1`，再调 `CoreDockSetAutoHideEnabled(true)` 会被系统按 `Skipping no-op autohide change` 吞掉；严禁改用 `false → true` 双写，因为短暂 `autohide = false` 会收缩 `NSScreen.visibleFrame` 导致全高窗口被系统内推且不自动还原。正确做法是双通道（CGWindow + AX 子节点）排除 Exposé 态、要求 ≥ 180ms 持续入侵两步确认后直接 `forceRehideStuckDock`。
+3. **后续演进红线**：不破 SIP、不注入 `Dock.app`、不覆盖式遮挡 Exposé 画面；若未来确实要降低 Exposé 期间视觉存在感，只可在用户明确知情（接受 `⌥⌘D` 同样缩小）的前提下作为独立 opt-in 选项缩小 `tilesize`。
+
 ## 后果
 
 - 现有 ⌘Tab / 三指 / `⌘\`` 代码路径回归面收敛到 `GlanceApp` 互斥与 `WindowEnumerator` 带默认值参数;

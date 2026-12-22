@@ -55,8 +55,8 @@ enum DiagnosticCollector {
 
         let meta = DiagnosticReport.Meta(
             generatedAt: iso.string(from: Date()),
-            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
-            build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?",
+            appVersion: AppBuildIdentity.displayVersion,
+            build: AppBuildIdentity.diagnosticBuildNumber,
             pid: proc.processIdentifier,
             uptimeSec: (glanceUptimeMs() / 100.0).rounded() / 10.0,
             osVersion: osVer,

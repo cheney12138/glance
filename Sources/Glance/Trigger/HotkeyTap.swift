@@ -656,7 +656,17 @@ final class HotkeyTapCenter {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         guard config.modifierKeyCodes.contains(keyCode) else { return false }
         let modifierDown = event.flags.contains(config.modifierMask)
-        trace("flagsChanged kc=\(keyCode) down=\(modifierDown) state=\(state)")
+        if Self.traceEnabled {
+            let lagSuffix: String
+            if event.timestamp > 0 {
+                let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                let lagMs = Double(Int64(nowNs) - Int64(event.timestamp)) / 1_000_000.0
+                lagSuffix = String(format: " hidLag=%.1fms", lagMs)
+            } else {
+                lagSuffix = ""
+            }
+            trace("flagsChanged kc=\(keyCode) down=\(modifierDown) state=\(state)\(lagSuffix)")
+        }
         switch (state, modifierDown) {
         case (.idle, true):
             setState(.armed) // 裸按触发修饰键只待命,什么都不发生
@@ -724,12 +734,14 @@ final class HotkeyTapCenter {
                 //   连着按 ` 在同一局里继续前后选(见 `handleNavKey` 里的 keyGrave 分支)✓
                 if state == .idle || state == .armed {
                     // ★ 2026-10-27 用户:「单窗口不唤起卡片, 多窗口 App 才有意义」
-                    //   ⇒ 先问一句"这一发值不值得接"(前台 App 有没有 ≥2 扇窗);
-                    //     不接就**什么都不做**并放行(系统那条 ⌘` 在单窗口时本来也没有行为)✓
+                    // ★★ 2026-12-15 病例：开启「接管 ⌘`」后，只要修饰键精确命中 ⌘` / ⌘⇧`，
+                    //   无论窗口局是否开盘都必须吞掉该键（return true），绝不放行给 macOS 原生 ⌘`
+                    //   （双屏时某 App 本屏 1 窗、另一屏 2 窗，放行会被系统原生 ⌘` 直接跨屏抢焦）✓
                     pinnedSession = false
-                    guard onWindowsSession?(forward) == true else { return false }
-                    setState(.navigating)
-                    return true          // 吞掉这一发:不再走"当前屏内循环"那条路 ✓
+                    if onWindowsSession?(forward) == true {
+                        setState(.navigating)
+                    }
+                    return true
                 }
                 onRaisePreview?(forward)   // (兜底:理论上到不了)
                 return true                                    // 吞掉:系统那条 ⌘` 不再执行 ✓

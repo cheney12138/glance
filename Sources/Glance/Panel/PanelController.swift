@@ -101,8 +101,169 @@ final class PanelController: ObservableObject {
                 self?.objectWillChange.send()
             }
         }
+        NotificationCenter.default.addObserver(
+            forName: DockAppsProvider.candidatesDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isVisible else { return }
+                self.launchables = DockAppsProvider.launchables(excluding: DockAppsProvider.runningSet())
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: DockAppsProvider.ringBlacklistDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.markStaleCacheDirty()
+                self.refreshStaleListSoon()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: ScreenRecency.didResolveDelayedWindow, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isVisible else { return }
+                self.markStaleCacheDirty()
+                self.refreshStaleListSoon()
+            }
+        }
     }
+    /// ⌘Q / 整组移出时的纯视觉退场槽：用参数 `progress: 1 → 0` 与玻璃壳同源锁相收拢，
+    /// 彻底取代 SwiftUI `.transition(.removal)` 的第 0 帧硬撤占位与双曲线打架。
+    struct ExitingRingSlot: Identifiable {
+        let id: UUID
+        let pid: pid_t
+        let bundleID: String?
+        let windowCount: Int
+        let mark: PanelMark?
+        let wasSelected: Bool
+        /// 插入到当前 `groups` 的哪个下标之前（`0...groups.count`）
+        var insertIndex: Int
+        /// 1.0（刚触发退场，占满 1 格 `pitch`）→ 0.0（完全收拢消失）
+        var progress: CGFloat
+    }
+
+    enum MainRingEntry: Identifiable {
+        case live(index: Int, group: AppGroup)
+        case exiting(ExitingRingSlot)
+
+        var id: pid_t {
+            switch self {
+            case .live(_, let group): return group.pid
+            case .exiting(let slot): return slot.pid
+            }
+        }
+    }
+
     @Published var groups: [AppGroup] = []
+    @Published var exitingRingSlots: [ExitingRingSlot] = []
+    private var exitingRingGeneration: Int = 0
+    private var exitingRingStartWork: DispatchWorkItem?
+    private var exitingRingFinishWork: DispatchWorkItem?
+
+    var totalExitingSlotProgress: CGFloat {
+        exitingRingSlots.reduce(0) { $0 + min(max($1.progress, 0), 1) }
+    }
+
+    func leadingExitingSlotProgress(before liveIndex: Int) -> CGFloat {
+        exitingRingSlots.reduce(0) { acc, slot in
+            slot.insertIndex <= liveIndex ? acc + min(max(slot.progress, 0), 1) : acc
+        }
+    }
+
+    var mainRingEntries: [MainRingEntry] {
+        if exitingRingSlots.isEmpty {
+            return groups.enumerated().map { .live(index: $0.offset, group: $0.element) }
+        }
+        var result: [MainRingEntry] = []
+        result.reserveCapacity(groups.count + exitingRingSlots.count)
+        for i in 0...groups.count {
+            for slot in exitingRingSlots where min(max(slot.insertIndex, 0), groups.count) == i {
+                result.append(.exiting(slot))
+            }
+            if i < groups.count {
+                result.append(.live(index: i, group: groups[i]))
+            }
+        }
+        return result
+    }
+
+    func clearExitingRingSlots() {
+        exitingRingStartWork?.cancel()
+        exitingRingStartWork = nil
+        exitingRingFinishWork?.cancel()
+        exitingRingFinishWork = nil
+        exitingRingGeneration &+= 1
+        if !exitingRingSlots.isEmpty {
+            exitingRingSlots.removeAll()
+        }
+    }
+
+    func pruneExitingRingSlots(presentIn fresh: [AppGroup]) {
+        guard !exitingRingSlots.isEmpty else { return }
+        let livePIDs = Set(fresh.map(\.pid))
+        if exitingRingSlots.contains(where: { livePIDs.contains($0.pid) }) {
+            exitingRingSlots.removeAll { livePIDs.contains($0.pid) }
+        }
+        let maxIndex = fresh.count
+        for i in exitingRingSlots.indices where exitingRingSlots[i].insertIndex > maxIndex {
+            exitingRingSlots[i].insertIndex = maxIndex
+        }
+    }
+
+    func startExitingRingSlot(for removed: AppGroup, removedIndex: Int, wasSelected: Bool, mark: PanelMark?) {
+        guard !groups.isEmpty, isVisible else {
+            clearExitingRingSlots()
+            return
+        }
+        for i in exitingRingSlots.indices where exitingRingSlots[i].insertIndex > removedIndex {
+            exitingRingSlots[i].insertIndex -= 1
+        }
+        exitingRingSlots.removeAll { $0.pid == removed.pid }
+        let clampedInsert = min(max(removedIndex, 0), groups.count)
+        exitingRingSlots.append(
+            ExitingRingSlot(
+                id: UUID(),
+                pid: removed.pid,
+                bundleID: removed.bundleID,
+                windowCount: removed.windows.count,
+                mark: mark,
+                wasSelected: wasSelected,
+                insertIndex: clampedInsert,
+                progress: 1.0
+            )
+        )
+        exitingRingGeneration &+= 1
+        let gen = exitingRingGeneration
+        exitingRingStartWork?.cancel()
+        exitingRingStartWork = nil
+        exitingRingFinishWork?.cancel()
+        exitingRingFinishWork = nil
+
+        let startWork = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.exitingRingGeneration, self.isVisible else { return }
+            self.exitingRingStartWork = nil
+            let anim = MotionPolicy.animation(.spring(response: 0.24, dampingFraction: 0.94), reduced: 0.14)
+            withAnimation(anim) {
+                for i in self.exitingRingSlots.indices {
+                    self.exitingRingSlots[i].progress = 0
+                }
+            }
+        }
+        exitingRingStartWork = startWork
+        // 12ms 跨过第 0 帧 CA::Transaction::commit（防 60Hz 下与 progress=1.0 合并成无动画硬切），随后单根弹簧同步收拢 ✓
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012, execute: startWork)
+
+        let finishWork = DispatchWorkItem { [weak self] in
+            guard let self, gen == self.exitingRingGeneration else { return }
+            self.exitingRingFinishWork = nil
+            if self.exitingRingSlots.contains(where: { $0.progress <= 0.001 }) {
+                self.exitingRingSlots.removeAll { $0.progress <= 0.001 }
+            }
+        }
+        exitingRingFinishWork = finishWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: finishWork)
+    }
     /// **图标版本号**(2026-11-25 根因 C):后台图标落账时 +1,作为 token 传给 `IconCell`。
     /// 存在的理由只有一条:纯值参数子视图不会因为"图标磁层变了"而重绘(见上面观察者里的病例)✓
     @Published private(set) var iconRevision: Int = 0
@@ -140,10 +301,11 @@ final class PanelController: ObservableObject {
                 //   每次 hover/Tab 换组都把 `NSGlassEffectView` 与整棵 `PreviewPanelView` 拆掉重建,
                 //   再在同帧强行 `CATransaction.flush()`,反而会导致 SwiftUI 异步 `ViewGraph` 尚未重建完成时
                 //   把半拆状态的玻璃/空帧刷进 WindowServer ✓。`glassEpoch` 只在每局开局 `showPanel` 递增一次 ✓。
-                if let panel {
-                    panel.invalidateShadow()
-                    panel.contentView?.needsDisplay = true
-                }
+                // ★★ 2026-12-15 性能优化（对齐 `PanelTrayWindow.swift` 2026-12-03 同款处理）：
+                //   主环 `panel` 与托盘同走 `makeChromePanel`（`hasShadow = false`），且跨局残帧已由退场销毁 +
+                //   全新预建窗 + `glassEpoch` + 1-VSync 显影门根治；此处再强插 `invalidateShadow()` +
+                //   `contentView?.needsDisplay = true` 会在每次悬停/Tab 换 App 时强迫整窗重绘并向 WindowServer
+                //   发阴影失效 IPC。交由 SwiftUI 增量更新即可 ✓
             }
         }
     }
@@ -205,7 +367,10 @@ final class PanelController: ObservableObject {
     /// 选中态动效的**上膛标识**:开局第一帧必须不上膛(否则会从上一局的残影位置滑过来)。
     /// 上面说的"上一局残影"只在 `puckEntersFromLeft = false`(承接模式)时才是**故意**的 ——
     /// 那种情况下上膛反而要提前,见 showPanel。
-    @Published private(set) var selectionArmed = false
+    /// ★ 2026-12-16：升级为 `@Published`，在首帧 35ms 渐入落定后的 +45ms 空闲窗口提前通知 SwiftUI 上膛，
+    ///   避免此前非发布属性拖到「第一次 Tab」才同时把 8 个 `IconCell` 的 `motion` 从 `nil` 翻成弹簧、
+    ///   击穿 `.equatable()` 全量重建整条环 ✓
+    @Published var selectionArmed = false
     /// 托底的入场偏移(纵向,内容坐标系,渐近到 0)。只在"从底部升起"模式下非零
     /// 本局托盘窗口开的**最大**内容尺寸(喂给 `TrayGeometry`,窗口尺寸由它算出)。
     ///
@@ -264,10 +429,14 @@ final class PanelController: ObservableObject {
     var isFadingInPreview = false
     /// 首帧显影门(等 CA 提交 + 一个真实 VSync 边界再显影)
     private let firstFrameRevealGate = FirstFrameRevealGate()
-    /// 首帧微渐入完成后的延后重活单（截图补采 / SCStream 起流 / Dock 候选刷新），确保首帧独享带宽
+    /// 首帧微渐入完成后的延后重活单（截图补采 / SCStream 起流），确保首帧独享带宽
     private var postRevealHeavyWork: DispatchWorkItem?
+    /// 首帧微渐入已结束且允许起流（供 `PanelTrayWindow.swift` 门禁局中 SCStream 起流）
+    var postRevealReady = false
     /// 退场后空闲离屏预建下一局洁净空窗单（0ms 开窗速度 + 绝不复用脏 CGWindowID）
     private var prebuildPanelWork: DispatchWorkItem?
+    /// 退场后延迟刷新启动候选工作单（将 Dock plist / LaunchServices 扫描移出活跃唤起期）
+    private var launchRefreshWork: DispatchWorkItem?
     /// 退场后延迟触发的「关面板预拍」工作单（新局开始即刻取消，防连续唤起叠发 19 窗预拍）
     private var closeSweepWork: DispatchWorkItem?
 
@@ -288,6 +457,8 @@ final class PanelController: ObservableObject {
     var beginGeneration = 0
     /// 延迟上屏阈值状态（超快 ⌘Tab 直切不建窗、不上屏，杜绝闪切残帧）
     private var revealDeferred = false
+    /// 面板在台上或正处于延迟显影准备期（供 `PanelStageProbe` 阻断后台全屏预拍抢占首帧）
+    var isStageActive: Bool { isVisible || revealDeferred }
     private var revealWork: DispatchWorkItem?
     private var staleFallbackWork: DispatchWorkItem?
     private var pendingShowParams: (beganAt: CFAbsoluteTime, enumerateMs: Double)?
@@ -351,8 +522,16 @@ final class PanelController: ObservableObject {
     func sheenCenterInContent() -> CGPoint? {
         guard isVisible, !entrySelected, groups.indices.contains(appIndex) else { return nil }
         guard ringFlipAngle == 0 else { return nil }      // 翻牌期间不画:圆心正在变宽,画了会飘 ✗
-        let x = PanelLayout.iconCenterX(appIndex: appIndex, appCount: groups.count,
+        let x: CGFloat
+        if exitingRingSlots.isEmpty {
+            x = PanelLayout.iconCenterX(appIndex: appIndex, appCount: groups.count,
                                         contentWidth: contentSize().width)
+        } else {
+            let effectiveCount = max(CGFloat(groups.count) + totalExitingSlotProgress, 1)
+            let effectiveIndex = CGFloat(max(appIndex, 0)) + leadingExitingSlotProgress(before: appIndex)
+            let stripW = effectiveCount * PanelMetrics.icon + max(effectiveCount - 1, 0) * PanelMetrics.iconGap
+            x = (contentSize().width - stripW) / 2 + effectiveIndex * PanelMetrics.pitch + PanelMetrics.icon / 2
+        }
         return CGPoint(x: x, y: PanelMetrics.rowPadY + PanelMetrics.icon / 2 - PanelMetrics.iconLift)
     }
 
@@ -361,6 +540,8 @@ final class PanelController: ObservableObject {
 
     /// 导航态按 `?` / `/` 时由 GlanceApp 唤出独立速查窗（避免 Panel 反向依赖 Settings）
     var onOpenCheatSheet: (() -> Void)?
+    /// 从未启动环启动应用时通知 App 装配层转发至程序坞启动中动效（避免 Panel 反向依赖 Dock）
+    var onUserLaunchedApp: ((_ bundleID: String, _ displayID: CGDirectDisplayID?) -> Void)?
 
     // MARK: - 触发层入口
 
@@ -423,10 +604,10 @@ final class PanelController: ObservableObject {
                 return
             }
             guard groups.indices.contains(n), n != appIndex else { return }
-            launchIndex = nil
+            if launchIndex != nil { launchIndex = nil }
             // ★ 选中一变必打帧探针点(2026-11-14 审查发现数字键路径漏了):与 moveApp 同款
             FrameProbe.lastHoverMark = CACurrentMediaTime()
-            winIndex = 0                       // 先落:落到目标 App 的第一扇窗,可预测(moveApp/hoverApp 同款 ✓)
+            if winIndex != 0 { winIndex = 0 }    // 先落:落到目标 App 的第一扇窗,可预测(moveApp/hoverApp 同款 ✓)
             appIndex = n
             trace("[T6] 选中(键盘数字 \(n + 1)): [\(appIndex + 1)/\(groups.count)] \(groups[appIndex].appName)(共 \(groups[appIndex].windows.count) 窗)")
             // ★★ 2026-10-08 病例(←→ 那条欠的账,新选中路径必须照抄):选中一变必跟两笔,
@@ -553,12 +734,13 @@ final class PanelController: ObservableObject {
     /// **这块屏上最前面那扇窗**属于哪个 App(按 CG 的 z 序:列表就是前→后)✓
     /// 为什么不用 `NSWorkspace.frontmostApplication`:那是**全局键盘焦点**,
     /// 焦点在另一块屏/另一个 App 时它不代表这块屏的台前 App ✗(用户实报过)
-    private static func frontPID(on screen: NSScreen) -> pid_t? {
+    private static func frontPID(on screen: NSScreen, allowedPIDs: Set<pid_t>? = nil) -> pid_t? {
         guard let infos = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
         let own = ProcessInfo.processInfo.processIdentifier
         for info in infos {
             guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != own,
+                  allowedPIDs == nil || allowedPIDs!.contains(pid),
                   let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
                   let bd = info[kCGWindowBounds as String] as? NSDictionary,
                   let b = CGRect(dictionaryRepresentation: bd),
@@ -573,23 +755,14 @@ final class PanelController: ObservableObject {
     /// · Esc / 点空白 ⇒ 放弃(既有路径)
     @discardableResult
     func beginWindows(reverse: Bool) -> Bool {
-        // 窗口局:托盘要多等一会儿(卡片图到齐)✓
+        // ★★ 2026-12-15 病例（用户:「cmd ` 的拦截失效了，没出现我们的芯片导轨」）：
+        //   旧版这里拿 `warmGroups(for: screen)` 做前置否决（`max < 2 ⇒ return false`）：
+        //   同一 App 内新开第 2 扇窗（如副屏 Chrome ⌘N）或拖窗跨屏都不会触发 didLaunch/didActivate，
+        //   `warmGroupsByDisplay` 会长期停留在旧的「全员 1 窗」快照里，把所有 ⌘` 永久拦死且永不触发真枚举 ✗。
+        //   ⇒ 不再用陈旧热缓存否决；直接进异步真枚举（`revealDeferred` 下单窗口零建窗、零闪烁），
+        //     由 `finishBegin` 拿本屏实时窗口名单一锤定音 ✓
         trayRevealAt = CFAbsoluteTimeGetCurrent() + 0.14
         trayGateStartAt = CFAbsoluteTimeGetCurrent()
-        // ★★★ 2026-10-27 用户:「焦点不在内键屏也能唤起整个面板,但 ⌘` 唤不起窗口 —— 应该跟面板
-        //   保持一样的唤起逻辑:**鼠标在哪就唤起哪个屏幕、台前的第一个应用**,不管它有没有焦点」
-        //   上一版错在拿**全局前台 App**(`frontmostApplication`):内键屏上 IDEA 在最前面、
-        //   而键盘焦点在别的屏(或别的 App)时,这个全局值不是 IDEA ⇒ 直接被门禁挡掉 ✗
-        //   ⇒ 判据改成和面板**同一个源**:`lastSessionGroups`(已按**光标所在屏**排序)的第一组 ✓
-        //   —— 只有"这份名单确实属于这块屏"时才用它做廉价预检;对不上就放行,
-        //      由 `finishBegin` 拿到真实名单后再判(见那里 `<2 扇窗 ⇒ 整局作废`)
-        if let screen = CursorScreenAnchor.cursorScreen,
-           let cachedForScreen = warmGroups(for: screen),
-           !cachedForScreen.isEmpty,
-           cachedForScreen.map(\.windows.count).max() ?? 0 < 2 {
-            if isTraceEnabled { glog("[窗口局] 这块屏上没有任何多窗口 App ⇒ 不唤起") }
-            return false
-        }
         windowsOnly = true
         // 没有环 ⇒ 卡片放大,**但比"一倍"收 20%**(用户:「相对屏幕居中, 缩小 20%」)✓
         PanelMetrics.trayZoom = 1.28
@@ -657,8 +830,11 @@ final class PanelController: ObservableObject {
         staleRefreshWork = nil
         postRevealHeavyWork?.cancel()
         postRevealHeavyWork = nil
+        postRevealReady = false
         prebuildPanelWork?.cancel()
         prebuildPanelWork = nil
+        launchRefreshWork?.cancel()
+        launchRefreshWork = nil
         closeSweepWork?.cancel()
         closeSweepWork = nil
         // 新一局:上一局还没兑现的首帧显影作废(旧回调拿着旧 showGen,本就不会再显影)
@@ -706,8 +882,10 @@ final class PanelController: ObservableObject {
             return
         }
         contextScreen = screen
+        PanelScreen.update(screen)
         hiddenPIDs.removeAll() // 新一局:以系统现在的真实状态为准,清掉上一局的隐藏记忆
         quitPIDs.removeAll()   // 同上:上一局处决过的 App,新一局以系统真实状态为准
+        clearExitingRingSlots()
         observeHidingChanges()  // 装一次即可(全局通知 ✓)—— 让"藏着"的角标当场跟上 ✓
         purgedWIDs.removeAll() // 同上:上一局被关/被最小化的窗
         optimisticMinimizedWIDs.removeAll() // 上一局原地挪尾的最小化守卫
@@ -935,7 +1113,6 @@ final class PanelController: ObservableObject {
 
     private func scheduleSessionPrecapture(generation: Int, stale: Bool) {
         let allWindows = groups.flatMap { $0.windows }
-        Snapshotter.shared.reapAlive()
         let shown = groups.indices.contains(appIndex) ? groups[appIndex].windows : []
         let shownIDs = Set(shown.map(\.wid))
         Snapshotter.shared.precapture(shown, maxAge: .infinity)
@@ -1057,7 +1234,8 @@ final class PanelController: ObservableObject {
             //   例如焦点刚回到 IDEA、但 Ghostty 是上一次激活过的 ⇒ MRU 第一格是 Ghostty,
             //   它只有 1 扇窗 ⇒ 整局被判定"没得切" ✗
             //   ⇒ 改成按 **窗口 z 序**:`raw` 是前→后排列的,取**这块屏上第一扇窗**的 pid ✓
-            let frontPID = screen.flatMap { Self.frontPID(on: $0) }
+            let allowedPIDs = Set(groups.map(\.pid))
+            let frontPID = screen.flatMap { Self.frontPID(on: $0, allowedPIDs: allowedPIDs) }
             let matched = frontPID.flatMap { pid in groups.first(where: { $0.pid == pid }) }
             if let first = matched ?? groups.first {
                 groups = [first]
@@ -1067,22 +1245,18 @@ final class PanelController: ObservableObject {
             }
         }
         SessionMarks.step("顺序")     // 🔬 细账(2026-10-09):拆"落点"这一段
-        // ★ 2026-10-27 用户:「单窗口不唤起卡片」⇒ 廉价预检只能"宁松勿紧",
-        //   真正的判据放在这里(枚举已经拿到**真实名单**):
+        // 记下这份最新完整名单（先于单窗口早退落账，确保后续 ⌘Tab/⌘` 读到最新多屏快照）✓
+        storeWarmGroups(fullGroups, for: screen)
+        // ★ 2026-10-27 用户:「单窗口不唤起卡片」⇒ 真正的判据放在这里(枚举已经拿到**真实名单**):
         //   前台 App 不足 2 扇窗 ⇒ 这一局**根本不开**,连面板都不上屏 ✓
         if windowsOnly, (groups.first?.windows.count ?? 0) < 2 {
             if isTraceEnabled {
-                glog("[窗口局] 实际只有 \(groups.first?.windows.count ?? 0) 扇窗 ⇒ 不唤起")
+                glog("[窗口局] 台前 App(\(groups.first?.appName ?? "?")) 本屏实际只有 \(groups.first?.windows.count ?? 0) 扇窗 ⇒ 不唤起")
             }
             windowsOnly = false
             dismiss(reason: "单窗口 ⇒ 不开面板")
             return
         }
-        // 记下这份名单(和它属于哪块屏):下一局唤起要靠它先上屏 ✓
-        // ⚠️ 2026-10-27 病例(用户:「没有窗口了」):⌘` 的窗口局会把 `groups` 过滤成**一组**,
-        //   而这里存进去的是过滤后的 ⇒ 下一局 ⌘Tab 的"陈旧名单先上屏"只显示那**一个 App**
-        //   ⇒ 用户看到"没有窗口了" ✗ ⇒ 必须存**完整名单** ✓
-        storeWarmGroups(fullGroups, for: screen)
         // 「真实枚举写新 ⇒ 记账复位」—— 两个前置:
         //   ① 本局拿的**不是**陈旧名单(陈旧回落的 `finishBegin` 写回去的还是同一份内容,零新信息);
         //   ② 枚举开始之后没有新的标脏事件(否则这发旧结果会把"刚启动的 App"洗成不存在 ✗)
@@ -1258,6 +1432,21 @@ final class PanelController: ObservableObject {
         //  这里打补丁拦不住 showPanel 末尾那次 updatePreview 的回拉)
         if revealDeferred && generation == beginGeneration && !pendingLaunchRing && hintText == nil {
             pendingShowParams = (beganAt: beganAt, enumerateMs: ms)
+            if !entrySelected {
+                if windowsOnly, let targetGroup = groups.first {
+                    // 窗口局只盯单个 App：在 130ms 显影阈值前抢先为无缓存新窗补拍，避免首帧被 hasImage 门禁拖到 400ms 才现身 ✓
+                    Snapshotter.shared.precapture(targetGroup.windows, maxAge: .infinity)
+                }
+                prewarmCardImageCache()
+                prewarmSessionTints()
+                if groups.indices.contains(appIndex),
+                   groups[appIndex].windows.indices.contains(winIndex) {
+                    let w = groups[appIndex].windows[winIndex]
+                    if !w.isMinimized {
+                        WindowFocuser.prewarmAXElement(pid: w.pid, wid: w.wid)
+                    }
+                }
+            }
         } else {
             cancelPendingReveal()
             showPanel(beganAt: beganAt, enumerateMs: ms)
@@ -1544,12 +1733,13 @@ final class PanelController: ObservableObject {
         // 写在后面的话第一帧会先在选中格把托底画出来,再瞬移到板外去 —— 屏幕上一道闪。
         let willSlide = MotionPolicy.slideFromLastApp
             && lastLandedIndex != nil && lastLandedIndex != appIndex
-        selectionArmed = willSlide                          // 要滑才上膛,否则第一帧定死
+        if selectionArmed != willSlide { selectionArmed = willSlide }   // 要滑才上膛,否则第一帧定死
         // ⚡ 2026-09-17 用户裁定:「不要动画了, 直接一步到位吧。唤起面板就展示上浮之后的结果」。
         // 起点幅度给 **0** ⇒ 图标(上浮后的位置)/托底/托盘**第一帧就在终点**,入场动效整段消失。
         // 这也正是这个仓库最早的口径(见 PanelView 顶部注释:「⌘Tab 是效率动作, 面板要"已经在"」)——
         // 今晚从 0.16 → 0.11 → 0.08 → 0.03 一路提速都收不到"够快",答案是这段动画**根本不该有**。
-        contentEntryRise = 0   // 不再是 entryFloatDistance
+        if contentEntryRise != 0 { contentEntryRise = 0 }   // 不再是 entryFloatDistance
+        postRevealReady = false
         let fadeDuration = effectiveSummonFadeDuration
         // 把**这一次用的渐入与弹簧档位**写进日志 ✓(不然试完分不清刚才那个是哪个 ✗)
         trace("[T6] 入场:渐入 \(Int((fadeDuration * 1000).rounded()))ms(弹簧档 \(PanelMotion.entranceGearName))" + (willSlide
@@ -1578,7 +1768,6 @@ final class PanelController: ObservableObject {
         // ★ `glassEpoch` 已在上一局 `teardownPanel` 退场 flush 后递增并完成离屏重置，
         //   开局 `showPanel` 不再同步拆建 `.id(glassEpoch)` 视图树，避免与首帧 `fadeInWindow` 抢拍。
         let showGen = beginGeneration
-        LivePreviewPool.shared.setAccepting(true, owner: .panel)
 
         // 新一局:上一局的显影门会作废,本局重新等首帧 ✓
         firstFrameRevealGate.cancel()
@@ -1629,6 +1818,8 @@ final class PanelController: ObservableObject {
                   self.isVisible, self.beginGeneration == showGen, !self.groups.isEmpty else { return }
             // 首帧已显影:托盘从此可以自由上屏(见 `PanelTrayWindow.updatePreview` 的 `holdPreReveal`)
             self.awaitingFirstReveal = false
+            // 注：`selectionArmed` 延后到 +45ms `schedulePostRevealHeavyWork`（35ms 渐入落定后的空闲期）提前发布上膛，
+            //     不与首帧淡入抢拍；若用户在 <45ms 内抢按 Tab/hover，导航入口也会立即补置 true ✓
             if self.windowsOnly {
                 panel.alphaValue = 0
                 panel.ignoresMouseEvents = true
@@ -1668,41 +1859,67 @@ final class PanelController: ObservableObject {
         installOutsideClickMonitor()
         installEscapeMonitor()
 
-        // 起点已就位:首帧提交后把上浮归零 —— "通用"那一层,任何时候都发生
-        DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.entryDelay) { [weak self] in
-            guard let self, self.isVisible, self.beginGeneration == showGen else { return }
-            self.selectionArmed = true // 之后会话内的选中变化照常走弹簧
-            // ★ 2026-09-22 用户实报「托盘冒头比 app 上浮快,等 app 上浮完成才能遮住它,不要让它露出来」:
-            //   根因是**两者的运动不是同一种**——图标上浮是两根弹簧叠加
-            //   (`contentEntryRise` 入场 + 自己的 `-iconLift` 选中),托盘只有入场这一根 ✗
-            //   ⇒ 无论怎么对齐曲线,中间那几十毫秒都可能露 ✓
-            //   ⇒ 结构性修法:**托盘比图标晚到**(图标先抬起来让开,托盘再上来 ⇒ 物理上不可能露 ✓)
-            //   用已有的 `entryDelay`(0.06s),与"入场延迟"同一档参数 ✓
-            // `MotionPolicy.animation` 是 `Animation?`(系统"减弱动态"时给 nil ⇒ 瞬时 ✓)
-            if let rise = MotionPolicy.animation(PanelMotion.entrance) {
-                withAnimation(rise.delay(PanelMotion.entryDelay)) { self.contentEntryRise = 0 }
-            } else {
-                self.contentEntryRise = 0
-            }
-        }
         // 帧间隔探针只在本轮导航态里跑(GLANCE_TRACE=1):面板退场时打一行结论
         if let hostingView { FrameProbe.shared.start(on: hostingView, label: "面板\(groups.count)App") }
         logRowAlignment("上屏")
     }
 
-    /// 首帧微渐入落定后再触发重型后台管线（ScreenCaptureKit 截图补采 / SCStream 直播流 / Dock 候选重算），
+    /// 首帧微渐入落定后再触发重型后台管线（ScreenCaptureKit 截图补采 / SCStream 直播流），
     /// 彻底杜绝它们与首帧渲染争抢主线程与 WindowServer IPC。
     private func schedulePostRevealHeavyWork(generation: Int) {
         postRevealHeavyWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isVisible, self.beginGeneration == generation else { return }
             self.postRevealHeavyWork = nil
+            self.postRevealReady = true
+            if !self.selectionArmed { self.selectionArmed = true }
+            if !self.windowsOnly {
+                LivePreviewPool.shared.setAccepting(true, owner: .panel, gateDelay: 0)
+            }
+            self.prewarmCardImageCache()
+            self.prewarmSessionTints()
             self.scheduleSessionPrecapture(generation: generation, stale: self.sessionAppliedStale)
             self.startLivePreviewForCurrentSelection()
-            self.refreshLaunchCandidatesSoon()
         }
         postRevealHeavyWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.045, execute: work)
+    }
+
+    /// 将本局所有已有快照按当前会话卡片尺寸预热进 `CardImageCache`（后台队列/零拷贝快路径），
+    /// 无论直播预览是否开启都执行，避免首次切到各 App 时主线程冷解码 `Image(nsImage:)`。
+    func prewarmCardImageCache() {
+        let shots = groups.flatMap { $0.windows }.compactMap { w -> (wid: CGWindowID, source: NSImage, target: CGSize)? in
+            guard !w.isMinimized, let img = Snapshotter.shared.cache[w.wid] else { return nil }
+            return (wid: w.wid, source: img,
+                    target: PanelMetrics.thumbSize(real: w.bounds.size, aspect: w.aspect))
+        }
+        guard !shots.isEmpty else { return }
+        CardImageCache.shared.prewarm(shots)
+    }
+
+    /// 在后台预热本局可见组与未启动名单尚未缓存的图标主色，避免悬停/切换时主线程首次取色卡顿。
+    func prewarmSessionTints() {
+        var items: [(image: NSImage, key: String)] = []
+        var seen: Set<String> = []
+        for g in groups {
+            let key = IconTint.key(bundleID: g.bundleID, pid: g.pid)
+            guard seen.insert(key).inserted,
+                  !IconTint.hasCached(key: key),
+                  let art = IconProvider.cachedArt(for: g.pid, bundleID: g.bundleID ?? "") else { continue }
+            items.append((image: art.image, key: key))
+        }
+        for app in launchables {
+            let key = IconTint.launchKey(id: app.id)
+            guard seen.insert(key).inserted,
+                  !IconTint.hasCached(key: key) else { continue }
+            items.append((image: app.icon, key: key))
+        }
+        guard !items.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            for item in items {
+                IconTint.prewarm(image: item.image, key: item.key)
+            }
+        }
     }
 
     func startLivePreviewForCurrentSelection() {
@@ -1716,7 +1933,7 @@ final class PanelController: ObservableObject {
         } else {
             let sel = currentGroup?.windows.indices.contains(winIndex) == true
                 ? currentGroup?.windows[winIndex].wid : nil
-            LivePreviewPool.shared.sync(items, selected: sel, owner: .panel, scale: PanelScreen.scale)
+            LivePreviewPool.shared.sync(items, selected: sel, owner: .panel, scale: PanelScreen.scale, immediate: true)
         }
     }
 
@@ -1839,15 +2056,96 @@ final class PanelController: ObservableObject {
         dismiss(reason: "锁屏/睡眠")
     }
 
-    func dismiss(reason: String) {
-        invalidateThreeFingerDoubleTapSession()
-        cancelPendingReveal()
-        postRevealHeavyWork?.cancel()
-        postRevealHeavyWork = nil
-        // 散场:未兑现的显影门作废 + 门禁复位(下一局 `showPanel` 重新拉起)
+    func dismiss(reason: String, deferStreamTeardown: TimeInterval = 0) {
+        // ★★ 2026-12-15 根治「松手后面板延迟 0.1~0.2s 才消失 / 滑块卡在中间停住」：
+        //   ① 第 0 微秒把主环与托盘两扇窗同时 alpha=0 + contentView.isHidden=true + orderOut(nil)，
+        //      并立即 `CATransaction.flush()`（此时尚未 close() 拆玻璃、也尚未写任何 @Published，
+        //      不会触发 2026-12-11 那次 close()+flush() 冻结，且立刻将隐窗推进 WindowServer，
+        //      绝不被后续 SwiftUI 脏更新或切焦线程抢跑拖住 ✓）；
+        //   ② `glassEpoch &+= 1` 延后到退役窗 `close()` 之后执行，避免退役窗里的 `NSHostingView`
+        //      在收场 `BeforeWaiting` 同步拆建 `.glassEffect(.clear)` 视图树 ✓
+        let dismissStart = CFAbsoluteTimeGetCurrent()
         firstFrameRevealGate.cancel()
         awaitingFirstReveal = false
         isFadingInPreview = false
+        beginGeneration &+= 1
+        let generation = beginGeneration
+        let didShow = sessionShowedPanel || panel?.isVisible == true || previewPanel?.isVisible == true
+        sessionShowedPanel = false
+        var orderOutMs: Double = 0
+        var flushMs: Double = 0
+        if didShow {
+            if WindowLayout.current == .rail {
+                holdTrayFrame(seconds: 0.5)
+            }
+            trace("[T6] 收场:环 visible=\(panel?.isVisible ?? false) · 托 visible=\(previewPanel?.isVisible ?? false)")
+            let retiredPanel = panel
+            let retiredPreview = previewPanel
+            let retiredTrayChrome = trayChrome
+            panel = nil
+            hostingView = nil
+            previewPanel = nil
+            previewHostingView = nil
+            trayChrome = nil
+            let tOrder0 = CFAbsoluteTimeGetCurrent()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            retiredPanel?.alphaValue = 0
+            retiredPanel?.ignoresMouseEvents = true
+            retiredPanel?.contentView?.isHidden = true
+            retiredPanel?.orderOut(nil)
+            glog("[窗口] 收场后 环 isVisible=\(retiredPanel?.isVisible ?? false) alpha=\(retiredPanel?.alphaValue ?? -1)")
+            retiredPreview?.contentView?.isHidden = true
+            if let retiredTrayChrome {
+                retiredTrayChrome.teardown()
+            } else {
+                retiredPreview?.alphaValue = 0
+                retiredPreview?.ignoresMouseEvents = true
+                retiredPreview?.orderOut(nil)
+            }
+            CATransaction.commit()
+            let tFlush0 = CFAbsoluteTimeGetCurrent()
+            orderOutMs = (tFlush0 - tOrder0) * 1000
+            CATransaction.flush()
+            flushMs = (CFAbsoluteTimeGetCurrent() - tFlush0) * 1000
+            // 切焦落地后再异步销毁退役窗体（释放 NSGlassEffectView / SwiftUI 宿主，不堵切焦主链路 ✓）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                retiredPreview?.alphaValue = 0
+                retiredPreview?.orderOut(nil)
+                retiredPreview?.close()
+                retiredPanel?.alphaValue = 0
+                retiredPanel?.orderOut(nil)
+                retiredPanel?.close()
+                if let self, !self.isVisible, self.panel == nil, self.previewPanel == nil {
+                    self.glassEpoch &+= 1
+                }
+            }
+            // ★ 兜底:0.30s 后再确认一次已退役的两扇窗真从 WindowServer 撤下 ✓
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak retiredPanel, weak retiredPreview] in
+                if let retiredPreview, retiredPreview.isVisible {
+                    glog("[T6] ⚠️ 收场后托盘窗还在台上 ⇒ 强制收掉(兜底)")
+                    retiredPreview.alphaValue = 0
+                    retiredPreview.orderOut(nil)
+                    retiredPreview.close()
+                }
+                if let retiredPanel, retiredPanel.isVisible {
+                    glog("[T6] ⚠️ 收场后主面板还在台上 ⇒ 强制收掉(兜底)")
+                    retiredPanel.alphaValue = 0
+                    retiredPanel.orderOut(nil)
+                    retiredPanel.close()
+                }
+            }
+        }
+        invalidateThreeFingerDoubleTapSession()
+        cancelPendingReveal()
+        confirmBeforeList = false
+        confirmWaitWork?.cancel()
+        confirmWaitWork = nil
+        postRevealHeavyWork?.cancel()
+        postRevealHeavyWork = nil
+        postRevealReady = false
+        launchRefreshWork?.cancel()
+        launchRefreshWork = nil
         hintWork?.cancel(); hintWork = nil; hintText = nil
         refreshAfterActionWork?.cancel(); refreshAfterActionWork = nil
         // ⌘` 的"只有窗口"会话结束 ⇒ 复位(下一局按常规档位)✓
@@ -1855,14 +2153,12 @@ final class PanelController: ObservableObject {
         PanelMetrics.trayZoom = 1
         idleWork?.cancel()   // 散场就把表撤掉(免得迟到的那一发对着已关的面板说话)
         idleWork = nil
-        // 先把在途的 begin 作废:枚举搬后台之后,"括键比枚举先到"是能发生的 ——
-        // 不拦的话枚举回来会把面板在放弃之后又冒出来
-        beginGeneration &+= 1
         // 换环翻牌:散场时作废"侧立那一拍"的回调并把角度归零
         // (不作废 ⇒ 它会在下一局开始后突然把环换掉 ✗;角度不归零 ⇒ 下次唤起是歪的 ✗)
         ringFlipToken += 1
         ringFlipAngle = 0
         ringWidthBlend = 0
+        clearExitingRingSlots()
         removeOutsideClickMonitor()
         removeEscapeMonitor()
         entrySelected = false
@@ -1872,23 +2168,29 @@ final class PanelController: ObservableObject {
         // 下一局唤起才不会"先按旧顺序上屏、真名单一到位置全跳"✗
         refreshStaleListSoon()
         sessionBaseline = nil
-        LivePreviewPool.shared.stopAll(reason: "面板关闭", owner: .panel)
-        // ★★ 2026-10-25(用户实报「按 ` 切窗口,面板看着缩小了一下」):
-        //   散场这一拍,托盘还要被重算/重排一次(换组那一瞬的名单/尺寸),而 orderOut
-        //   要等到后面 teardown 才发生 ⇒ 用户看到面板**先缩小、再消失** ✗
-        //   ⇒ 轨道样式下散场就**当拍收窗**(硬切):冻结帧 + 立刻 alpha 0 + orderOut,
-        //     中间的重新布局一帧都不许上屏 ✓
-        if WindowLayout.current == .rail {
-            holdTrayFrame(seconds: 0.5)
-            previewPanel?.alphaValue = 0
-            previewPanel?.orderOut(nil)
-        }
+        LivePreviewPool.shared.stopAll(reason: "面板关闭", owner: .panel, deferStreamTeardown: deferStreamTeardown)
         // 关闭期间别再吃 hover / 点击(外面那圈透明呼吸区也在放事件)
         panel?.ignoresMouseEvents = true
         previewPanel?.ignoresMouseEvents = true
         stripClickGateOn = false   // 长条点击闸复位(下一局 showPanel 会重新按指针状态翻)
         trace("[T6] \(reason):面板关闭")
-        teardownPanel(generation: beginGeneration)
+        teardownPanel(generation: generation, didShow: didShow)
+        if didShow, isTraceEnabled {
+            let totalMs = (CFAbsoluteTimeGetCurrent() - dismissStart) * 1000
+            glog(String(format: "[T6] 收场隐窗 orderOut=%.1fms · flush=%.1fms · dismiss总=%.1fms",
+                        orderOutMs, flushMs, totalMs))
+            let obs = CFRunLoopObserverCreateWithHandler(
+                kCFAllocatorDefault,
+                CFRunLoopActivity.beforeWaiting.rawValue,
+                false,
+                CFIndex.max
+            ) { observer, _ in
+                if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
+                let bwMs = (CFAbsoluteTimeGetCurrent() - dismissStart) * 1000
+                glog(String(format: "[T6] 收场提交 BeforeWaiting=+%.1fms", bwMs))
+            }
+            if let obs { CFRunLoopAddObserver(CFRunLoopGetMain(), obs, .commonModes) }
+        }
     }
 
     private func beginActivity() {
@@ -1911,66 +2213,16 @@ final class PanelController: ObservableObject {
     /// `generation` 是保险:这张拆迁单发出后,若又开了一局(`beginGeneration` 已变),
     /// 它既不能拆窗(窗正被新一局用着),也不能通知触发层收尸 —— 通知了就是把新一局
     /// 的状态机从 navigating 拉回 idle,接下来的 ⌘Tab 会全部漏给系统。
-    private func teardownPanel(generation: Int) {
+    private func teardownPanel(generation: Int, didShow: Bool) {
         guard generation == beginGeneration else {
             print("[T6] 过期的退场拆迁单(已开新局),作废")
             return
         }
-        // 收场:未兑现的显影门作废(它拿着旧 showGen,本就不会再显影)✓
-        firstFrameRevealGate.cancel()
-        awaitingFirstReveal = false
-        isFadingInPreview = false
         endActivity()
         PanelMetrics.sessionCap = .greatestFiniteMagnitude // 会期结束,限额随之失效(不留给设置页读到旧值)
         PanelMetrics.trayCap = .greatestFiniteMagnitude    // 托盘那把尺子同样收掉 ✓
-        let didShow = sessionShowedPanel || panel?.isVisible == true || previewPanel?.isVisible == true
-        sessionShowedPanel = false
         if didShow {
-            FrameProbe.shared.stop() // 面板退场 = 本轮采样结束,直接打一行帧间隔结论
-            trace("[T6] 收场:环 visible=\(panel?.isVisible ?? false) · 托 visible=\(previewPanel?.isVisible ?? false)")
-            // ★ 残帧根治 + 零切焦阻塞（2026-12-11 病例：WindowServer 高负载下同步 close()+flush() 卡死主线程 1.7s，
-            //   把紧随其后的 WindowFocuser.focus 堵死 1.72s）：
-            //   ① 同步段只做亚毫秒级 alpha=0 + orderOut + 立即解绑指针（确保下一局绝不复用旧 CGWindowID，0 残帧）；
-            //   ② 重型 close() 销毁挪到 +30ms 异步主线程执行，绝不阻塞本拍切焦 ✓
-            let retiredPanel = panel
-            let retiredPreview = previewPanel
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            retiredPanel?.alphaValue = 0
-            retiredPanel?.ignoresMouseEvents = true
-            retiredPanel?.orderOut(nil)
-            glog("[窗口] 收场后 环 isVisible=\(retiredPanel?.isVisible ?? false) alpha=\(retiredPanel?.alphaValue ?? -1)")
-            trayChrome?.teardown()                       // 真的收窗 + 清账(与 place 配对)
-            CATransaction.commit()
-            panel = nil
-            hostingView = nil
-            previewPanel = nil
-            previewHostingView = nil
-            trayChrome = nil
-            // 切焦落地后再异步销毁退役窗体（释放 NSGlassEffectView / SwiftUI 宿主，不堵切焦主链路 ✓）
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                retiredPreview?.alphaValue = 0
-                retiredPreview?.orderOut(nil)
-                retiredPreview?.close()
-                retiredPanel?.alphaValue = 0
-                retiredPanel?.orderOut(nil)
-                retiredPanel?.close()
-            }
-            // ★ 兜底:0.30s 后再确认一次已退役的两扇窗真从 WindowServer 撤下 ✓
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak retiredPanel, weak retiredPreview] in
-                if let retiredPreview, retiredPreview.isVisible {
-                    glog("[T6] ⚠️ 收场后托盘窗还在台上 ⇒ 强制收掉(兜底)")
-                    retiredPreview.alphaValue = 0
-                    retiredPreview.orderOut(nil)
-                    retiredPreview.close()
-                }
-                if let retiredPanel, retiredPanel.isVisible {
-                    glog("[T6] ⚠️ 收场后主面板还在台上 ⇒ 强制收掉(兜底)")
-                    retiredPanel.alphaValue = 0
-                    retiredPanel.orderOut(nil)
-                    retiredPanel.close()
-                }
-            }
+            FrameProbe.shared.stop() // 面板已于 dismiss 入口当拍 orderOut，此处收尾统计零视觉阻塞
         } else {
             trace("[T6] 快切静默收场:面板未曾上屏(零窗体开销)")
         }
@@ -1979,7 +2231,7 @@ final class PanelController: ObservableObject {
         withTransaction(resetFade) { entryFadeProgress = 1 }
         lastPreviewBundleID = nil
         groups = []
-        glassEpoch &+= 1
+        // `glassEpoch &+= 1` 已迁至退役窗 `close()` 之后（+50ms），避免收场当拍在退役 `NSHostingView` 上同步拆建 `.glassEffect` ✓
         lastPointerSample = nil   // 结束采样:下一局第一帧不把跨局位移当成"指针动了"
         stopHoverPolling()
         ThumbnailRefresher.shared.setPanelVisible(false)
@@ -1996,6 +2248,16 @@ final class PanelController: ObservableObject {
             }
             prebuildPanelWork = prebuild
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: prebuild)
+
+            // 将 Dock plist / LaunchServices 扫描移出活跃唤起期，仅在面板退场空闲时刷新启动候选 ✓
+            launchRefreshWork?.cancel()
+            let launchRefresh = DispatchWorkItem { [weak self] in
+                guard let self, !self.isVisible else { return }
+                self.launchRefreshWork = nil
+                self.refreshLaunchCandidatesSoon()
+            }
+            launchRefreshWork = launchRefresh
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: launchRefresh)
 
             // **关面板预拍**(T86):仅在面板真正展示过时补鲜；静默快切不触发全量扫屏，
             // 避免连续快切在高负载下反复全量枚举 13+ 窗抢占 AX 与 WindowServer ✓
@@ -2056,15 +2318,24 @@ final class PanelController: ObservableObject {
     /// （用户需把指针移到第 3 个 App 才能选中第 1 个）。统一从真实玻璃矩形居中扣除当前环实际 `stripW` 后，
     /// 双环切换、⌘Q 缩窄不改窗框、`minStripWidth` 兜底全部零误差对齐 ✓
     func ringTilesOriginX(in glass: NSRect) -> CGFloat {
-        let count = entrySelected ? launchables.count : groups.count
-        let n = CGFloat(max(count, 1))
+        let n: CGFloat
+        if entrySelected {
+            n = CGFloat(max(launchables.count, 1))
+        } else {
+            n = max(CGFloat(groups.count) + totalExitingSlotProgress, 1)
+        }
         let stripW = n * PanelMetrics.icon + max(n - 1, 0) * PanelMetrics.iconGap
         return glass.minX + (glass.width - stripW) / 2 - PanelMetrics.iconGap / 2
     }
 
     /// 某一环的**内容宽**(纯算术,与 entrySelected 无关 ⇒ 可以随时问"另一环多宽")。
     private func ringContentWidth(launch: Bool) -> CGFloat {
-        let count = CGFloat(max(launch ? launchables.count : groups.count, 1))
+        let count: CGFloat
+        if launch {
+            count = CGFloat(max(launchables.count, 1))
+        } else {
+            count = max(CGFloat(groups.count) + totalExitingSlotProgress, 1)
+        }
         let w = count * PanelMetrics.icon + max(count - 1, 0) * PanelMetrics.iconGap + PanelMetrics.rowPadX * 2
         return max(w, PanelMetrics.minStripWidth)
     }
@@ -2369,6 +2640,7 @@ final class PanelController: ObservableObject {
         installKeyTransitionLogging()
         panel = makeChromePanel(keyable: false)
         let hosting = ClickThroughHostingView(rootView: PanelView(controller: self))
+        hosting.debugRole = "环"
         hosting.pad = PanelMetrics.shadowPadStrip // 透明呼吸区不吃点击
         hosting.autoresizingMask = [.width, .height]
         panel!.contentView = hosting
@@ -2390,6 +2662,7 @@ final class PanelController: ObservableObject {
         p.backgroundColor = .clear
         p.isOpaque = false
         p.hasShadow = false // 阴影由 SwiftUI 层绘制
+        p.animationBehavior = .none // 禁止系统对 borderless 面板附加任何隐式隐窗/关窗动画 ✓
         p.hidesOnDeactivate = false
         p.isMovable = false
         p.acceptsMouseMovedEvents = true // hover 即选中依赖它

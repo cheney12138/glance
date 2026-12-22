@@ -185,12 +185,88 @@ struct RingGlassSurface<Content: View>: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        if #available(macOS 26.0, *) {
+            content()
+                .frame(width: size.width, height: size.height)
+                .background {
+                    RingGlassBackdrop(cornerRadius: cornerRadius, compactShadow: compactShadow, epoch: epoch)
+                        .equatable()
+                }
+                .id(epoch)
+        } else {
+            ZStack {
+                RingGlassLegacyBackdrop(cornerRadius: cornerRadius,
+                                        compactShadow: compactShadow,
+                                        epoch: epoch,
+                                        height: size.height)
+                    .equatable()
+
+                content()
+                    .clipShape(shape)
+            }
+            .frame(width: size.width, height: size.height)
+        }
+    }
+}
+
+/// macOS 26+ 静态玻璃与双层外投影叶子视图（`Equatable`）：
+/// 仅在 `cornerRadius` / `compactShadow` / `epoch` 变化时重算，避免每次 Tab/hover 重算 `PanelView.body` 时
+/// 连带重 diff `.glassEffect(.clear)` 与两层外投影引发 12–25ms 主线程尖峰。
+@available(macOS 26.0, *)
+private struct RingGlassBackdrop: View, Equatable {
+    let cornerRadius: CGFloat
+    let compactShadow: Bool
+    let epoch: Int
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let liftShadow = compactShadow ? PanelColors.ringGlassLiftShadowCompact : PanelColors.ringGlassLiftShadow
         let liftRadius: CGFloat = compactShadow ? 8 : 14
         let liftY: CGFloat = compactShadow ? 3 : 6
 
-        // 全部走 `PanelColors.dynamic(...)`（`NSColor(name:)`），不读 `@Environment(\.colorScheme)`，
-        // 保证预热过的离屏 ⌘Tab 面板与程序坞在浅/深模式切换后像素级对齐。
+        shape
+            .fill(LinearGradient(
+                colors: [PanelColors.ringGlassTop, PanelColors.ringGlassBottom],
+                startPoint: .top,
+                endPoint: .bottom
+            ))
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(colors: [PanelColors.ringGlassLip, .clear], startPoint: .top, endPoint: .center),
+                    lineWidth: 1
+                )
+            )
+            .overlay(alignment: .bottom) {
+                LinearGradient(
+                    colors: [.clear, PanelColors.ringGlassBellyShadow],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 8)
+            }
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(PanelColors.ringGlassBorder, lineWidth: 0.75))
+            .allowsHitTesting(false)
+            .glassEffect(.clear, in: shape)
+            .shadow(color: PanelColors.ringGlassContactShadow, radius: 1.8, x: 0, y: 1)
+            .shadow(color: liftShadow, radius: liftRadius, x: 0, y: liftY)
+    }
+}
+
+/// macOS 14–25 静态毛玻璃与光学补偿叶子视图（`Equatable`）。
+private struct RingGlassLegacyBackdrop: View, Equatable {
+    let cornerRadius: CGFloat
+    let compactShadow: Bool
+    let epoch: Int
+    let height: CGFloat
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let liftShadow = compactShadow ? PanelColors.ringGlassLiftShadowCompact : PanelColors.ringGlassLiftShadow
+        let liftRadius: CGFloat = compactShadow ? 8 : 14
+        let liftY: CGFloat = compactShadow ? 3 : 6
+
         let steadyBody = shape
             .fill(LinearGradient(
                 colors: [PanelColors.ringGlassTop, PanelColors.ringGlassBottom],
@@ -198,9 +274,10 @@ struct RingGlassSurface<Content: View>: View {
                 endPoint: .bottom
             ))
             .overlay(
-                shape
-                    .strokeBorder(PanelColors.ringGlassLip, lineWidth: 1)
-                    .mask(LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .center))
+                shape.strokeBorder(
+                    LinearGradient(colors: [PanelColors.ringGlassLip, .clear], startPoint: .top, endPoint: .center),
+                    lineWidth: 1
+                )
             )
             .overlay(alignment: .bottom) {
                 LinearGradient(
@@ -214,26 +291,14 @@ struct RingGlassSurface<Content: View>: View {
             .overlay(shape.strokeBorder(PanelColors.ringGlassBorder, lineWidth: 0.75))
             .allowsHitTesting(false)
 
-        if #available(macOS 26.0, *) {
-            content()
-                .frame(width: size.width, height: size.height)
-                .background(steadyBody)
-                .glassEffect(.clear, in: shape)
+        ZStack {
+            GlassBackground(cornerRadius: cornerRadius)
                 .id(epoch)
-                .shadow(color: PanelColors.ringGlassContactShadow, radius: 1.8, x: 0, y: 1)
-                .shadow(color: liftShadow, radius: liftRadius, x: 0, y: liftY)
-        } else {
-            ZStack {
-                GlassBackground(cornerRadius: cornerRadius)
-                    .id(epoch)
-                legacyGlassOverlay(steadyBody, shape: shape, height: size.height)
-                content()
-            }
-            .frame(width: size.width, height: size.height)
-            .clipShape(shape)
-            .shadow(color: PanelColors.ringGlassContactShadow, radius: 1.8, x: 0, y: 1)
-            .shadow(color: liftShadow, radius: liftRadius, x: 0, y: liftY)
+            legacyGlassOverlay(steadyBody, shape: shape, height: height)
         }
+        .clipShape(shape)
+        .shadow(color: PanelColors.ringGlassContactShadow, radius: 1.8, x: 0, y: 1)
+        .shadow(color: liftShadow, radius: liftRadius, x: 0, y: liftY)
     }
 
     /// macOS 14–25 光学补偿层（同 `PuckView.legacyGlassOverlay`）：
@@ -288,6 +353,23 @@ final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
 
     /// 透明呼吸区宽度,与对应视图的 `.padding(shadowPad…)` 同值
     var pad: CGFloat = 0
+    /// 仅 `debug.trace=1` 时用于区分「环」与「托」宿主布局耗时（常态零开销）
+    var debugRole: String? = nil
+
+    override func layout() {
+        guard isTraceEnabled, let role = debugRole else {
+            super.layout()
+            return
+        }
+        let t0 = CACurrentMediaTime()
+        let cpu0 = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1_000_000_000.0
+        super.layout()
+        let wallMs = (CACurrentMediaTime() - t0) * 1000
+        if wallMs >= 1.5 {
+            let cpuMs = (Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1_000_000_000.0 - cpu0) * 1000
+            glog(String(format: "[布局] %@ hosting.layout %.1fms (CPU %.1fms)", role, wallMs, cpuMs))
+        }
+    }
     /// 顶部呼吸区宽度；nil 时沿用 `pad`（托盘顶缘紧贴卡片无需呼吸区，传 0 ✓）
     var padTop: CGFloat?
     /// 可选的有效内容尺寸（用于整局固定大窗框的托盘：按底部居中收缩命中区，透明翼区保持完全穿透）
