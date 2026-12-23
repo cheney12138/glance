@@ -351,10 +351,6 @@ enum MoveFocusedWindowToNextScreen {
             return
         }
         guard let app = NSWorkspace.shared.frontmostApplication else { return }
-        if app.bundleIdentifier == Bundle.main.bundleIdentifier {
-            glog("[T33] 前台就是本 App ⇒ 不搬自己")
-            return
-        }
         let pid = app.processIdentifier
         let name = app.localizedName ?? "?"
         guard let win = WindowFocuser.focusedWindow(ofPID: pid), win.bounds.width > 1 else {
@@ -423,10 +419,6 @@ enum MoveFocusedWindowToNextScreen {
             glog("[T33] 只有一块屏 ⇒ 没有可搬的目的地")
             return false
         }
-        guard pid != ProcessInfo.processInfo.processIdentifier else {
-            glog("[T33] 选中项是本 App ⇒ 不搬自己")
-            return false
-        }
         return await moveWindowBatchLocked(
             pid: pid,
             appName: appName,
@@ -451,10 +443,6 @@ enum MoveFocusedWindowToNextScreen {
             return false
         }
         guard let app = NSWorkspace.shared.frontmostApplication else { return false }
-        if app.bundleIdentifier == Bundle.main.bundleIdentifier {
-            glog("[T33] 前台就是本 App ⇒ 不搬自己")
-            return false
-        }
         let pid = app.processIdentifier
         let name = app.localizedName ?? "?"
         let snap = ScreenWindowIndex.snapshot()

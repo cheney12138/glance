@@ -14,6 +14,7 @@ import SwiftUI
 final class DockPeekChipController {
     private static let peekAutoDismissSeconds: TimeInterval = 2.4
     private static let hoverLeaveDismissSeconds: TimeInterval = 0.55
+    private static let attentionBounceDuration: TimeInterval = 2.0 * DockLaunchMotion.cycleDuration
     /// 足够容纳 2 圈柔光涟漪（约 1.56× 图标）与弹跳位移的透明画布呼吸区，绝不裁切光晕与阴影
     private static let canvasPad: CGFloat = 48
     private static let edgeGap: CGFloat = 8
@@ -26,6 +27,7 @@ final class DockPeekChipController {
     private var peekHostingView: ClickThroughHostingView<DockPeekIconView>?
     private var peekModel = DockPeekIconModel()
     private var peekDismissWork: DispatchWorkItem?
+    private var peekBounceStopWork: DispatchWorkItem?
     private var peekAnimTimer: Timer?
     private var peekRightClickMonitor: Any?
     private var peekShowGeneration: UInt64 = 0
@@ -38,6 +40,9 @@ final class DockPeekChipController {
     private(set) var currentPeekBundleID: String?
     /// 是否正在执行「唤起 Dock → 回落原槽位」的无缝接力过渡。
     private(set) var isHandingOff = false
+    /// 是否正在播放退场滑出动画（用于区分活跃停驻态与退场途中重唤同一 App）。
+    private var isExitingPeek = false
+    private var handoffCompletion: (() -> Void)?
 
     private var beaconPanel: DockFloatingPanel?
     private var beaconModel = DockEdgeBeaconModel()
@@ -45,9 +50,26 @@ final class DockPeekChipController {
 
     var isPeekVisible: Bool { peekPanel?.isVisible == true && (peekPanel?.alphaValue ?? 0) > 0.01 }
 
+    /// 当前探头在屏幕上的实时图标矩形（含入场途中位置），供唤起 Dock 时校验与目标槽位的主轴偏差。
+    var currentPeekIconRect: CGRect? {
+        if let panel = peekPanel, panel.isVisible, panel.alphaValue > 0.01 {
+            return panel.frame.insetBy(dx: Self.canvasPad, dy: Self.canvasPad)
+        }
+        return peekTargetIconRect
+    }
+
+    /// 探头是否正在指定屏幕与停靠边可见（防跨屏误接力飞越显示器）。
+    func isPeekVisible(on screen: NSScreen, position: DockPosition) -> Bool {
+        guard isPeekVisible, peekPosition == position, let current = peekScreen else {
+            return false
+        }
+        return Self.displayID(of: current) == Self.displayID(of: screen)
+    }
+
     deinit {
         peekAnimTimer?.invalidate()
         peekDismissWork?.cancel()
+        peekBounceStopWork?.cancel()
         if let monitor = peekRightClickMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -148,11 +170,16 @@ final class DockPeekChipController {
 
         let panel = ensurePeekPanel()
         let isSameActivePeek = panel.isVisible
-            && panel.alphaValue > 0.1
+            && (panel.alphaValue > 0.01 || peekAnimTimer != nil)
             && peekModel.bundleID == bundleID
             && !isHandingOff
+            && !isExitingPeek
 
         isHandingOff = false
+        isExitingPeek = false
+        handoffCompletion = nil
+        peekModel.isVisible = true
+        peekModel.isHandingOff = false
         peekModel.bundleID = bundleID
         peekModel.pid = pid
         peekModel.appName = appName
@@ -166,6 +193,7 @@ final class DockPeekChipController {
         peekModel.iconSide = iconSide
         peekModel.hopAmplitude = defaultAmplitude
         peekModel.targetHopAmplitude = defaultAmplitude
+        syncPeekBounceState()
 
         if isSameActivePeek {
             let needsMove = (peekTargetIconRect.map { !Self.rectIsClose($0, iconRect) } ?? true)
@@ -243,6 +271,8 @@ final class DockPeekChipController {
         peekShowGeneration &+= 1
         currentPeekBundleID = nil
         isHandingOff = false
+        handoffCompletion = nil
+        peekModel.isHandingOff = false
         peekDismissWork?.cancel()
         peekDismissWork = nil
         stopPeekAnimation()
@@ -275,6 +305,7 @@ final class DockPeekChipController {
         let onFrame = iconRect.insetBy(dx: -Self.canvasPad, dy: -Self.canvasPad)
         let offFrame = Self.peekOffScreenFrame(onScreenFrame: onFrame, iconSide: peekModel.iconSide, position: peekPosition)
 
+        isExitingPeek = true
         animatePeek(
             from: panel.frame,
             to: offFrame,
@@ -284,6 +315,7 @@ final class DockPeekChipController {
             mode: .exit
         ) { [weak self] in
             guard let self, let panel = self.peekPanel else { return }
+            self.isExitingPeek = false
             panel.alphaValue = 0
             panel.orderOut(nil)
             self.peekIconHitRect = nil
@@ -313,12 +345,17 @@ final class DockPeekChipController {
 
         guard let panel = peekPanel, panel.isVisible, panel.alphaValue > 0.01 else {
             isHandingOff = false
+            handoffCompletion = nil
+            peekModel.isHandingOff = false
             hidePeek(animated: false)
             onCompleted()
             return
         }
 
         isHandingOff = true
+        isExitingPeek = false
+        handoffCompletion = onCompleted
+        peekModel.isHandingOff = true
         panel.ignoresMouseEvents = true
         peekModel.targetHopAmplitude = inStripHopAmplitude
 
@@ -341,23 +378,110 @@ final class DockPeekChipController {
                 targetIconSide: targetSide
             )
         ) { [weak self] in
-            guard let self else {
-                onCompleted()
-                return
-            }
-            self.isHandingOff = false
-            onCompleted()
-            if let panel = self.peekPanel {
-                panel.alphaValue = 0
-                panel.orderOut(nil)
-            }
-            self.clearPeekModelPayload()
-            CATransaction.flush()
+            self?.finishHandoff()
         }
     }
 
-    /// 探头完全退场后立即清空模型载荷并刷新离屏缓冲，杜绝下次复用时残影出旧应用图标。
+    /// 接力途中若真实枚举微调了条带高度/位置（仍在原地容差内），平滑修正终点框，避免落空瞬移。
+    func retargetHandoff(
+        to targetIconRect: CGRect,
+        inStripHopAmplitude: CGFloat,
+        duration: TimeInterval = 0.14
+    ) {
+        guard isHandingOff, let panel = peekPanel, panel.isVisible else { return }
+        peekModel.targetHopAmplitude = inStripHopAmplitude
+        let targetFrame = targetIconRect.insetBy(dx: -Self.canvasPad, dy: -Self.canvasPad)
+        animatePeek(
+            from: panel.frame,
+            to: targetFrame,
+            fromAlpha: panel.alphaValue,
+            toAlpha: 1,
+            duration: max(duration, 0.01),
+            mode: .handoff(
+                startHopAmplitude: peekModel.hopAmplitude,
+                targetHopAmplitude: inStripHopAmplitude,
+                startIconSide: peekModel.iconSide,
+                targetIconSide: targetIconRect.width
+            )
+        ) { [weak self] in
+            self?.finishHandoff()
+        }
+    }
+
+    /// 立即中止在途接力（用于真枚举到达后目标槽位大幅迁移或消失时），同步释放隐藏占位并收走探头。
+    func cancelHandoff() {
+        guard isHandingOff else {
+            hidePeek(animated: false)
+            return
+        }
+        stopPeekAnimation()
+        finishHandoff()
+    }
+
+    /// 目标槽位与当前探头主轴偏差过大时，原地极快微缩淡出探头（零主轴斜飞），让条带内真槽位直接优雅接管。
+    func dismissForRelocatedDockSlot(duration: TimeInterval = 0.09) {
+        peekShowGeneration &+= 1
+        currentPeekBundleID = nil
+        isHandingOff = false
+        handoffCompletion = nil
+        peekModel.isHandingOff = false
+        peekDismissWork?.cancel()
+        peekDismissWork = nil
+        stopPeekAnimation()
+        removeRightClickMonitor()
+        isPeekHovering = false
+        peekIconHitRect = nil
+        peekTargetIconRect = nil
+
+        guard let panel = peekPanel, panel.isVisible, panel.alphaValue > 0.01 else {
+            peekPanel?.alphaValue = 0
+            peekPanel?.orderOut(nil)
+            clearPeekModelPayload()
+            return
+        }
+        panel.ignoresMouseEvents = true
+        let tuck: CGFloat = 10
+        let endFrame: CGRect
+        switch peekPosition {
+        case .right:  endFrame = panel.frame.offsetBy(dx: tuck, dy: 0)
+        case .left:   endFrame = panel.frame.offsetBy(dx: -tuck, dy: 0)
+        case .bottom: endFrame = panel.frame.offsetBy(dx: 0, dy: -tuck)
+        }
+        animatePeek(
+            from: panel.frame,
+            to: endFrame,
+            fromAlpha: panel.alphaValue,
+            toAlpha: 0,
+            duration: max(duration, 0.01),
+            mode: .exit
+        ) { [weak self] in
+            guard let self, let panel = self.peekPanel else { return }
+            panel.alphaValue = 0
+            panel.orderOut(nil)
+            self.clearPeekModelPayload()
+        }
+    }
+
+    private func finishHandoff() {
+        let completion = handoffCompletion
+        handoffCompletion = nil
+        isHandingOff = false
+        peekModel.isHandingOff = false
+        completion?()
+        if let panel = peekPanel {
+            panel.alphaValue = 0
+            panel.orderOut(nil)
+        }
+        clearPeekModelPayload()
+        CATransaction.flush()
+    }
+
+    /// 探头完全退场后立即清空模型载荷并同步刷新宿主树，立即卸载 `TimelineView`，杜绝后台 120Hz 空转与残影。
     private func clearPeekModelPayload() {
+        peekBounceStopWork?.cancel()
+        peekBounceStopWork = nil
+        peekModel.isVisible = false
+        peekModel.isAnimating = false
         peekModel.bundleID = ""
         peekModel.pid = nil
         peekModel.appName = ""
@@ -366,8 +490,36 @@ final class DockPeekChipController {
         if let panel = peekPanel, !panel.isVisible {
             panel.contentView?.needsLayout = true
             panel.contentView?.layoutSubtreeIfNeeded()
-            panel.displayIfNeeded()
         }
+    }
+
+    private func syncPeekBounceState() {
+        peekBounceStopWork?.cancel()
+        peekBounceStopWork = nil
+        guard peekModel.isVisible, !peekModel.bundleID.isEmpty else {
+            peekModel.isAnimating = false
+            return
+        }
+        if peekModel.kind == .launching {
+            peekModel.isAnimating = true
+            return
+        }
+        let elapsed = max(0, Date.timeIntervalSinceReferenceDate - peekModel.startedAt)
+        let remaining = Self.attentionBounceDuration - elapsed
+        guard remaining > 0 else {
+            peekModel.isAnimating = false
+            return
+        }
+        peekModel.isAnimating = true
+        let gen = peekShowGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.peekShowGeneration == gen else { return }
+            self.peekBounceStopWork = nil
+            self.peekModel.isAnimating = false
+        }
+        peekBounceStopWork = work
+        // 多留 1 帧余量确保最后一次采样已自然落回 .rest，随后立即卸载 TimelineView 驱动器
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining + 0.016, execute: work)
     }
 
     func syncBeacon(
@@ -612,6 +764,7 @@ final class DockPeekChipController {
     private func stopPeekAnimation() {
         peekAnimTimer?.invalidate()
         peekAnimTimer = nil
+        isExitingPeek = false
     }
 
     // MARK: - 几何计算
@@ -735,12 +888,18 @@ final class DockPeekChipController {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
         return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
     }
+
+    private static func displayID(of screen: NSScreen) -> CGDirectDisplayID? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
 }
 
 // MARK: - 视图模型与 SwiftUI 视图
 
 @MainActor
 private final class DockPeekIconModel: ObservableObject {
+    @Published var isVisible: Bool = false
+    @Published var isAnimating: Bool = false
     @Published var bundleID: String = ""
     @Published var pid: pid_t?
     @Published var appName: String = ""
@@ -753,6 +912,7 @@ private final class DockPeekIconModel: ObservableObject {
     @Published var iconSide: CGFloat = 54
     @Published var hopAmplitude: CGFloat = 14
     var targetHopAmplitude: CGFloat = 14
+    @Published var isHandingOff: Bool = false
     @Published var pulseEpoch: Int = 0
 }
 
@@ -776,64 +936,86 @@ private struct DockPeekIconView: View {
     }
 
     var body: some View {
-        let side = model.iconSide
-        let drawSide = side * model.iconFill
-        let squircleRadius = side * 0.225
-        let hoverScale: CGFloat = hovered ? 1.06 : 1.0
-
-        TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { context in
-            let elapsed = max(0, context.date.timeIntervalSinceReferenceDate - model.startedAt)
-            let sample = DockLaunchMotion.sample(
-                elapsed: elapsed,
-                maxCycles: model.kind == .launching ? nil : 2
-            )
-            let totalShift = CGFloat(sample.hop) * model.hopAmplitude + (hovered ? 4.0 : 0)
-            let offsetX: CGFloat = model.position == .left ? totalShift : (model.position == .right ? -totalShift : 0)
-            let offsetY: CGFloat = model.position == .bottom ? -totalShift : 0
-            let scaleX: CGFloat = (model.position.isVertical ? CGFloat(sample.normalScale) : CGFloat(sample.tangentScale)) * hoverScale
-            let scaleY: CGFloat = (model.position.isVertical ? CGFloat(sample.tangentScale) : CGFloat(sample.normalScale)) * hoverScale
-
-            ZStack {
-                rippleRing(
-                    progress: sample.ripple1Progress,
-                    opacity: sample.ripple1Opacity,
-                    side: side,
-                    radius: squircleRadius
-                )
-                rippleRing(
-                    progress: sample.ripple2Progress,
-                    opacity: sample.ripple2Opacity,
-                    side: side,
-                    radius: squircleRadius
-                )
-
-                Image(nsImage: model.icon)
-                    .renderingMode(.original)
-                    .resizable()
-                    .interpolation(.high)
-                    .antialiased(true)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: drawSide, height: drawSide)
-                    .frame(width: side, height: side)
-                    .scaleEffect(x: scaleX, y: scaleY)
-                    .shadow(color: Color.black.opacity(0.24), radius: 10, y: 4)
-                    .shadow(color: rippleColor.opacity(hovered ? 0.30 : 0.16), radius: 8)
-                    .contentShape(RoundedRectangle(cornerRadius: squircleRadius, style: .continuous))
-                    .onHover { isOver in
-                        hovered = isOver
-                        onHoverChanged(isOver)
-                    }
-                    .onTapGesture {
-                        onLeftClick()
-                    }
-                    .help("\(model.appName)（点击打开 · 右键忽略）")
+        let isVisible = model.isVisible && !model.bundleID.isEmpty
+        Group {
+            if !isVisible {
+                Color.clear
+                    .allowsHitTesting(false)
+            } else if model.isAnimating {
+                TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { context in
+                    let elapsed = max(0, context.date.timeIntervalSinceReferenceDate - model.startedAt)
+                    let sample = DockLaunchMotion.sample(
+                        elapsed: elapsed,
+                        maxCycles: model.kind == .launching ? nil : 2
+                    )
+                    renderContent(sample: sample)
+                }
+            } else {
+                // 隐藏或有限轻唤结束后严禁挂载 TimelineView，保持严格 0Hz 开销
+                renderContent(sample: .rest)
             }
-            .offset(x: offsetX, y: offsetY)
         }
         .padding(canvasPad)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(MotionPolicy.animation(PanelMotion.select), value: hovered)
         .focusEffectDisabled(true)
+        .onChange(of: model.isVisible) { _, visible in
+            if !visible {
+                hovered = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func renderContent(sample: DockLaunchMotion.Sample) -> some View {
+        let side = model.iconSide
+        let drawSide = side * model.iconFill
+        let squircleRadius = side * 0.225
+        let effectiveHovered = hovered && !model.isHandingOff
+        let hoverScale: CGFloat = effectiveHovered ? 1.06 : 1.0
+        let totalShift = CGFloat(sample.hop) * model.hopAmplitude + (effectiveHovered ? 4.0 : 0)
+        let offsetX: CGFloat = model.position == .left ? totalShift : (model.position == .right ? -totalShift : 0)
+        let offsetY: CGFloat = model.position == .bottom ? -totalShift : 0
+        let scaleX: CGFloat = (model.position.isVertical ? CGFloat(sample.normalScale) : CGFloat(sample.tangentScale)) * hoverScale
+        let scaleY: CGFloat = (model.position.isVertical ? CGFloat(sample.tangentScale) : CGFloat(sample.normalScale)) * hoverScale
+        let helpText = "\(model.appName)（点击打开 · 右键忽略）"
+
+        ZStack {
+            rippleRing(
+                progress: sample.ripple1Progress,
+                opacity: sample.ripple1Opacity,
+                side: side,
+                radius: squircleRadius
+            )
+            rippleRing(
+                progress: sample.ripple2Progress,
+                opacity: sample.ripple2Opacity,
+                side: side,
+                radius: squircleRadius
+            )
+
+            Image(nsImage: model.icon)
+                .renderingMode(.original)
+                .resizable()
+                .interpolation(.high)
+                .antialiased(true)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: drawSide, height: drawSide)
+                .frame(width: side, height: side)
+                .scaleEffect(x: scaleX, y: scaleY)
+                .shadow(color: Color.black.opacity(0.24), radius: 10, y: 4)
+                .shadow(color: rippleColor.opacity(effectiveHovered ? 0.30 : 0.16), radius: 8)
+                .contentShape(RoundedRectangle(cornerRadius: squircleRadius, style: .continuous))
+                .onHover { isOver in
+                    hovered = isOver
+                    onHoverChanged(isOver)
+                }
+                .onTapGesture {
+                    onLeftClick()
+                }
+                .help(Text(verbatim: helpText))
+        }
+        .offset(x: offsetX, y: offsetY)
     }
 
     @ViewBuilder

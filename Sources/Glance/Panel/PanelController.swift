@@ -1483,9 +1483,13 @@ final class PanelController: ObservableObject {
         //     ⚠️ 这是一局**开局算一次**的数(ADR-0006 ✓),局中一律不重算 ✓
         // ══════════════════════════════════════════════════════════════════════════
         trayMaxContentSize = groups.reduce(NSSize.zero) { acc, g in
-            let natural = previewContentSize(for: g)
+            let natural = previewContentSize(for: g, useGroupMax: true)
             let oneRow = Self.oneRowContentSize(for: g)
-            let c = NSSize(width: max(natural.width, oneRow.width), height: max(natural.height, oneRow.height))
+            let soloHeadroom = (WindowLayout.current == .rail && g.windows.count > 1)
+                ? (PanelMetrics.thumbH - PanelMetrics.shotH)
+                : 0
+            let c = NSSize(width: max(natural.width, oneRow.width),
+                           height: max(natural.height + soloHeadroom, oneRow.height))
             return NSSize(width: max(acc.width, c.width), height: max(acc.height, c.height))
         }
 

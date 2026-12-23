@@ -19,28 +19,52 @@ struct DockTrayView: View {
         return min(max(controller.selectedWindowIndex, 0), windows.count - 1)
     }
 
+    private var useFluidRail: Bool {
+        WindowLayout.current == .rail && controller.isFluidEnvelopeActive
+    }
+
     private var useRail: Bool {
         WindowLayout.current == .rail && windows.count > 1
     }
 
     var body: some View {
-        let traySize = controller.trayContentSize
-
         // 与 Cmd+Tab 预览托盘同口径（2026-09-21 裁定）：撤掉最外层玻璃背板，
         // 只保留悬浮窗口卡自身阴影与芯片胶囊，避免厚重灰壳盖在卡片外。
-        trayBody
-            .id(controller.glassEpoch)
-            .padding(.top, m.trayPadTop)
-            .padding(.horizontal, m.trayPadX)
-            .padding(.bottom, m.trayPadBottom)
-            .frame(
-                width: traySize.width,
-                height: traySize.height,
-                alignment: controller.position.isVertical ? .top : .center
-            )
-            .padding(m.shadowPadPop)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .focusEffectDisabled(true)
+        Group {
+            if useFluidRail {
+                fluidRailBody
+                    .id(controller.glassEpoch)
+                    .frame(
+                        width: max(controller.trayEnvelopeSize.width, 1),
+                        height: max(controller.trayEnvelopeSize.height, 1),
+                        alignment: .topLeading
+                    )
+            } else {
+                let traySize = controller.trayContentSize
+                trayBody
+                    .id(controller.glassEpoch)
+                    .padding(.top, m.trayPadTop)
+                    .padding(.horizontal, m.trayPadX)
+                    .padding(.bottom, m.trayPadBottom)
+                    .frame(
+                        width: traySize.width,
+                        height: traySize.height,
+                        alignment: controller.position.isVertical ? .top : .center
+                    )
+            }
+        }
+        .padding(m.shadowPadPop)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusEffectDisabled(true)
+    }
+
+    @ViewBuilder
+    private var fluidRailBody: some View {
+        if controller.position.isVertical {
+            DockSideFluidRailHost(controller: controller, snapshotter: snapshotter)
+        } else {
+            DockBottomFluidRailHost(controller: controller, snapshotter: snapshotter)
+        }
     }
 
     @ViewBuilder
@@ -168,7 +192,7 @@ struct DockTrayView: View {
         }
     }
 
-    // MARK: - `.rail` 芯片轨道（底部：左卡右轨 / 侧边：上卡下轨）
+    // MARK: - `.rail` 芯片轨道（非包络兜底：底部左卡右轨 / 侧边上卡下轨）
 
     /// 底部程序坞：左大预览卡 + 右芯片列（居中对齐，对齐 Cmd+Tab `ChipRailGroup`）。
     private var railLayout: some View {
@@ -209,7 +233,10 @@ struct DockTrayView: View {
                 verticalAlignment: .center,
                 metrics: m,
                 onHoverChip: { controller.hoverWindow(at: $0) },
-                onTapChip: { controller.confirmWindow(windows[$0]) }
+                onTapChip: {
+                    guard windows.indices.contains($0) else { return }
+                    controller.confirmWindow(windows[$0])
+                }
             )
         }
     }
@@ -255,11 +282,598 @@ struct DockTrayView: View {
                 expanded: expanded,
                 onExpand: { controller.expandSideChipStack() },
                 onHoverChip: { controller.hoverWindow(at: $0) },
-                onTapChip: { controller.confirmWindow(windows[$0]) },
+                onTapChip: {
+                    guard windows.indices.contains($0) else { return }
+                    controller.confirmWindow(windows[$0])
+                },
                 onTapSelected: { controller.confirmWindow(selectedWindow) }
             )
         }
         .frame(width: geom.columnWidth, alignment: .top)
+    }
+}
+
+// MARK: - `.rail` Tier-2 滑轨流体视口（底部 Dock）
+
+private struct BottomSlideSyncKey: Equatable {
+    let traySlideEpoch: Int
+    let wids: [CGWindowID]
+    let selectedIndex: Int
+    let targetCenterX: CGFloat
+    let targetContentSize: CGSize
+}
+
+private struct DockBottomFluidRailHost: View {
+    @ObservedObject var controller: DockController
+    let snapshotter: Snapshotter
+
+    @State private var isInitialized = false
+    @State private var lastAppliedEpoch = -1
+    @State private var cachedRailWindows: [WindowRecord] = []
+    @State private var cachedRailBundleID: String? = nil
+    @State private var cachedMultiWindows: [WindowRecord] = []
+    @State private var cachedMultiBundleID: String? = nil
+    @State private var cachedMultiSelected: Int = 0
+    @State private var cachedMultiRailHeight: CGFloat = 0
+    @State private var wasEmpty = true
+
+    private var m: DockMetrics { controller.metrics }
+    private var liveGroup: AppGroup? { controller.activeHoveredGroup }
+    private var liveWindows: [WindowRecord] { liveGroup?.windows ?? [] }
+
+    private var syncKey: BottomSlideSyncKey {
+        BottomSlideSyncKey(
+            traySlideEpoch: controller.traySlideEpoch,
+            wids: liveWindows.map(\.wid),
+            selectedIndex: controller.selectedWindowIndex,
+            targetCenterX: controller.trayTargetOriginInEnvelope.x + controller.trayTargetContentSize.width / 2,
+            targetContentSize: controller.trayTargetContentSize
+        )
+    }
+
+    var body: some View {
+        let isRailEmpty = liveWindows.isEmpty
+        let activeWindows = isRailEmpty ? cachedRailWindows : liveWindows
+        let activeBundleID = isRailEmpty ? cachedRailBundleID : liveGroup?.bundleID
+        let activeSelIndex = activeWindows.isEmpty ? 0 : min(max(controller.selectedWindowIndex, 0), activeWindows.count - 1)
+
+        Group {
+            if !activeWindows.isEmpty {
+                let multi = !isRailEmpty && activeWindows.count > 1
+                let activeWin = activeWindows[activeSelIndex]
+                let widen: CGFloat = activeWindows.count == 1 ? PanelMetrics.soloWiden : 1
+                let selBox = m.thumbSize(real: activeWin.bounds.size, aspect: activeWin.aspect, widen: widen)
+                let railH = max(selBox.height, m.chipRailStep)
+                let liveCenterX = controller.trayTargetOriginInEnvelope.x + controller.trayTargetContentSize.width / 2
+
+                let epochAligned = isInitialized && (lastAppliedEpoch == controller.traySlideEpoch)
+                let canAnimateMorph = epochAligned && !wasEmpty && !isRailEmpty
+                let effectiveAnim: Animation? = canAnimateMorph ? PanelMotion.fluidMorphAnimation : nil
+
+                let displayRailWindows = multi ? activeWindows : cachedMultiWindows
+                let displayRailBundleID = multi ? activeBundleID : cachedMultiBundleID
+                let displayRailSelected = multi
+                    ? activeSelIndex
+                    : min(max(cachedMultiSelected, 0), max(cachedMultiWindows.count - 1, 0))
+                let displayRailHeight = multi
+                    ? railH
+                    : (cachedMultiRailHeight > 0 ? cachedMultiRailHeight : railH)
+
+                DockBottomFluidTrayContainer(
+                    trayCenterX: liveCenterX,
+                    selBox: selBox,
+                    envelopeSize: controller.trayEnvelopeSize,
+                    metrics: m,
+                    railHeight: displayRailHeight,
+                    isMultiActive: multi,
+                    isHidden: isRailEmpty,
+                    animateSlide: canAnimateMorph,
+                    snapEpoch: controller.traySlideEpoch,
+                    soloChip: {
+                        DockWindowChipView(
+                            window: activeWin,
+                            bundleID: activeBundleID,
+                            metrics: m,
+                            width: selBox.width,
+                            isActive: true,
+                            includesShadow: !isRailEmpty
+                        )
+                    },
+                    card: { cardRect in
+                        DockApertureCardLeaf(
+                            window: activeWin,
+                            bundleID: activeBundleID,
+                            snapshotter: snapshotter,
+                            liveBox: LivePreviewPool.shared.box(for: activeWin.wid),
+                            screenScale: controller.screenScale,
+                            canvasSize: controller.trayEnvelopeSize,
+                            targetRect: cardRect,
+                            cornerRadius: m.rThumb,
+                            trayScale: m.trayScale,
+                            isHidden: isRailEmpty,
+                            animateMorph: canAnimateMorph,
+                            morphAnim: effectiveAnim,
+                            snapEpoch: controller.traySlideEpoch,
+                            onTap: { controller.confirmWindow(activeWin) }
+                        )
+                    },
+                    rail: {
+                        DockChipRail(
+                            windows: displayRailWindows,
+                            bundleID: displayRailBundleID,
+                            selectedIndex: displayRailSelected,
+                            laneWidth: m.chipRailWidth,
+                            railHeight: displayRailHeight,
+                            verticalAlignment: .center,
+                            collapsed: !multi,
+                            suppressSelectionAnimation: !multi,
+                            metrics: m,
+                            onHoverChip: { controller.hoverWindow(at: $0) },
+                            onTapChip: { idx in
+                                guard displayRailWindows.indices.contains(idx) else { return }
+                                controller.confirmWindow(displayRailWindows[idx])
+                            }
+                        )
+                    }
+                )
+                .transaction { $0.animation = nil }
+                .opacity(isRailEmpty ? 0 : 1)
+                .allowsHitTesting(!isRailEmpty)
+            }
+        }
+        .onAppear {
+            wasEmpty = liveWindows.isEmpty
+            if !liveWindows.isEmpty {
+                cachedRailWindows = liveWindows
+                cachedRailBundleID = liveGroup?.bundleID
+            }
+            syncSlide()
+        }
+        .onChange(of: syncKey) { _, _ in
+            wasEmpty = liveWindows.isEmpty
+            if !liveWindows.isEmpty {
+                cachedRailWindows = liveWindows
+                cachedRailBundleID = liveGroup?.bundleID
+            }
+            syncSlide()
+        }
+    }
+
+    private func syncSlide() {
+        lastAppliedEpoch = controller.traySlideEpoch
+        let curWindows = liveWindows
+        guard !curWindows.isEmpty else { return }
+        let multi = curWindows.count > 1
+        let selIdx = min(max(controller.selectedWindowIndex, 0), curWindows.count - 1)
+        let selWin = curWindows[selIdx]
+        let widen: CGFloat = curWindows.count == 1 ? PanelMetrics.soloWiden : 1
+        let targetBox = m.thumbSize(real: selWin.bounds.size, aspect: selWin.aspect, widen: widen)
+
+        if multi {
+            cachedMultiWindows = curWindows
+            cachedMultiBundleID = liveGroup?.bundleID
+            cachedMultiSelected = selIdx
+            cachedMultiRailHeight = max(targetBox.height, m.chipRailStep)
+        }
+        isInitialized = true
+    }
+}
+
+private struct DockBottomFluidTrayContainer<SoloChip: View, Card: View, Rail: View>: View {
+    let trayCenterX: CGFloat
+    let selBox: CGSize
+    let envelopeSize: CGSize
+    let metrics: DockMetrics
+    let railHeight: CGFloat
+    let isMultiActive: Bool
+    let isHidden: Bool
+    let animateSlide: Bool
+    let snapEpoch: Int
+    @ViewBuilder let soloChip: () -> SoloChip
+    @ViewBuilder let card: (_ cardRect: CGRect) -> Card
+    @ViewBuilder let rail: () -> Rail
+
+    var body: some View {
+        let railW = metrics.chipRailWidth
+        let railGap = metrics.thumbGap
+        let chipBlockH = metrics.chipGap + metrics.chipH
+        let padB = metrics.trayPadBottom
+        let multi = isMultiActive && !isHidden
+        let envMidX = envelopeSize.width / 2
+        let layout = RailSoloMorphPolicy.bottomLayout(
+            canvasSize: envelopeSize,
+            trayCenterX: trayCenterX,
+            selBox: selBox,
+            railWidth: railW,
+            railGap: railGap,
+            railHeight: railHeight,
+            chipBlockHeight: chipBlockH,
+            bottomPadding: padB,
+            isMultiActive: multi
+        )
+        let soloChipRect = CGRect(
+            x: envMidX + layout.soloChipOffsetX - selBox.width / 2,
+            y: envelopeSize.height + layout.soloChipOffsetY - metrics.chipH,
+            width: selBox.width,
+            height: metrics.chipH
+        )
+        let railRect = CGRect(
+            x: envMidX + layout.railOffsetX - railW / 2,
+            y: envelopeSize.height + layout.railOffsetY - railHeight,
+            width: railW,
+            height: railHeight
+        )
+
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .frame(width: envelopeSize.width, height: envelopeSize.height)
+
+            FluidSlideHost(
+                canvasSize: envelopeSize,
+                targetRect: soloChipRect,
+                targetOpacity: multi ? 0 : 1,
+                isInteractive: !multi && !isHidden,
+                animate: animateSlide,
+                snapEpoch: snapEpoch
+            ) {
+                soloChip()
+                    .frame(width: selBox.width, height: metrics.chipH)
+            }
+            .frame(width: envelopeSize.width, height: envelopeSize.height)
+
+            FluidSlideHost(
+                canvasSize: envelopeSize,
+                targetRect: railRect,
+                targetOpacity: multi ? 1 : 0,
+                targetScaleX: multi ? 1 : RailSoloMorphPolicy.collapsedRailScaleX,
+                isInteractive: multi && !isHidden,
+                animate: animateSlide,
+                snapEpoch: snapEpoch
+            ) {
+                rail()
+                    .frame(width: railW, height: railHeight, alignment: .topLeading)
+            }
+            .frame(width: envelopeSize.width, height: envelopeSize.height)
+
+            card(layout.cardRect)
+        }
+        .frame(width: envelopeSize.width, height: envelopeSize.height, alignment: .topLeading)
+    }
+}
+
+// MARK: - `.rail` Tier-2 滑轨流体视口（侧边 Left / Right Dock）
+
+private struct SideSlideSyncKey: Equatable {
+    let traySlideEpoch: Int
+    let wids: [CGWindowID]
+    let selectedIndex: Int
+    let targetTopY: CGFloat
+    let targetContentSize: CGSize
+}
+
+private struct DockSideFluidRailHost: View {
+    @ObservedObject var controller: DockController
+    let snapshotter: Snapshotter
+
+    @State private var isInitialized = false
+    @State private var lastAppliedEpoch = -1
+    @State private var cachedRailWindows: [WindowRecord] = []
+    @State private var cachedRailBundleID: String? = nil
+    @State private var wasEmpty = true
+
+    private var m: DockMetrics { controller.metrics }
+    private var liveGroup: AppGroup? { controller.activeHoveredGroup }
+    private var liveWindows: [WindowRecord] { liveGroup?.windows ?? [] }
+
+    private var syncKey: SideSlideSyncKey {
+        SideSlideSyncKey(
+            traySlideEpoch: controller.traySlideEpoch,
+            wids: liveWindows.map(\.wid),
+            selectedIndex: controller.selectedWindowIndex,
+            targetTopY: controller.trayTargetOriginInEnvelope.y,
+            targetContentSize: controller.trayTargetContentSize
+        )
+    }
+
+    var body: some View {
+        let isRailEmpty = liveWindows.isEmpty
+        let activeWindows = isRailEmpty ? cachedRailWindows : liveWindows
+        let activeBundleID = isRailEmpty ? cachedRailBundleID : liveGroup?.bundleID
+        let activeSelIndex = activeWindows.isEmpty ? 0 : min(max(controller.selectedWindowIndex, 0), activeWindows.count - 1)
+
+        Group {
+            if !activeWindows.isEmpty {
+                let multi = activeWindows.count > 1
+                let activeWin = activeWindows[activeSelIndex]
+                let expanded = controller.isSideChipStackExpanded
+                let multiGeom: DockMetrics.SideRailGeometry? = multi
+                    ? m.sideRailGeometry(
+                        windows: activeWindows,
+                        maxHeight: controller.trayAvailableSize.height,
+                        expanded: expanded
+                    )
+                    : nil
+                let selBox = multiGeom?.cardSizes[activeSelIndex]
+                    ?? m.thumbSize(real: activeWin.bounds.size, aspect: activeWin.aspect)
+                let maxGroupCardW = multiGeom?.cardSizes.map(\.width).max() ?? selBox.width
+                let liveSideChipW = DockTraySlideGeometry.sideChipWidth(
+                    forMaxCardWidth: maxGroupCardW,
+                    trayScale: m.trayScale
+                )
+                let liveSlotH = multiGeom?.slotHeight ?? selBox.height
+                let liveColW = multiGeom?.columnWidth ?? max(selBox.width, liveSideChipW)
+                let liveTopY = controller.trayTargetOriginInEnvelope.y
+
+                let epochAligned = isInitialized && (lastAppliedEpoch == controller.traySlideEpoch)
+                let canAnimateMorph = epochAligned && !wasEmpty && !isRailEmpty
+                let effectiveAnim: Animation? = canAnimateMorph ? PanelMotion.fluidMorphAnimation : nil
+
+                let chipSectionH = multi ? (multiGeom?.expandedListHeight ?? m.chipH) : m.chipH
+
+                DockSideFluidTrayContainer(
+                    trayTopY: liveTopY,
+                    selBox: selBox,
+                    sideChipWidth: liveSideChipW,
+                    chipSectionHeight: chipSectionH,
+                    cardSlotHeight: liveSlotH,
+                    columnWidth: liveColW,
+                    envelopeSize: controller.trayEnvelopeSize,
+                    position: controller.position,
+                    metrics: m,
+                    isHidden: isRailEmpty,
+                    animateSlide: canAnimateMorph,
+                    snapEpoch: controller.traySlideEpoch,
+                    card: { cardRect in
+                        DockApertureCardLeaf(
+                            window: activeWin,
+                            bundleID: activeBundleID,
+                            snapshotter: snapshotter,
+                            liveBox: LivePreviewPool.shared.box(for: activeWin.wid),
+                            screenScale: controller.screenScale,
+                            canvasSize: controller.trayEnvelopeSize,
+                            targetRect: cardRect,
+                            cornerRadius: m.rThumb,
+                            trayScale: m.trayScale,
+                            isHidden: isRailEmpty,
+                            animateMorph: canAnimateMorph,
+                            morphAnim: effectiveAnim,
+                            snapEpoch: controller.traySlideEpoch,
+                            canvasAnchorTop: true,
+                            onTap: { controller.confirmWindow(activeWin) }
+                        )
+                    },
+                    chipSection: { curSideChipWidth in
+                        ZStack(alignment: .top) {
+                            if let geom = multiGeom, multi {
+                                DockSideChipStack(
+                                    windows: activeWindows,
+                                    bundleID: activeBundleID,
+                                    selectedIndex: activeSelIndex,
+                                    geom: geom,
+                                    chipWidthOverride: curSideChipWidth,
+                                    metrics: m,
+                                    expanded: expanded,
+                                    onExpand: { controller.expandSideChipStack() },
+                                    onHoverChip: { controller.hoverWindow(at: $0) },
+                                    onTapChip: { idx in
+                                        guard activeWindows.indices.contains(idx) else { return }
+                                        controller.confirmWindow(activeWindows[idx])
+                                    },
+                                    onTapSelected: { controller.confirmWindow(activeWin) }
+                                )
+                                .transition(.identity)
+                            } else {
+                                DockWindowChipView(
+                                    window: activeWin,
+                                    bundleID: activeBundleID,
+                                    metrics: m,
+                                    width: curSideChipWidth,
+                                    isActive: true
+                                )
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    controller.confirmWindow(activeWin)
+                                }
+                                .transition(.identity)
+                            }
+                        }
+                    }
+                )
+                .transaction { $0.animation = nil }
+                .opacity(isRailEmpty ? 0 : 1)
+                .allowsHitTesting(!isRailEmpty)
+            }
+        }
+        .onAppear {
+            wasEmpty = liveWindows.isEmpty
+            if !liveWindows.isEmpty {
+                cachedRailWindows = liveWindows
+                cachedRailBundleID = liveGroup?.bundleID
+            }
+            syncSlide()
+        }
+        .onChange(of: syncKey) { _, _ in
+            wasEmpty = liveWindows.isEmpty
+            if !liveWindows.isEmpty {
+                cachedRailWindows = liveWindows
+                cachedRailBundleID = liveGroup?.bundleID
+            }
+            syncSlide()
+        }
+    }
+
+    private func syncSlide() {
+        lastAppliedEpoch = controller.traySlideEpoch
+        guard !liveWindows.isEmpty else { return }
+        isInitialized = true
+    }
+}
+
+private struct DockSideFluidTrayContainer<Card: View, ChipSection: View>: View {
+    let trayTopY: CGFloat
+    let selBox: CGSize
+    let sideChipWidth: CGFloat
+    let chipSectionHeight: CGFloat
+    let cardSlotHeight: CGFloat
+    let columnWidth: CGFloat
+    let envelopeSize: CGSize
+    let position: DockPosition
+    let metrics: DockMetrics
+    let isHidden: Bool
+    let animateSlide: Bool
+    let snapEpoch: Int
+    @ViewBuilder let card: (_ cardRect: CGRect) -> Card
+    @ViewBuilder let chipSection: (_ sideChipWidth: CGFloat) -> ChipSection
+
+    var body: some View {
+        let curSideChipWidth = max(sideChipWidth, 1)
+        let curColumnWidth = max(columnWidth, curSideChipWidth)
+        let isRight = (position == .right)
+        let cardBottomY = trayTopY + metrics.trayPadTop + max(cardSlotHeight, 1)
+        let cardEdgeInset = metrics.trayPadX + (curColumnWidth - selBox.width) / 2
+        let cardMinX = isRight ? (envelopeSize.width - cardEdgeInset - selBox.width) : cardEdgeInset
+        let cardRect = CGRect(
+            x: cardMinX,
+            y: cardBottomY - selBox.height,
+            width: selBox.width,
+            height: selBox.height
+        )
+
+        let chipTopY = cardBottomY + metrics.chipGap
+        let chipEdgeInset = metrics.trayPadX + (curColumnWidth - curSideChipWidth) / 2
+        let chipMinX = isRight ? (envelopeSize.width - chipEdgeInset - curSideChipWidth) : chipEdgeInset
+        let chipRect = CGRect(
+            x: chipMinX,
+            y: chipTopY,
+            width: curSideChipWidth,
+            height: max(chipSectionHeight, metrics.chipH)
+        )
+
+        // 卡片与芯片区共享同一条 Core Animation `makeSpring` 弹簧曲线，连切/折返 100% 锁相，
+        // 且芯片 `Text` 隔离在独立 `NSHostingView` 中原地更新，彻底杜绝新标题脱离胶囊悬空出现 ✓
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .frame(width: envelopeSize.width, height: envelopeSize.height)
+
+            FluidSlideHost(
+                canvasSize: envelopeSize,
+                targetRect: chipRect,
+                isInteractive: !isHidden,
+                animate: animateSlide,
+                snapEpoch: snapEpoch,
+                canvasAnchorTop: true
+            ) {
+                chipSection(curSideChipWidth)
+            }
+            .frame(width: envelopeSize.width, height: envelopeSize.height)
+
+            card(cardRect)
+        }
+        .frame(width: envelopeSize.width, height: envelopeSize.height, alignment: .topLeading)
+    }
+}
+
+/// Dock `.rail` 模式下仅观察单窗口快照与实时帧的叶子视图，
+/// 将位置滑行、几何形变、投影路径与比例裁剪全数卸载至 GPU Render Server 固定画布 `FluidApertureCardView`。
+private struct DockApertureCardLeaf: View {
+    let window: WindowRecord
+    let bundleID: String?
+    @ObservedObject var snapshotter: Snapshotter
+    @ObservedObject var liveBox: LiveFrameBox
+    let screenScale: CGFloat
+    let canvasSize: CGSize
+    let targetRect: CGRect
+    let cornerRadius: CGFloat
+    let trayScale: CGFloat
+    let isHidden: Bool
+    let animateMorph: Bool
+    let morphAnim: Animation?
+    let snapEpoch: Int
+    var canvasAnchorTop: Bool = false
+    let onTap: () -> Void
+
+    private static let visualScale: CGFloat = 1.02
+
+    var body: some View {
+        let liveFrame: CGImage? = (!isHidden && !window.isMinimized && LivePreviewPool.enabled)
+            ? liveBox.image
+            : nil
+        let staticCG: CGImage? = (liveFrame == nil && !isHidden && !window.isMinimized)
+            ? snapshotter.cache[window.wid]?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            : nil
+        let fallbackIcon: NSImage? = (!isHidden && staticCG == nil && liveFrame == nil)
+            ? IconProvider.art(for: window.pid, bundleID: bundleID).image
+            : nil
+        let vw = targetRect.width * Self.visualScale
+        let vh = targetRect.height * Self.visualScale
+        let visualRect = CGRect(
+            x: targetRect.midX - vw / 2,
+            y: targetRect.maxY - vh,
+            width: vw,
+            height: vh
+        )
+
+        ZStack(alignment: .topLeading) {
+            FluidApertureCardView(
+                canvasSize: canvasSize,
+                targetRect: targetRect,
+                visualScale: Self.visualScale,
+                cornerRadius: cornerRadius,
+                shadowLevel: .thumbLift,
+                isHidden: isHidden,
+                isMinimized: window.isMinimized,
+                isActive: true,
+                animateMorph: animateMorph,
+                snapEpoch: snapEpoch,
+                staticImage: staticCG,
+                liveFrame: liveFrame,
+                fallbackIcon: fallbackIcon,
+                contentScale: screenScale,
+                canvasAnchorTop: canvasAnchorTop
+            )
+            .frame(width: canvasSize.width, height: canvasSize.height)
+            .allowsHitTesting(false)
+
+            if !isHidden {
+                Color.clear
+                    .frame(width: max(visualRect.width, 1), height: max(visualRect.height, 1))
+                    .contentShape(Rectangle())
+                    .onTapGesture { onTap() }
+                    .offset(x: visualRect.minX, y: visualRect.minY)
+                    .animation(morphAnim, value: visualRect)
+            }
+
+            if !isHidden, window.isMinimized {
+                ZStack(alignment: .topTrailing) {
+                    Color.clear.frame(width: 1, height: 1)
+                    HStack(spacing: 4) {
+                        Image(systemName: "minus.circle.fill")
+                            .font(.system(size: max(9, 10 * trayScale), weight: .semibold))
+                            .foregroundStyle(PanelColors.tlMin)
+                        Text("最小化")
+                            .font(.system(size: max(9.5, 10.5 * trayScale), weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.92))
+                    }
+                    .fixedSize()
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.black.opacity(0.55))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                            )
+                    )
+                    .padding(8)
+                    .allowsHitTesting(false)
+                }
+                .frame(width: 1, height: 1, alignment: .topTrailing)
+                .offset(x: visualRect.maxX, y: visualRect.minY)
+                .animation(morphAnim, value: visualRect)
+            }
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
     }
 }
 
@@ -277,6 +891,7 @@ private struct DockThumbCard: View {
     let showsChip: Bool
     /// 侧边程序坞单窗芯片与多窗叠卡芯片共用同一自适应宽度；底部模式传 nil 维持与卡片等宽。
     var chipWidthOverride: CGFloat? = nil
+    var isHidden: Bool = false
     var sessionToken: Int = 0
     var allowOpticalGhost: Bool = true
     var opticalAnchor: UnitPoint = .center
@@ -294,16 +909,18 @@ private struct DockThumbCard: View {
         return LivePreviewPool.enabled ? liveBox.image : nil
     }
 
-    private var displayTitle: String {
-        let raw = WindowTitle.display(raw: window.title, bundleID: bundleID)
-        return WindowTitle.middleTruncate(raw, limit: metrics.titleCharLimit)
-    }
-
     var body: some View {
         VStack(spacing: metrics.chipGap) {
             previewSurface
             if showsChip {
-                chipView
+                DockWindowChipView(
+                    window: window,
+                    bundleID: bundleID,
+                    metrics: metrics,
+                    width: chipWidthOverride ?? box.width,
+                    isActive: isActive,
+                    includesShadow: true
+                )
             }
         }
         .contentShape(Rectangle())
@@ -312,94 +929,126 @@ private struct DockThumbCard: View {
         }
     }
 
-    private var previewSurface: some View {
-        let cardShape = RoundedRectangle(cornerRadius: metrics.rThumb, style: .continuous)
-
+    private var screenshotContent: some View {
+        let fillW = box.width + 6
+        let fillH = box.height + 6
         return ZStack {
             if let liveFrame {
                 Image(decorative: liveFrame, scale: screenScale)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFill()
-                    .frame(width: box.width + 6, height: box.height + 6)
+                    .frame(width: fillW, height: fillH)
                     .clipped()
             } else if let image {
                 Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFill()
-                    .frame(width: box.width + 6, height: box.height + 6)
+                    .frame(width: fillW, height: fillH)
                     .clipped()
             } else {
-                Rectangle().fill(PanelColors.thumbBg)
-                Image(nsImage: IconProvider.art(for: window.pid, bundleID: bundleID).image)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: min(box.width, box.height) * 0.36, height: min(box.width, box.height) * 0.36)
-                    .opacity(0.35)
+                ZStack {
+                    Rectangle().fill(PanelColors.thumbBg)
+                    Image(nsImage: IconProvider.art(for: window.pid, bundleID: bundleID).image)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(
+                            width: min(box.width, box.height) * 0.36,
+                            height: min(box.width, box.height) * 0.36
+                        )
+                        .opacity(0.35)
+                }
+                .frame(width: box.width, height: box.height)
             }
         }
         .opacity(isActive ? 1.0 : 0.86)
         .saturation(window.isMinimized ? 0 : (isActive ? 1.0 : 0.90))
         .brightness(window.isMinimized ? -0.05 : 0)
-        .frame(width: box.width, height: box.height)
-        .clipped()
-        .overlay(alignment: .topTrailing) {
-            if window.isMinimized {
-                HStack(spacing: 4) {
-                    Image(systemName: "minus.circle.fill")
-                        .font(.system(size: max(9, 10 * metrics.trayScale), weight: .semibold))
-                        .foregroundStyle(PanelColors.tlMin)
-                    Text("最小化")
-                        .font(.system(size: max(9.5, 10.5 * metrics.trayScale), weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.92))
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(Color.black.opacity(0.55))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
-                        )
-                )
-                .padding(8)
-                .allowsHitTesting(false)
-            }
-        }
-        // 对齐 Cmd+Tab 托盘 2026-10-20 裁定：预览卡不画描边（任何亮线/细框在深色下都会读成丑边框），
-        // 厚度与选中层次只靠底层静态形状的 `.elevation` 阴影承担。
-        .background(PanelColors.thumbBg)
-        .clipShape(cardShape)
-        .background {
-            cardShape
-                .fill(PanelColors.thumbBg)
-                .elevation(isActive ? .thumbLift : .thumb)
-        }
-        .cardOpticalSwap(
-            box: box,
-            wid: window.wid,
-            sessionToken: sessionToken,
-            cornerRadius: metrics.rThumb,
-            anchor: opticalAnchor,
-            isHidden: false,
-            isMinimized: window.isMinimized,
-            allowGhost: allowOpticalGhost,
-            shadowLevel: isActive ? .thumbLift : .thumb,
-            imageForWindow: { targetWID, _ in
-                if LivePreviewPool.enabled, let live = LivePreviewPool.shared.box(for: targetWID).image {
-                    return live
-                }
-                return snapshotter.cache[targetWID]?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-            }
-        )
-        .scaleEffect(isActive ? 1.02 : 0.98, anchor: .bottom)
-        .animation(MotionPolicy.animation(.easeOut(duration: 0.14)), value: isActive)
     }
 
-    private var chipView: some View {
+    @ViewBuilder
+    private var minimizedBadge: some View {
+        if window.isMinimized {
+            HStack(spacing: 4) {
+                Image(systemName: "minus.circle.fill")
+                    .font(.system(size: max(9, 10 * metrics.trayScale), weight: .semibold))
+                    .foregroundStyle(PanelColors.tlMin)
+                Text("最小化")
+                    .font(.system(size: max(9.5, 10.5 * metrics.trayScale), weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.92))
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Color.black.opacity(0.55))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                    )
+            )
+            .padding(8)
+            .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private var previewSurface: some View {
+        let cardShape = RoundedRectangle(cornerRadius: metrics.rThumb, style: .continuous)
+
+        screenshotContent
+            .frame(width: box.width, height: box.height)
+            .clipped()
+            .overlay(alignment: .topTrailing) {
+                minimizedBadge
+            }
+            // 对齐 Cmd+Tab 托盘 2026-10-20 裁定：预览卡不画描边（任何亮线/细框在深色下都会读成丑边框），
+            // 厚度与选中层次只靠底层静态形状的 `.elevation` 阴影承担。
+            .background(PanelColors.thumbBg)
+            .clipShape(cardShape)
+            .background {
+                cardShape
+                    .fill(PanelColors.thumbBg)
+                    .elevation(isActive ? .thumbLift : .thumb)
+            }
+            .cardOpticalSwap(
+                box: box,
+                wid: window.wid,
+                sessionToken: sessionToken,
+                cornerRadius: metrics.rThumb,
+                anchor: opticalAnchor,
+                isHidden: false,
+                isMinimized: window.isMinimized,
+                allowGhost: allowOpticalGhost,
+                shadowLevel: isActive ? .thumbLift : .thumb,
+                imageForWindow: { targetWID, _ in
+                    if LivePreviewPool.enabled, let live = LivePreviewPool.shared.box(for: targetWID).image {
+                        return live
+                    }
+                    return snapshotter.cache[targetWID]?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                }
+            )
+            .scaleEffect(isActive ? 1.02 : 0.98, anchor: .bottom)
+            .animation(MotionPolicy.animation(.easeOut(duration: 0.14)), value: isActive)
+    }
+}
+
+private struct DockWindowChipView: View {
+    let window: WindowRecord
+    let bundleID: String?
+    let metrics: DockMetrics
+    let width: CGFloat
+    let isActive: Bool
+    var includesShadow: Bool = true
+
+    private var displayTitle: String {
+        let raw = WindowTitle.display(raw: window.title, bundleID: bundleID)
+        return WindowTitle.middleTruncate(raw, limit: metrics.titleCharLimit)
+    }
+
+    var body: some View {
         HStack(spacing: 5) {
             Image(nsImage: IconProvider.art(for: window.pid, bundleID: bundleID).smallImage)
                 .resizable()
@@ -435,9 +1084,9 @@ private struct DockThumbCard: View {
         .padding(.leading, 6)
         .padding(.trailing, 10)
         .padding(.vertical, 3)
-        .frame(width: chipWidthOverride ?? box.width, height: metrics.chipH)
+        .frame(width: width, height: metrics.chipH)
         .background(Capsule(style: .continuous).fill(PanelColors.chipBg))
-        .shadow(color: .black.opacity(isActive ? 0.10 : 0), radius: 3, y: 1)
+        .shadow(color: .black.opacity(includesShadow && isActive ? 0.10 : 0), radius: 3, y: 1)
         .overlay(
             Capsule(style: .continuous)
                 .strokeBorder(
@@ -460,6 +1109,8 @@ private struct DockChipRail: View {
     let laneWidth: CGFloat
     let railHeight: CGFloat
     var verticalAlignment: Alignment = .center
+    var collapsed: Bool = false
+    var suppressSelectionAnimation: Bool = false
     let metrics: DockMetrics
     let onHoverChip: (Int) -> Void
     let onTapChip: (Int) -> Void
@@ -482,6 +1133,7 @@ private struct DockChipRail: View {
         let content = VStack(spacing: metrics.chipRailGap) {
             ForEach(Array(windows.enumerated()), id: \.element.wid) { index, window in
                 railChip(window: window, index: index, smallIcon: smallIcon)
+                    .transition(.identity)
             }
         }
         .frame(width: laneWidth)
@@ -498,15 +1150,13 @@ private struct DockChipRail: View {
             }
         }
         .onAppear {
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                selAnimGate = false
-                selFrom = selectedIndex
-                selF = CGFloat(selectedIndex)
-            }
+            snapSelection()
         }
         .onChange(of: selectedIndex) { old, new in
+            if collapsed || suppressSelectionAnimation {
+                snapSelection()
+                return
+            }
             // 起点同拍写好，避免跨格跳选（如 3→1）时中间芯片闪亮一帧
             selFrom = old
             DispatchQueue.main.async {
@@ -515,14 +1165,26 @@ private struct DockChipRail: View {
                 DispatchQueue.main.async { selAnimGate = false }
             }
         }
-        .onChange(of: bundleID) { _, _ in
-            selAnimGate = false
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                selFrom = selectedIndex
-                selF = CGFloat(selectedIndex)
+        .onChange(of: collapsed) { _, isCollapsed in
+            if !isCollapsed {
+                snapSelection()
             }
+        }
+        .onChange(of: bundleID) { _, _ in
+            snapSelection()
+        }
+        .onChange(of: windows.map(\.wid)) { _, _ in
+            snapSelection()
+        }
+    }
+
+    private func snapSelection() {
+        selAnimGate = false
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            selFrom = selectedIndex
+            selF = CGFloat(selectedIndex)
         }
     }
 
@@ -676,6 +1338,7 @@ private struct DockSideChipStack: View {
     let bundleID: String?
     let selectedIndex: Int
     let geom: DockMetrics.SideRailGeometry
+    var chipWidthOverride: CGFloat? = nil
     let metrics: DockMetrics
     let expanded: Bool
     let onExpand: () -> Void
@@ -687,6 +1350,10 @@ private struct DockSideChipStack: View {
     @State private var selFrom: Int = 0
     @State private var selF: CGFloat = 0
     @State private var selAnimGate: Bool = false
+
+    private var effectiveChipWidth: CGFloat {
+        chipWidthOverride ?? geom.chipWidth
+    }
 
     private var naturalListHeight: CGFloat {
         CGFloat(windows.count) * metrics.chipH
@@ -704,14 +1371,16 @@ private struct DockSideChipStack: View {
 
     var body: some View {
         let smallIcon = windows.first.map { IconProvider.art(for: $0.pid, bundleID: bundleID).smallImage }
+        let chipW = effectiveChipWidth
         let deck = ZStack(alignment: .top) {
             ForEach(Array(windows.enumerated()), id: \.element.wid) { index, window in
-                stackedChip(window: window, index: index, smallIcon: smallIcon)
+                stackedChip(window: window, index: index, smallIcon: smallIcon, chipWidth: chipW)
+                    .transition(.identity)
             }
 
             // 常驻命中罩层（不走 `if !expanded` 增删视图树），展开瞬间只切 `allowsHitTesting` ✓
             Color.clear
-                .frame(width: geom.chipWidth, height: geom.collapsedListHeight)
+                .frame(width: chipW, height: geom.collapsedListHeight)
                 .contentShape(Rectangle())
                 .onHover { inside in
                     if !expanded, inside {
@@ -727,7 +1396,7 @@ private struct DockSideChipStack: View {
         }
         // 高度恒定在展开目标高度（外层托盘 `NSPanel` 已预分配），展开瞬间零布局重算 ✓
         .frame(
-            width: geom.chipWidth,
+            width: chipW,
             height: needsScroll ? naturalListHeight : geom.expandedListHeight,
             alignment: .top
         )
@@ -738,7 +1407,7 @@ private struct DockSideChipStack: View {
                     deck
                 }
                 .scrollDisabled(!expanded)
-                .frame(width: geom.chipWidth, height: geom.expandedListHeight, alignment: .top)
+                .frame(width: chipW, height: geom.expandedListHeight, alignment: .top)
             } else {
                 deck
             }
@@ -774,18 +1443,25 @@ private struct DockSideChipStack: View {
             }
         }
         .onChange(of: bundleID) { _, _ in
-            selAnimGate = false
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                fan = expanded ? 1 : 0
-                selFrom = selectedIndex
-                selF = CGFloat(selectedIndex)
-            }
+            snapStackState()
+        }
+        .onChange(of: windows.map(\.wid)) { _, _ in
+            snapStackState()
         }
     }
 
-    private func stackedChip(window: WindowRecord, index: Int, smallIcon: NSImage?) -> some View {
+    private func snapStackState() {
+        selAnimGate = false
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            fan = expanded ? 1 : 0
+            selFrom = selectedIndex
+            selF = CGFloat(selectedIndex)
+        }
+    }
+
+    private func stackedChip(window: WindowRecord, index: Int, smallIcon: NSImage?, chipWidth: CGFloat) -> some View {
         let rank = stackRank(for: index)
         let clampedRank = min(rank, geom.peekLayers)
 
@@ -826,7 +1502,7 @@ private struct DockSideChipStack: View {
             window: window,
             bundleID: bundleID,
             smallIcon: smallIcon ?? IconProvider.art(for: window.pid, bundleID: bundleID).smallImage,
-            width: geom.chipWidth,
+            width: chipWidth,
             metrics: metrics,
             em: em,
             contentOpacity: contentOpacity,

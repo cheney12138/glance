@@ -229,6 +229,8 @@ enum Keys {
 
     /// `app.onboardingCompleted` —— 首次 30 秒轻引导是否已完成（老用户启动时自动静默置 true）
     static let appOnboardingCompleted = "app.onboardingCompleted"
+    /// `app.showInMenuBar` —— 是否在菜单栏显示图标（默认开；隐藏后缺权时仍自动现身警示）
+    static let appShowInMenuBar = "app.showInMenuBar"
 
     // MARK: dock —— 原生 Dock 替代（ADR-0018）
 
@@ -310,6 +312,11 @@ extension Keys {
         UserDefaults.standard.object(forKey: appOnboardingCompleted) as? Bool ?? KeyDefaults.onboardingCompleted
     }
 
+    /// 「显示在菜单栏」的唯一读取点（权限缺失时由状态栏控制器强制现身警示）
+    static var showInMenuBar: Bool {
+        UserDefaults.standard.object(forKey: appShowInMenuBar) as? Bool ?? KeyDefaults.showInMenuBar
+    }
+
     static var isDockEnabled: Bool {
         UserDefaults.standard.object(forKey: dockEnabled) as? Bool ?? KeyDefaults.dockEnabled
     }
@@ -387,6 +394,8 @@ extension Keys {
 extension Notification.Name {
     /// 面板成功唤起一次时发出，用于引导第 1 步实时打勾（不耦合 PanelController 类型）。
     static let glancePanelDidSummon = Notification.Name("com.cheney12138.glance.panelDidSummon")
+    /// 用户再次启动同路径 Glance 实例时，通过分布式通知唤起已运行实例的设置窗。
+    static let glanceReopenSettings = Notification.Name("com.cheney12138.glance.reopenSettings")
 }
 
 /// 组内窗口的呈现方式(键名见 `Keys.panelWindowLayout`)
@@ -476,6 +485,8 @@ enum KeyDefaults {
     static let takeoverGraveCyclesWindows = true
     /// 首次 30 秒轻引导默认未完成（老用户会在启动迁移中自动标 true）
     static let onboardingCompleted = false
+    /// 是否在菜单栏显示图标。**开**（默认可见；隐藏后仍可重新打开 App 或在面板按 `?` 进入设置）
+    static let showInMenuBar = true
     /// 原生 Dock 替代（默认关，opt-in，见 ADR-0018）
     static let dockEnabled = false
     /// Dock 停靠位置（`bottom` / `left` / `right`）

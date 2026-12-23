@@ -163,11 +163,20 @@ enum PanelMotion {
     static var select: Animation { gears.select }
     static var slide: Animation { gears.slide }
     static var entrance: Animation { gears.entrance }
+    static var slideSpring: (response: Double, dampingFraction: Double) {
+        let g = gears
+        return (g.slideResponse, g.slideDamping)
+    }
+    static var fluidMorphAnimation: Animation? {
+        MotionPolicy.reduced ? nil : slide
+    }
 
     struct Gear {
         let select: Animation
         let slide: Animation
         let entrance: Animation
+        let slideResponse: Double
+        let slideDamping: Double
     }
 
     /// 档位表。名字会进 `[T6] 入场:…(弹簧档 xxx)` ✓(不然试完分不清刚才那个是哪个 ✗)
@@ -177,28 +186,38 @@ enum PanelMotion {
         case "smooth":   // 帧数更多、不回弹:最接近"流畅"的治法 ✓
             return Gear(select: .spring(response: 0.34, dampingFraction: 0.90),
                         slide: .spring(response: 0.38, dampingFraction: 0.92),
-                        entrance: .spring(response: 0.28, dampingFraction: 0.90))
+                        entrance: .spring(response: 0.28, dampingFraction: 0.90),
+                        slideResponse: 0.38,
+                        slideDamping: 0.92)
         case "slow":     // 试上限(明显慢,用来确认"慢一点是不是就顺了")
             return Gear(select: .spring(response: 0.48, dampingFraction: 0.92),
                         slide: .spring(response: 0.52, dampingFraction: 0.94),
-                        entrance: .spring(response: 0.40, dampingFraction: 0.92))
+                        entrance: .spring(response: 0.40, dampingFraction: 0.92),
+                        slideResponse: 0.52,
+                        slideDamping: 0.94)
         case "lab":      // 2026-10-16 用户 UX Lab(glance-ux-lab.html)带来的手感 ✓:
                          //   顺滑缓出 + 轻微过冲(cubic-bezier .3,.9,.35,1.18 ✓)
                          //   对照现状 fast(阻尼 0.60)弹跳感明显 ✗;lab ≈ 阻尼 0.88 的顺滑 ✓
                          //   入场档保留现状(那个另有定案 ✗ 不跟这次手感走 ✓)
             return Gear(select: .timingCurve(0.3, 0.9, 0.35, 1.18, duration: 0.22),
                         slide: .timingCurve(0.32, 0.9, 0.34, 1.10, duration: 0.26),
-                        entrance: .spring(response: 0.16, dampingFraction: 0.62))
+                        entrance: .spring(response: 0.16, dampingFraction: 0.62),
+                        slideResponse: 0.26,
+                        slideDamping: 1.0)
         case "snappy":   // 试下限(更快更弹:用来确认"是不是快到看不清")
             return Gear(select: .spring(response: 0.14, dampingFraction: 0.50),
                         slide: .spring(response: 0.16, dampingFraction: 0.55),
-                        entrance: .spring(response: 0.10, dampingFraction: 0.50))
+                        entrance: .spring(response: 0.10, dampingFraction: 0.50),
+                        slideResponse: 0.16,
+                        slideDamping: 0.55)
         default:         // fast = **现状**(没设置过这个键的人,一个字都不变 ✓)
             // ⚡ 2026-10-18 用户:「上浮有过充」—— 弹簧阻尼 <1 必回弹一次 ⇒ 收 1.0(临界):
             //   到位即停不回弹;保留弹簧形态(打断接力不顿 ✓)
             return Gear(select: .spring(response: 0.22, dampingFraction: 1.0),
                         slide: .spring(response: 0.26, dampingFraction: 1.0),
-                        entrance: .spring(response: 0.16, dampingFraction: 0.62))
+                        entrance: .spring(response: 0.16, dampingFraction: 0.62),
+                        slideResponse: 0.26,
+                        slideDamping: 1.0)
         }
     }
 

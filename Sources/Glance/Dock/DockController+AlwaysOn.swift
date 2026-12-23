@@ -15,6 +15,7 @@ extension DockController {
     /// （详见 `applyPanelChrome()` 与 `installAlwaysOnNearFieldMonitors()`）。
     func setAlwaysOnMode(_ enabled: Bool, preferredDisplayID: CGDirectDisplayID? = nil) {
         if enabled {
+            cancelPendingPeekSlotResolve()
             handoffHiddenBundleID = nil
             peekChipController.hideAll()
             activateAlwaysOn(preferredDisplayID: preferredDisplayID)

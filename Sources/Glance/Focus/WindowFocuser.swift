@@ -502,11 +502,31 @@ enum WindowFocuser {
         _ = postEvent(&psn, &bytes)
     }
 
+    private static func ownWindow(wid: CGWindowID) -> NSWindow? {
+        NSApp.windows.first { $0.windowNumber == Int(wid) }
+    }
+
+    /// 仅允许对 Glance 自家常规标准窗（设置 / 速查 / 引导）执行聚焦查询与跨屏搬运，
+    /// 严禁误碰浮层面板（`GlancePanel` / `DockFloatingPanel` / `NSPopover` 均属 `NSPanel` 或非 `.normal` 层）。
+    private static func isMovableOwnWindow(_ win: NSWindow) -> Bool {
+        !(win is NSPanel)
+            && win.windowNumber > 0
+            && win.isVisible
+            && !win.isMiniaturized
+            && win.level == .normal
+            && win.frame.width > 1
+            && win.frame.height > 1
+    }
+
+    private static var primaryScreenHeight: CGFloat? {
+        let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first
+        return primary?.frame.height
+    }
+
     /// 聚焦**自家的窗**(设置/权限)—— 公开配方,不用私有 SLPS ✓
     private static func focusOwnWindow(_ w: WindowRecord) {
         NSApp.activate(ignoringOtherApps: true)
-        let target = NSApp.windows.first { $0.windowNumber == Int(w.wid) }
-        if let target {
+        if let target = ownWindow(wid: w.wid) {
             target.makeKeyAndOrderFront(nil)
             target.orderFrontRegardless()
         } else {
@@ -523,6 +543,7 @@ enum WindowFocuser {
         wid: CGWindowID,
         timeout: Float? = nil
     ) -> (raised: Bool, cacheHit: Bool) {
+        guard pid != getpid() else { return (false, false) }
         if let cached = cachedAXElement(pid: pid, wid: wid) {
             if let timeout {
                 AXUIElementSetMessagingTimeout(cached, timeout)
@@ -553,6 +574,7 @@ enum WindowFocuser {
 
     /// wid → AX 元素(唯一正统桥:枚举该 App 所有窗逐个比对,alt-tab 同法)
     nonisolated private static func axWindowElement(pid: pid_t, wid: CGWindowID, timeout: Float? = nil) -> AXUIElement? {
+        guard pid != getpid() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         if let timeout {
             AXUIElementSetMessagingTimeout(app, timeout)
@@ -584,6 +606,23 @@ enum WindowFocuser {
         let pid = w.pid
         let wid = w.wid
         let owner = w.ownerName
+        // ★★ 2026-12-22 主线程永久死锁病例：
+        //   在面板中对「Glance 设置」按 ⌘W 时，后台队列对自身 PID 调 `AXUIElementPerformAction(kAXPressAction)`，
+        //   HIServices 将同进程 AX 短接在后台线程同步执行 `NSButton.performClick:` → `NSWindow.performClose:`，
+        //   触发 SwiftUI 后台改图并抛出 `NSInternalInconsistencyException: nextEventMatchingMask should only be called from the Main Thread!`，
+        //   异常被 HIServices 吞掉导致 SwiftUI `_MovableLockLock` 永久未解锁，主线程下一帧立即永久死锁。
+        //   自家窗口改为下一拍在 `@MainActor` 原生关闭（且跳过 `performClick:` 80ms 嵌套事件循环），零自调用 AX IPC ✓
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            let title = w.title
+            DispatchQueue.main.async {
+                guard let win = ownWindow(wid: wid) else { return }
+                if win.delegate?.windowShouldClose?(win) ?? true {
+                    win.close()
+                }
+                glog("[T12] 关闭自家窗口(主线程原生): \(title)")
+            }
+            return
+        }
         DispatchQueue.global(qos: .userInteractive).async {
             let t0 = CFAbsoluteTimeGetCurrent()
             let outcome = closeWithinApp(pid: pid, wid: wid)
@@ -629,6 +668,11 @@ enum WindowFocuser {
     /// ⇒ 所以调用方要**先记后做**(与 `purgedWIDs`/`quitPIDs` 同一套 ✓),这里把结果交出去供回滚 ✓
     @discardableResult
     static func minimize(window w: WindowRecord) -> Bool {
+        if w.pid == ProcessInfo.processInfo.processIdentifier {
+            guard let win = ownWindow(wid: w.wid) else { return false }
+            win.miniaturize(nil)
+            return true
+        }
         guard let element = axWindowElement(pid: w.pid, wid: w.wid) else { return false }
         return AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString, true as CFBoolean) == .success
     }
@@ -636,6 +680,11 @@ enum WindowFocuser {
     /// 单窗取消最小化：只把目标这一扇窗的 `kAXMinimized` 设为 `false`，绝不级联拉起同 App 其他最小化窗。
     @discardableResult
     static func unminimize(window w: WindowRecord) -> Bool {
+        if w.pid == ProcessInfo.processInfo.processIdentifier {
+            guard let win = ownWindow(wid: w.wid) else { return false }
+            win.deminiaturize(nil)
+            return true
+        }
         guard let element = axWindowElement(pid: w.pid, wid: w.wid) else { return false }
         return AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString, false as CFBoolean) == .success
     }
@@ -649,6 +698,14 @@ enum WindowFocuser {
     /// AX 没有公开常量,属性名是字符串 `AXFullScreen`(AltTab 同写法)。
     /// 不支持全屏的窗(某些面板/工具窗)读属性就失败 —— 静默返回,不做任何提示。
     static func toggleFullscreen(window w: WindowRecord) {
+        if w.pid == ProcessInfo.processInfo.processIdentifier {
+            guard let win = ownWindow(wid: w.wid),
+                  win.collectionBehavior.contains(.fullScreenPrimary) || win.styleMask.contains(.fullScreen) else {
+                return
+            }
+            win.toggleFullScreen(nil)
+            return
+        }
         guard let element = axWindowElement(pid: w.pid, wid: w.wid) else { return }
         var current: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, "AXFullScreen" as CFString, &current) == .success else {
@@ -662,6 +719,9 @@ enum WindowFocuser {
 
     /// 查询指定窗口是否处于 macOS 原生全屏（独立 Space）状态；属性不可读时返回 false。
     static func isFullScreen(pid: pid_t, wid: CGWindowID) -> Bool {
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            return ownWindow(wid: wid)?.styleMask.contains(.fullScreen) ?? false
+        }
         guard let element = axWindowElement(pid: pid, wid: wid) else { return false }
         var current: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, "AXFullScreen" as CFString, &current) == .success else {
@@ -710,6 +770,28 @@ enum WindowFocuser {
     @discardableResult
     static func moveBatch(pid: pid_t, requests: [WindowMoveRequest]) async -> Int {
         guard !requests.isEmpty else { return 0 }
+        // 自家窗口禁止走后台 `moveQueue` 自调用 AX（同 2026-12-22 死锁病例），直接主线程原生 `setFrame` ✓
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            guard let primaryHeight = primaryScreenHeight else { return 0 }
+            var moved = 0
+            for req in requests {
+                guard let win = ownWindow(wid: req.window.wid),
+                      isMovableOwnWindow(win) else { continue }
+                let q = req.planned.frame
+                let allowResize = req.planned.resize && win.styleMask.contains(.resizable)
+                let cocoaSize = allowResize ? q.size : win.frame.size
+                // 非可调尺寸窗（如 `.windowResizability(.contentSize)` 的设置窗）保持原尺寸并在目标屏可见区内防出界
+                let rawX = allowResize ? q.minX : (q.midX - cocoaSize.width / 2)
+                let rawTopY = allowResize ? q.minY : (q.midY - cocoaSize.height / 2)
+                let tv = req.targetVisible
+                let clampedX = min(max(rawX, tv.minX), max(tv.minX, tv.maxX - cocoaSize.width))
+                let clampedTopY = min(max(rawTopY, tv.minY), max(tv.minY, tv.maxY - cocoaSize.height))
+                let cocoaOrigin = NSPoint(x: clampedX.rounded(), y: (primaryHeight - clampedTopY - cocoaSize.height).rounded())
+                win.setFrame(NSRect(origin: cocoaOrigin, size: cocoaSize), display: true, animate: false)
+                moved += 1
+            }
+            return moved
+        }
         return await withCheckedContinuation { continuation in
             moveQueue.async {
                 performMoveBatchOnMoveQueue(pid: pid, requests: requests, continuation: continuation)
@@ -950,6 +1032,17 @@ enum WindowFocuser {
     /// 用它而不是"窗列表的第一扇":用户口径是"**当前落焦的 app** 上用的快捷键" ⇒
     /// 落焦的那扇窗才是对象 ✓;而且它天然**脱屏**(不必先猜它在哪块屏 ✓)
     static func focusedWindow(ofPID pid: pid_t) -> WindowRecord? {
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            guard let win = NSApp.keyWindow ?? NSApp.mainWindow,
+                  isMovableOwnWindow(win),
+                  let primaryHeight = primaryScreenHeight else { return nil }
+            let f = win.frame
+            let quartzBounds = CGRect(x: f.origin.x, y: primaryHeight - f.origin.y - f.height,
+                                      width: f.width, height: f.height)
+            let owner = NSRunningApplication.current.localizedName ?? "Glance"
+            return WindowRecord(wid: CGWindowID(win.windowNumber), pid: pid,
+                                ownerName: owner, title: win.title, bounds: quartzBounds)
+        }
         let app = AXUIElementCreateApplication(pid)
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &ref) == .success,
@@ -973,6 +1066,10 @@ enum WindowFocuser {
     /// AX 这条是**真相**:窗还在不在 Dock 里,系统自己知道 ✓(代价:每个被标记的 App 一次 IPC ✓
     /// 只有 1–2 个 App 有标记 ⇒ 可以忽略 ✓);问不到就返回 nil,宁可留着记号也不乱摘 ✓
     nonisolated static func hasMinimizedWindow(ofPID pid: pid_t) -> Bool? {
+        if pid == getpid() {
+            guard Thread.isMainThread else { return nil }
+            return MainActor.assumeIsolated { NSApp.windows.contains(where: \.isMiniaturized) }
+        }
         let app = AXUIElementCreateApplication(pid)
         // ⚠️ 这条查询会跑在**主线程**(唤起面板那一拍)⇒ 不能让它等全局的 0.5s 超时 ✗
         //    (全仓默认 0.5s 见 installGlobalMessagingTimeout ✓;一个卡死的 App 会把面板拖住 ✗)
@@ -1003,6 +1100,10 @@ enum WindowFocuser {
     }
 
     static func zoom(window w: WindowRecord) {
+        if w.pid == ProcessInfo.processInfo.processIdentifier {
+            ownWindow(wid: w.wid)?.zoom(nil)
+            return
+        }
         guard let element = axWindowElement(pid: w.pid, wid: w.wid) else { return }
         var button: AnyObject?
         guard AXUIElementCopyAttributeValue(element, kAXZoomButtonAttribute as CFString, &button) == .success,

@@ -86,6 +86,21 @@ public enum DockLayoutGeometry {
         }
     }
 
+    /// 判断自动隐藏态单图标探头在唤起 Dock 时应「原地滑入槽位接力」还是「原地淡出让位给条带真槽位」：
+    /// 仅当探头当前图标中心与条带目标槽位中心沿主轴偏差 ≤ `maxAxisDelta` 时执行无缝归位接力；
+    /// 偏差过大（如启动途中应用已激活跃至首位或窗口名单变化跨越多格）时禁止图标斜向横穿整条 Dock。
+    public static func shouldHandoffPeekIntoSlot(
+        peekIconRect: CGRect,
+        slotIconRect: CGRect,
+        position: DockPosition,
+        maxAxisDelta: CGFloat
+    ) -> Bool {
+        let delta: CGFloat = position.isVertical
+            ? abs(peekIconRect.midY - slotIconRect.midY)
+            : abs(peekIconRect.midX - slotIconRect.midX)
+        return delta <= max(0, maxAxisDelta)
+    }
+
     /// 计算托盘玻璃内容矩形（按 bottom→上 / left→右 / right→左 展开，中心对齐 anchorPoint 并夹紧在屏内）
     public static func trayContentRect(
         traySize: CGSize,

@@ -81,6 +81,12 @@ final class DockController: ObservableObject {
     @Published var stripContentSize: CGSize = .zero
     @Published var trayContentSize: CGSize = .zero
     @Published var trayAvailableSize: CGSize = CGSize(width: 600, height: 600)
+    /// Tier-2 滑轨流体视口状态（仅 `.rail` 启用包络零 `setFrame` 滑移；`.row` 保持 false 完全不变）。
+    @Published var isFluidEnvelopeActive: Bool = false
+    @Published var trayEnvelopeSize: CGSize = .zero
+    @Published var trayTargetOriginInEnvelope: CGPoint = .zero
+    @Published var trayTargetContentSize: CGSize = .zero
+    @Published var traySlideEpoch: Int = 0
     /// 应用启动/提醒衰减状态（key = bundleID），驱动常驻轻探 2 下后静驻与自动隐藏单图标探头。
     @Published private(set) var attentionByBundleID: [String: DockAppAttention] = [:]
     /// 系统原生 Dock AX 树采集到的当前角标文案（key = bundleID，如 `"3"` / `"!"`）。
@@ -93,6 +99,9 @@ final class DockController: ObservableObject {
     private var attentionMonitoringEnabled = false
     private var preferredPeekDisplayByBundleID: [String: CGDirectDisplayID] = [:]
     private var pendingHandoffBundleID: String? = nil
+    private var peekSlotResolveGeneration: UInt64 = 0
+    private var pendingPeekResolveBundleID: String? = nil
+    private var peekSlotFallbackWork: DispatchWorkItem?
 
     /// 供 App 层统一判断是否正处于 Dock / 托盘 / 探头交互态（避免关闭窗口焦点归还中途抢焦）。
     var isInteractionActive: Bool {
@@ -191,6 +200,43 @@ final class DockController: ObservableObject {
     /// 侧边 `.rail` 多窗叠卡预先算好的展开内容区：托盘 `NSPanel` 一次性按该高度预分配，
     /// 展开叠卡时零 `setFrame` / 零 backing-store 重建，仅把命中区从收起态扩到此矩形 ✓
     var expandedSideTrayContentRect: CGRect?
+    var currentEnvelopeContentRect: CGRect?
+    var lastEnvelopePosition: DockPosition?
+    var lastEnvelopeDisplayID: CGDirectDisplayID?
+
+    struct EnvelopeWindowSignature: Equatable {
+        let wid: CGWindowID
+        let width: Int
+        let height: Int
+    }
+
+    struct EnvelopeGroupSignature: Equatable {
+        let pid: pid_t
+        let windows: [EnvelopeWindowSignature]
+    }
+
+    struct EnvelopeCacheKey: Equatable {
+        let position: DockPosition
+        let displayID: CGDirectDisplayID?
+        let visibleFrame: CGRect
+        let screenFrame: CGRect
+        let stripRect: CGRect
+        let stripContentSize: CGSize
+        let isDockTrayCentered: Bool
+        let showsTailToggleButton: Bool
+        let preferredStripScale: CGFloat
+        let preferredTrayScale: CGFloat
+        let iconClearance: Double?
+        let shadowPadPop: CGFloat
+        let groups: [EnvelopeGroupSignature]
+    }
+
+    struct EnvelopeCache {
+        let key: EnvelopeCacheKey
+        let plan: DockTraySlideGeometry.EnvelopePlan
+    }
+
+    var envelopeCache: EnvelopeCache?
 
     // MARK: - 常驻条带增删动效（App 加入/退出时的弹簧伸缩）
 
@@ -297,6 +343,7 @@ final class DockController: ObservableObject {
         segmentFlipMidWork?.cancel()
         segmentFlipFinishWork?.cancel()
         autoHideRefreshWork?.cancel()
+        peekSlotFallbackWork?.cancel()
         // 4 枚点击/Esc 监听同理：不移除就永久挂着闭包（P3 deinit 泄漏）✗
         if let monitor = outsideGlobalClickMonitor { NSEvent.removeMonitor(monitor) }
         if let monitor = outsideLocalClickMonitor { NSEvent.removeMonitor(monitor) }
@@ -364,8 +411,13 @@ final class DockController: ObservableObject {
         attentionMonitoringEnabled = enabled
         if enabled {
             attentionMonitor.start()
+            // 自动隐藏态冷启动主动后台预热各屏名单，避免首次启动 App 时槽位缓存为空造成探头定位偏移 ✓
+            if !isAlwaysOnActive && freshGroupsByDisplay.isEmpty {
+                scheduleCacheRefreshSoon(markDirty: false)
+            }
             syncEdgeBeacon()
         } else {
+            cancelPendingPeekSlotResolve()
             attentionMonitor.stop()
             peekChipController.hideAll()
             preferredPeekDisplayByBundleID.removeAll()
@@ -387,6 +439,7 @@ final class DockController: ObservableObject {
         attentionMonitor.notifyUserLaunched(bundleID: bundleID)
         if !isVisible && !isShowingPersistentStrip
             && peekChipController.currentPeekBundleID != bundleID
+            && pendingPeekResolveBundleID != bundleID
             && !peekChipController.isPeekVisible {
             resumePeekOrBeaconIfNeeded()
         }
@@ -429,15 +482,12 @@ final class DockController: ObservableObject {
             if let latestBid = newlyPulsed.last,
                let item = states[latestBid],
                let screen = self.preferredPeekScreen(for: latestBid) ?? CursorScreenAnchor.cursorScreen ?? NSScreen.main {
-                let slotRect = self.slotIconRect(forBundleID: latestBid, on: screen, position: position)
-                self.peekChipController.showPeek(
+                self.showPeekWithAccurateSlot(
                     bundleID: latestBid,
-                    kind: item.kind,
-                    startedAt: item.startedAt,
+                    item: item,
                     badgeLabel: item.badgeLabel ?? badges[latestBid],
-                    slotIconRect: slotRect,
-                    position: position,
-                    screen: screen
+                    screen: screen,
+                    position: position
                 )
                 return
             }
@@ -445,23 +495,26 @@ final class DockController: ObservableObject {
             // 若当前没有探头在展示，但仍有正在启动中的应用（如另一条提醒刚结束），立即补出探头
             if !self.peekChipController.isPeekVisible,
                let candidateBid = self.attentionMonitor.activePeekCandidateBundleID,
+               self.peekChipController.currentPeekBundleID != candidateBid,
+               self.pendingPeekResolveBundleID != candidateBid,
                let item = states[candidateBid],
                item.kind == .launching,
                let screen = self.preferredPeekScreen(for: candidateBid) ?? CursorScreenAnchor.cursorScreen ?? NSScreen.main {
-                let slotRect = self.slotIconRect(forBundleID: candidateBid, on: screen, position: position)
-                self.peekChipController.showPeek(
+                self.showPeekWithAccurateSlot(
                     bundleID: candidateBid,
-                    kind: item.kind,
-                    startedAt: item.startedAt,
+                    item: item,
                     badgeLabel: item.badgeLabel ?? badges[candidateBid],
-                    slotIconRect: slotRect,
-                    position: position,
-                    screen: screen
+                    screen: screen,
+                    position: position
                 )
                 return
             }
 
             // 当前正在展示（或待展示）的探头应用已就绪/已切到前台并清零状态时，立即收回探头
+            if let pendingBid = self.pendingPeekResolveBundleID,
+               states[pendingBid] == nil {
+                self.cancelPendingPeekSlotResolve()
+            }
             if let currentPeekBid = self.peekChipController.currentPeekBundleID,
                states[currentPeekBid] == nil {
                 self.peekChipController.hidePeek(animated: true)
@@ -523,22 +576,140 @@ final class DockController: ObservableObject {
         if let candidateBid = attentionMonitor.activePeekCandidateBundleID,
            let item = attentionByBundleID[candidateBid],
            let screen = preferredPeekScreen(for: candidateBid) ?? CursorScreenAnchor.cursorScreen ?? NSScreen.main {
-            if peekChipController.currentPeekBundleID != candidateBid || !peekChipController.isPeekVisible {
+            if (peekChipController.currentPeekBundleID != candidateBid || !peekChipController.isPeekVisible)
+                && pendingPeekResolveBundleID != candidateBid {
                 let position = Keys.currentDockPosition
-                let slotRect = slotIconRect(forBundleID: candidateBid, on: screen, position: position)
-                peekChipController.showPeek(
+                showPeekWithAccurateSlot(
                     bundleID: candidateBid,
-                    kind: item.kind,
-                    startedAt: item.startedAt,
+                    item: item,
                     badgeLabel: item.badgeLabel ?? badgesByBundleID[candidateBid],
-                    slotIconRect: slotRect,
-                    position: position,
-                    screen: screen
+                    screen: screen,
+                    position: position
                 )
             }
             return
         }
         syncEdgeBeacon()
+    }
+
+    func cancelPendingPeekSlotResolve() {
+        peekSlotResolveGeneration &+= 1
+        pendingPeekResolveBundleID = nil
+        peekSlotFallbackWork?.cancel()
+        peekSlotFallbackWork = nil
+    }
+
+    /// 展示自动隐藏态屏边单图标探头：若目标屏缓存冷空、已标脏或距上次实采超过 2 秒（首次打开 / 屏参变化 / 关窗未触发激活 / 刚触发 didLaunch），
+    /// 先跑一次 ~20ms 单屏实采拿到真实运行名单与候选态再落位（85ms 兜底防 AX 慢拖住弹跳），
+    /// 确保探头从第 0 帧就精准对齐 Dock 展开后的真实槽位，消除「跳动位置 ≠ Dock 槽位」的位移。
+    private func showPeekWithAccurateSlot(
+        bundleID: String,
+        item: DockAppAttention,
+        badgeLabel: String?,
+        screen: NSScreen,
+        position: DockPosition
+    ) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let displayID = Self.displayID(of: screen)
+        let cached = displayID.flatMap { freshGroupsByDisplay[$0] }
+        let hasFreshCache = cached.map { $0.isFresh && (now - $0.updatedAt <= 2.0) } ?? false
+        let hasCandidates = !DockAppsProvider.candidates().isEmpty
+        let isAlreadyShowingSame = peekChipController.isPeekVisible(on: screen, position: position)
+            && peekChipController.currentPeekBundleID == bundleID
+
+        if (hasFreshCache && hasCandidates) || isAlreadyShowingSame || displayID == nil {
+            cancelPendingPeekSlotResolve()
+            let slotRect = slotIconRect(forBundleID: bundleID, on: screen, position: position)
+            peekChipController.showPeek(
+                bundleID: bundleID,
+                kind: item.kind,
+                startedAt: item.startedAt,
+                badgeLabel: badgeLabel,
+                slotIconRect: slotRect,
+                position: position,
+                screen: screen
+            )
+            return
+        }
+
+        guard let displayID else { return }
+        cancelPendingPeekSlotResolve()
+        peekSlotResolveGeneration &+= 1
+        let gen = peekSlotResolveGeneration
+        pendingPeekResolveBundleID = bundleID
+        let epochAtStart = cacheEpoch
+        let startedAt = now
+        let needsCandidates = !hasCandidates
+
+        let fallback = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.peekSlotResolveGeneration == gen,
+                  self.attentionMonitoringEnabled,
+                  !self.isVisible,
+                  !self.isShowingPersistentStrip,
+                  let liveItem = self.attentionByBundleID[bundleID],
+                  let liveScreen = Self.screen(for: displayID) ?? self.preferredPeekScreen(for: bundleID) ?? CursorScreenAnchor.cursorScreen ?? NSScreen.main else {
+                return
+            }
+            self.peekSlotFallbackWork = nil
+            let livePos = Keys.currentDockPosition
+            let slotRect = self.slotIconRect(forBundleID: bundleID, on: liveScreen, position: livePos)
+            self.peekChipController.showPeek(
+                bundleID: bundleID,
+                kind: liveItem.kind,
+                startedAt: liveItem.startedAt,
+                badgeLabel: liveItem.badgeLabel ?? self.badgesByBundleID[bundleID] ?? badgeLabel,
+                slotIconRect: slotRect,
+                position: livePos,
+                screen: liveScreen
+            )
+        }
+        peekSlotFallbackWork = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.085, execute: fallback)
+
+        Task.detached(priority: .userInitiated) {
+            let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
+            let candidates = needsCandidates ? DockAppsProvider.computeCandidates() : nil
+            let running = DockAppsProvider.computeRunningSet()
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                let liveScreen = Self.screen(for: displayID) ?? screen
+                let ordered = WindowEnumerator.orderByMRU(raw, on: liveScreen)
+                let cleaned = self.filterAliveGroups(ordered, prunedSince: startedAt)
+                if let candidates { DockAppsProvider.storeCandidates(candidates) }
+                DockAppsProvider.storeRunningSet(running)
+                // 即使途中有 `didLaunch` 递增了 cacheEpoch，依然把最新实采名单落进缓存供 slotIconRect 精确计算 ✓
+                self.freshGroupsByDisplay[displayID] = CachedGroups(
+                    groups: cleaned,
+                    updatedAt: CFAbsoluteTimeGetCurrent(),
+                    isFresh: epochAtStart == self.cacheEpoch
+                )
+
+                guard self.peekSlotResolveGeneration == gen else { return }
+                self.peekSlotFallbackWork?.cancel()
+                self.peekSlotFallbackWork = nil
+                self.pendingPeekResolveBundleID = nil
+
+                guard self.attentionMonitoringEnabled,
+                      !self.isVisible,
+                      !self.isShowingPersistentStrip,
+                      let liveItem = self.attentionByBundleID[bundleID] else {
+                    return
+                }
+                let livePos = Keys.currentDockPosition
+                let slotRect = self.slotIconRect(forBundleID: bundleID, on: liveScreen, position: livePos)
+                self.peekChipController.showPeek(
+                    bundleID: bundleID,
+                    kind: liveItem.kind,
+                    startedAt: liveItem.startedAt,
+                    badgeLabel: liveItem.badgeLabel ?? self.badgesByBundleID[bundleID] ?? badgeLabel,
+                    slotIconRect: slotRect,
+                    position: livePos,
+                    screen: liveScreen
+                )
+            }
+        }
     }
 
     // MARK: - 启动占位槽位与精确槽位矩形
@@ -604,6 +775,25 @@ final class DockController: ObservableObject {
         return result
     }
 
+    /// 统一「运行名单 + 启动占位」的排序口径（探头预判、0ms 热开、55ms 兜底、真枚举落定四处完全一致）：
+    /// - 常驻模式：保持按屏稳定追加顺序（`stableOrderedPreview` / `mergeAlwaysOnStableOrder`）；
+    /// - 自动隐藏模式：统一走 `WindowEnumerator.orderByMRU`，让已记住 `ScreenRecency` 的启动中应用从第 0 帧就排在真实 MRU 槽位，
+    ///   不再先盲目塞到环尾跳动、唤出 Dock 后再突然跨槽位移。
+    func orderedGroupsWithLaunching(
+        base: [AppGroup],
+        on screen: NSScreen,
+        displayID: CGDirectDisplayID?,
+        commitAlwaysOnOrder: Bool = false
+    ) -> [AppGroup] {
+        let withLaunching = appendingLaunchingPlaceholders(to: base)
+        if isAlwaysOnActive, let displayID {
+            return commitAlwaysOnOrder
+                ? mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: displayID)
+                : stableOrderedPreview(fresh: withLaunching, displayID: displayID)
+        }
+        return WindowEnumerator.orderByMRU(withLaunching, on: screen)
+    }
+
     func slotIconRect(forBundleID bundleID: String, on screen: NSScreen, position: DockPosition) -> CGRect? {
         let targetGroups: [AppGroup]
         let hasToggle: Bool
@@ -614,12 +804,7 @@ final class DockController: ObservableObject {
             let did = Self.displayID(of: screen)
             let cached = did.flatMap { freshGroupsByDisplay[$0]?.groups } ?? []
             let alive = filterAliveGroups(cached)
-            let withLaunching = appendingLaunchingPlaceholders(to: alive)
-            if isAlwaysOnActive, let did {
-                targetGroups = stableOrderedPreview(fresh: withLaunching, displayID: did)
-            } else {
-                targetGroups = withLaunching
-            }
+            targetGroups = orderedGroupsWithLaunching(base: alive, on: screen, displayID: did)
             hasToggle = !DockAppsProvider.launchables(excluding: effectiveRunningSet()).isEmpty
         }
 
@@ -905,6 +1090,7 @@ final class DockController: ObservableObject {
 
         if pidListChanged || upgradedPlaceholder {
             transitionVisibleStripGroups(to: updated, launchables: newLaunchables)
+            reconcileActiveHandoffIfNeeded(on: screen)
             reconcileHoverAfterGroupsChange(
                 previousHoveredPID: hoveredPIDNow,
                 previousHoveredBundleID: hoveredBundleNow,
@@ -1044,6 +1230,9 @@ final class DockController: ObservableObject {
         }
 
         transitionVisibleStripGroups(to: updated, launchables: newLaunchables)
+        if let screen = activeScreen ?? activeDisplayID.flatMap(Self.screen(for:)) {
+            reconcileActiveHandoffIfNeeded(on: screen)
+        }
         reconcileHoverAfterGroupsChange(
             previousHoveredPID: hoveredPIDNow,
             previousHoveredBundleID: hoveredBundleNow,
@@ -1056,11 +1245,26 @@ final class DockController: ObservableObject {
         pendingHandoffBundleID = nil
         guard let bid,
               !showingLaunchSegment,
-              let slotRect = slotIconRect(forBundleID: bid, on: screen, position: position) else {
+              peekChipController.isPeekVisible(on: screen, position: position),
+              let slotRect = slotIconRect(forBundleID: bid, on: screen, position: position),
+              let currentPeekRect = peekChipController.currentPeekIconRect else {
             if peekChipController.isPeekVisible || peekChipController.currentPeekBundleID != nil {
                 peekChipController.hidePeek(animated: false)
             }
             handoffHiddenBundleID = nil
+            return
+        }
+        let maxAxisDelta = max(metrics.icon * 0.5, 28)
+        guard DockLayoutGeometry.shouldHandoffPeekIntoSlot(
+            peekIconRect: currentPeekRect,
+            slotIconRect: slotRect,
+            position: position,
+            maxAxisDelta: maxAxisDelta
+        ) else {
+            // 槽位在启动途中已显著迁移（例如应用刚激活抢占排头）：禁止探头跨格斜飞横穿 Dock，
+            // 改由原地极快淡出让位，条带内真槽位直接随条带顺滑入场 ✓
+            handoffHiddenBundleID = nil
+            peekChipController.dismissForRelocatedDockSlot()
             return
         }
         handoffHiddenBundleID = bid
@@ -1075,6 +1279,31 @@ final class DockController: ObservableObject {
                 self.handoffHiddenBundleID = nil
             }
         }
+    }
+
+    /// 0.20s 接力途中若真枚举落地微调了条带高度/位置，同步修正接力终点或立即收口，防止落空瞬移。
+    private func reconcileActiveHandoffIfNeeded(on screen: NSScreen) {
+        guard peekChipController.isHandingOff,
+              let bid = handoffHiddenBundleID else {
+            return
+        }
+        guard !showingLaunchSegment,
+              let newSlotRect = slotIconRect(forBundleID: bid, on: screen, position: position),
+              let currentPeekRect = peekChipController.currentPeekIconRect,
+              DockLayoutGeometry.shouldHandoffPeekIntoSlot(
+                  peekIconRect: currentPeekRect,
+                  slotIconRect: newSlotRect,
+                  position: position,
+                  maxAxisDelta: max(metrics.icon * 0.5, 28)
+              ) else {
+            peekChipController.cancelHandoff()
+            handoffHiddenBundleID = nil
+            return
+        }
+        peekChipController.retargetHandoff(
+            to: newSlotRect,
+            inStripHopAmplitude: metrics.icon * 0.18
+        )
     }
 
     private static func appDisplayName(forBundleID bundleID: String) -> String? {
@@ -1172,7 +1401,11 @@ final class DockController: ObservableObject {
         }
 
         onWillOpen?()
-        let handingOffBid: String? = peekChipController.isPeekVisible ? peekChipController.currentPeekBundleID : nil
+        cancelPendingPeekSlotResolve()
+        let nextPosition = Keys.currentDockPosition
+        let handingOffBid: String? = peekChipController.isPeekVisible(on: screen, position: nextPosition)
+            ? peekChipController.currentPeekBundleID
+            : nil
         pendingHandoffBundleID = handingOffBid
         handoffHiddenBundleID = nil
         peekChipController.hideBeacon(animated: false)
@@ -1232,10 +1465,12 @@ final class DockController: ObservableObject {
             let alive = filterAliveGroups(cached.groups)
             // 干净的缓存就算这次全员被洗掉（例如刚全部退出）也直出，别把用户押在枚举上 ✓
             if !alive.isEmpty || cached.isFresh {
-                let withLaunching = appendingLaunchingPlaceholders(to: alive)
-                groups = isAlwaysOnActive
-                    ? mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: displayID)
-                    : withLaunching
+                groups = orderedGroupsWithLaunching(
+                    base: alive,
+                    on: screen,
+                    displayID: displayID,
+                    commitAlwaysOnOrder: true
+                )
                 layoutAndShowStrip(on: screen)
                 performPeekHandoffIfNeeded(on: screen)
                 pollHover()
@@ -1301,10 +1536,12 @@ final class DockController: ObservableObject {
             }
             // ★★ 2026-11-27:兜底也是「上屏」的路径，一样要洗掉已退出的进程（通知还在队列里）✗
             let aliveFallback = self.filterAliveGroups(self.freshGroupsByDisplay[displayID]?.groups ?? [])
-            let withLaunching = self.appendingLaunchingPlaceholders(to: aliveFallback)
-            self.groups = self.isAlwaysOnActive
-                ? self.mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: displayID)
-                : withLaunching
+            self.groups = self.orderedGroupsWithLaunching(
+                base: aliveFallback,
+                on: currentScreen,
+                displayID: displayID,
+                commitAlwaysOnOrder: true
+            )
             self.layoutAndShowStrip(on: currentScreen)
             self.performPeekHandoffIfNeeded(on: currentScreen)
             self.pollHover()
@@ -1387,10 +1624,12 @@ final class DockController: ObservableObject {
         openFallbackWork = nil
 
         let cleaned = filterAliveGroups(ordered, prunedSince: startedAt)
-        let withLaunching = appendingLaunchingPlaceholders(to: cleaned)
-        let resolvedGroups = isAlwaysOnActive
-            ? mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: displayID)
-            : withLaunching
+        let resolvedGroups = orderedGroupsWithLaunching(
+            base: cleaned,
+            on: currentScreen,
+            displayID: displayID,
+            commitAlwaysOnOrder: true
+        )
 
         // a) 首屏还没上屏 ⇒ 直接按本轮枚举落名单（这是唯一允许「整块换」的时刻）✓
         guard hasRevealedInSession else {
@@ -1465,6 +1704,7 @@ final class DockController: ObservableObject {
 
         if !removedPIDs.isEmpty || addedAny {
             transitionVisibleStripGroups(to: updated, launchables: newLaunchables)
+            reconcileActiveHandoffIfNeeded(on: currentScreen)
             reconcileHoverAfterGroupsChange(
                 previousHoveredPID: hoveredPIDNow,
                 previousHoveredBundleID: hoveredBundleNow,
@@ -1474,6 +1714,7 @@ final class DockController: ObservableObject {
             groups = updated
             launchables = newLaunchables
             syncRunningSlotsImmediately()
+            reconcileActiveHandoffIfNeeded(on: currentScreen)
             reconcileHoverAfterGroupsChange(
                 previousHoveredPID: hoveredPIDNow,
                 previousHoveredBundleID: hoveredBundleNow,
@@ -1487,6 +1728,7 @@ final class DockController: ObservableObject {
             refreshRunningSlotGroups()
             if oldHasToggle != showsTailToggleButton {
                 layoutAndShowStrip(on: currentScreen)
+                reconcileActiveHandoffIfNeeded(on: currentScreen)
             }
         }
     }
@@ -1502,6 +1744,7 @@ final class DockController: ObservableObject {
             return
         }
         if isTraceEnabled { glog("[Dock] 收起: \(reason)") }
+        cancelPendingPeekSlotResolve()
         pendingHandoffBundleID = nil
         handoffHiddenBundleID = nil
         if peekChipController.isHandingOff {
@@ -1552,6 +1795,8 @@ final class DockController: ObservableObject {
         stripShrinkKeepAliveRect = nil
         currentTrayContentRect = nil
         expandedSideTrayContentRect = nil
+        currentEnvelopeContentRect = nil
+        envelopeCache = nil
         activeScreen = nil
         activeDisplayID = nil
 
@@ -1575,6 +1820,7 @@ final class DockController: ObservableObject {
             self.resetSegmentFlipImmediately()
             self.resetDiagonalGuard()
             self.trayContentSize = .zero
+            self.resetFluidEnvelopeState()
             self.groups = []
             // 渲染槽一并清空（否则退场后还提着一位幽灵槽的 group）
             self.syncRunningSlotsImmediately()

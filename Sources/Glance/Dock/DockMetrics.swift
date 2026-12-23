@@ -201,9 +201,25 @@ struct DockMetrics: Equatable, Sendable {
 
     /// 侧边程序坞单窗/多窗共用的芯片宽度（窄竖窗不缩成蚂蚁、宽窗封顶 204*trayScale，单/多窗视觉完全一致）。
     func sideChipWidth(forMaxCardWidth maxCardW: CGFloat) -> CGFloat {
-        let minSideChipW = 136 * trayScale
-        let maxSideChipW = 204 * trayScale
-        return min(max(maxCardW, minSideChipW), maxSideChipW)
+        DockTraySlideGeometry.sideChipWidth(forMaxCardWidth: maxCardW, trayScale: trayScale)
+    }
+
+    /// 底部 `.rail` 多窗托盘为「单窗 ↔ 多窗」形变预留的最小高度余量（容纳单窗底芯片高度，避免形变期竖向裁切）。
+    var bottomRailSoloHeadroomHeight: CGFloat {
+        trayPadTop + shotH + chipGap + chipH + trayPadBottom
+    }
+
+    /// 底部 `.rail` 多窗托盘在包络计算时的最宽/最高包容尺寸（覆盖组内任意窗口切换与单/多窗形变高度余量）。
+    func bottomRailEnvelopeContentSize(windows: [WindowRecord]) -> CGSize {
+        let sizes = windows.map { thumbSize(real: $0.bounds.size, aspect: $0.aspect) }
+        let maxSlotW = sizes.map(\.width).max() ?? cardMetrics.thumbMinW
+        let maxSlotH = sizes.map(\.height).max() ?? shotH
+        let railH = max(maxSlotH, chipRailStep)
+        let naturalHeight = trayPadTop + railH + trayPadBottom
+        return CGSize(
+            width: trayPadX * 2 + maxSlotW + thumbGap + chipRailWidth,
+            height: max(naturalHeight, bottomRailSoloHeadroomHeight)
+        )
     }
 
     func sideRailGeometry(

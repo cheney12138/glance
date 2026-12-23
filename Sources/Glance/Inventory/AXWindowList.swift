@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import GlanceCore
 
 /// `_AXUIElementGetWindow`(未公开符号):拿一个 AX 元素对应的窗口 id。
 /// 这是 AX 里最便宜的一次调用(不直接跨进程读属性,AppKit 内部就有答案),AltTab 也用它
@@ -25,6 +26,13 @@ private func _AXUIElementGetWindow(_ element: AXUIElement,
 /// 两道**安全阀**(比"多收一个浮条"重要得多):
 ///   1. AX 没话说(读不到 AXWindows)→ **不过滤**;
 ///   2. 按上面的规则会把该 App 的窗**全部**剔掉 → **不过滤**(自定义工具包的 App 就靠这条活下来)。
+///
+/// 2026-12-23 例外病例(Flutter 托盘应用 `YouTu` / `com.youtu.app`):
+/// 关掉最后一扇真窗后退回 `.accessory`,但残留一扇 `64×64 @(0,617)` 的纯空壳窗
+/// (`role=AXWindow`、`subrole=AXDialog`、`main=0`、`modal=0`、`title=""`、`hasCloseButton=false`)。
+/// 若仍无条件走安全阀 #2 放行,它会长期霸占切换器并显示黑卡 `(无标题)`。
+/// 现委托 `GlanceCore.AXWindowAdmissionPolicy.resolve(_:)` 判定:仅当被拒集合**全部**为纯空壳窗时
+/// 显式返回 `admitted = []`,其余情况仍严格保留安全阀 #2。
 enum AXWindowList {
     struct Admission: Sendable {
         let admitted: Set<CGWindowID>
@@ -59,6 +67,11 @@ enum AXWindowList {
         guard needAdmission || needMinimized else {
             return Inspection(admission: nil, minimizedWIDs: [])
         }
+        // 严禁在后台并发线程对 Glance 自身 PID 发起 AX IPC（2026-12-22 死锁病例）：
+        // 同进程 AX 会被 HIServices 短接在后台线程同步访问 AppKit/SwiftUI；自家层 0 窗口仅有设置/权限等真窗，跳过即可 ✓
+        guard pid != getpid() else {
+            return Inspection(admission: nil, minimizedWIDs: [])
+        }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, enumerationTimeout)
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -76,7 +89,7 @@ enum AXWindowList {
             return Inspection(admission: nil, minimizedWIDs: [])
         }
 
-        var admitted = Set<CGWindowID>()
+        var policyCandidates: [AXWindowAdmissionPolicy.Candidate] = []
         var rejected: [CGWindowID: String] = [:]
         var minimizedWIDs = Set<CGWindowID>()
 
@@ -95,6 +108,8 @@ enum AXWindowList {
             let standard = subrole == kAXStandardWindowSubrole
             var isMain = false
             var title: String?
+            var isModal: Bool?
+            var isFullscreen = false
             var dialogWithTitle = false
             if !standard {
                 isMain = (bool(window, kAXMainAttribute) ?? false)
@@ -104,6 +119,7 @@ enum AXWindowList {
                     if !t.isEmpty {
                         // ⚠️ 2026-09-17 收窄:模态对话框**不进面板**(保留非模态有标题 AXDialog,如 Ghostty)。
                         let modalValue = bool(window, kAXModalAttribute)
+                        isModal = modalValue
                         dialogWithTitle = !(modalValue ?? false)
                     }
                 }
@@ -111,23 +127,36 @@ enum AXWindowList {
             let kindOK = standard || isMain || dialogWithTitle
             // ⭐ 判据落在"**有没有关闭按钮**"上(2026-09-17,当日第三次才找对)。
             //   NSAlert 一类的确认框没有关闭按钮,真窗都有;仅在 kindOK 时查,未过类型门直接省掉这次 IPC ✓。
-            var hasCloseButton = false
-            if kindOK {
-                var closeRef: CFTypeRef?
-                hasCloseButton = AXUIElementCopyAttributeValue(window, kAXCloseButtonAttribute as CFString,
-                                                               &closeRef) == .success && closeRef != nil
-            }
-            if kindOK && hasCloseButton {
-                admitted.insert(wid)
+            let hasClose = kindOK ? hasCloseButton(window) : false
+            let resolvedTitle: String
+            if kindOK && hasClose {
+                resolvedTitle = title ?? ""
             } else {
-                let t = title ?? (string(window, kAXTitleAttribute) ?? "")
-                rejected[wid] = "subrole=\(subrole ?? "-") main=\(isMain) title=\"\(t)\""
+                resolvedTitle = title ?? (string(window, kAXTitleAttribute) ?? "")
+                // 仅对潜在纯空壳窗（非标准、非主窗、无标题、无关闭按钮）惰性补查 modal 与 AXFullScreen，
+                // 保证常规窗与有标题对话框零额外跨进程 IPC ✓。
+                if !standard && !isMain && resolvedTitle.isEmpty && !hasClose {
+                    if isModal == nil {
+                        isModal = bool(window, kAXModalAttribute)
+                    }
+                    isFullscreen = bool(window, "AXFullScreen") ?? false
+                }
+                rejected[wid] = "subrole=\(subrole ?? "-") main=\(isMain) title=\"\(resolvedTitle)\""
             }
+            policyCandidates.append(AXWindowAdmissionPolicy.Candidate(
+                wid: wid,
+                subrole: subrole,
+                isMain: isMain,
+                isModal: isModal ?? false,
+                isFullscreen: isFullscreen,
+                title: resolvedTitle,
+                hasCloseButton: hasClose
+            ))
         }
 
         let admission: Admission?
-        if needAdmission, !admitted.isEmpty, (rejected.isEmpty || admitted.count < windows.count) {
-            admission = Admission(admitted: admitted, rejected: rejected)
+        if needAdmission, let resolution = AXWindowAdmissionPolicy.resolve(policyCandidates) {
+            admission = Admission(admitted: resolution.admitted, rejected: rejected)
         } else {
             admission = nil
         }
@@ -162,7 +191,7 @@ enum AXWindowList {
     /// 一次性返回某进程在 AX 侧的窗口事实：真窗集合、全屏窗集合、空壳窗、已最小化窗、是否仍有非最小化真窗及是否处于全屏态。
     /// 若未授权或 `kAXWindowsAttribute` 查询失败/超时则返回 `nil`（调用方按保守语义处理）。
     static func windowPresence(ofPID pid: pid_t) -> WindowPresence? {
-        guard AXIsProcessTrusted() else { return nil }
+        guard pid != getpid(), AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, enumerationTimeout)
         var value: CFTypeRef?
@@ -195,12 +224,25 @@ enum AXWindowList {
             let subrole = string(window, kAXSubroleAttribute)
             let isMain = bool(window, kAXMainAttribute) ?? false
             let title = string(window, kAXTitleAttribute) ?? ""
-            if subrole == kAXUnknownSubrole && !isMain && title.isEmpty {
-                if hasWID { ghosts.insert(wid) }
-            } else {
-                hasRealNonMinimizedWindow = true
-                if hasWID { realWIDs.insert(wid) }
+            if subrole != kAXStandardWindowSubrole && !isMain && title.isEmpty {
+                let hasClose = hasCloseButton(window)
+                let isModal = hasClose ? false : (bool(window, kAXModalAttribute) ?? false)
+                let candidate = AXWindowAdmissionPolicy.Candidate(
+                    wid: wid,
+                    subrole: subrole,
+                    isMain: isMain,
+                    isModal: isModal,
+                    isFullscreen: false,
+                    title: title,
+                    hasCloseButton: hasClose
+                )
+                if AXWindowAdmissionPolicy.isPureGhostShell(candidate) {
+                    if hasWID { ghosts.insert(wid) }
+                    continue
+                }
             }
+            hasRealNonMinimizedWindow = true
+            if hasWID { realWIDs.insert(wid) }
         }
         return WindowPresence(
             realWIDs: realWIDs,
@@ -215,9 +257,9 @@ enum AXWindowList {
     /// 保守判定某进程是否已彻底“0 实窗”（专用于僵尸查看器自动退出，宁漏杀不误杀）：
     /// 1. 需要 AX 授权且 `kAXWindowsAttribute` 查询成功（失败/超时一律返回 false）；
     /// 2. 只要存在任一最小化窗、标准窗、弹窗/Sheet、主窗或有标题窗，即返回 false；
-    /// 3. 全 Space `CGWindowList` 若存在未归入已知无标题 `AXUnknown` 空壳的普通图层窗（≥50×50 且可见），亦返回 false。
+    /// 3. 全 Space `CGWindowList` 若存在未归入已知纯空壳窗（`AXWindowAdmissionPolicy.isPureGhostShell`）的普通图层窗（≥50×50 且可见），亦返回 false。
     static func hasZeroRealWindows(ofPID pid: pid_t) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
+        guard pid != getpid(), AXIsProcessTrusted() else { return false }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, enumerationTimeout)
         var value: CFTypeRef?
@@ -231,7 +273,23 @@ enum AXWindowList {
             let subrole = string(window, kAXSubroleAttribute)
             let isMain = bool(window, kAXMainAttribute) ?? false
             let title = string(window, kAXTitleAttribute) ?? ""
-            let isGhost = (subrole == kAXUnknownSubrole && !isMain && title.isEmpty)
+            let isGhost: Bool
+            if subrole != kAXStandardWindowSubrole && !isMain && title.isEmpty {
+                let hasClose = hasCloseButton(window)
+                let isModal = hasClose ? false : (bool(window, kAXModalAttribute) ?? false)
+                let isFullscreen = (hasClose || isModal) ? false : (bool(window, "AXFullScreen") ?? false)
+                isGhost = AXWindowAdmissionPolicy.isPureGhostShell(AXWindowAdmissionPolicy.Candidate(
+                    wid: 0,
+                    subrole: subrole,
+                    isMain: isMain,
+                    isModal: isModal,
+                    isFullscreen: isFullscreen,
+                    title: title,
+                    hasCloseButton: hasClose
+                ))
+            } else {
+                isGhost = false
+            }
             if !isGhost { return false }
             var wid: CGWindowID = 0
             if _AXUIElementGetWindow(window, &wid) == .success, wid != 0 {
@@ -253,6 +311,12 @@ enum AXWindowList {
             if !ghostWIDs.contains(wid) { return false }
         }
         return true
+    }
+
+    private static func hasCloseButton(_ element: AXUIElement) -> Bool {
+        var closeRef: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, kAXCloseButtonAttribute as CFString, &closeRef) == .success
+            && closeRef != nil
     }
 
     private static func string(_ element: AXUIElement, _ attribute: String) -> String? {

@@ -86,12 +86,15 @@ extension DockController {
             if !target.isMinimized {
                 WindowFocuser.prewarmAXElement(pid: target.pid, wid: target.wid)
             }
-            // 底部轨道槽宽随当前卡宽变化，需重算托盘宽度；侧边轨道尺寸在组内恒定，无需动窗框（芯片纹丝不动）
+            // 底部轨道槽宽随当前卡宽变化：在包络内只更新落点与交互命中区，零 `trayPanel.setFrame`；
+            // 侧边轨道尺寸在组内恒定，无需动布局（芯片纹丝不动）✓
             if WindowLayout.current == .rail,
                !position.isVertical,
                let appIdx = hoveredAppIndex,
                let screen = activeScreen {
-                updateTray(for: appIdx, on: screen)
+                if !updateBottomRailPlacementInEnvelope(for: appIdx, group: group, on: screen) {
+                    updateTray(for: appIdx, on: screen)
+                }
             } else {
                 syncLivePreview(for: group)
             }
@@ -559,77 +562,196 @@ extension DockController {
         }
     }
 
-    func updateTray(
-        for appIndex: Int,
-        on screen: NSScreen,
-        anchoredTopY: CGFloat? = nil,
-        syncLive: Bool = true
-    ) {
-        guard groups.indices.contains(appIndex),
-              let stripRect = currentStripContentRect else {
-            hideTray()
-            return
-        }
-        let group = groups[appIndex]
-        guard !group.windows.isEmpty else {
-            hideTray()
-            return
-        }
+    private struct TrayGroupLayout {
+        let metrics: DockMetrics
+        let availableSize: CGSize
+        let panelLayoutRect: CGRect
+        let activeContentRect: CGRect
+        let expandedSideRect: CGRect?
+        let targetContentSize: CGSize
+    }
 
-        buildTrayPanelIfNeeded()
-        applyPanelChrome()
-        let layout = WindowLayout.current
-        let itemCount = groups.count
+    func resetFluidEnvelopeState() {
+        isFluidEnvelopeActive = false
+        trayEnvelopeSize = .zero
+        trayTargetOriginInEnvelope = .zero
+        trayTargetContentSize = .zero
+        currentEnvelopeContentRect = nil
+        lastEnvelopePosition = nil
+        lastEnvelopeDisplayID = nil
+        envelopeCache = nil
+    }
+
+    private func makeEnvelopeCacheKey(
+        displayID: CGDirectDisplayID?,
+        screen: NSScreen,
+        stripRect: CGRect,
+        shadowPadPop: CGFloat
+    ) -> EnvelopeCacheKey {
+        EnvelopeCacheKey(
+            position: position,
+            displayID: displayID,
+            visibleFrame: screen.visibleFrame,
+            screenFrame: screen.frame,
+            stripRect: stripRect,
+            stripContentSize: stripContentSize,
+            isDockTrayCentered: Keys.isDockTrayCentered,
+            showsTailToggleButton: showsTailToggleButton,
+            preferredStripScale: DockMetrics.preferredStripScale,
+            preferredTrayScale: DockMetrics.preferredTrayScale,
+            iconClearance: UserDefaults.standard.object(forKey: Keys.panelIconClearance) as? Double,
+            shadowPadPop: shadowPadPop,
+            groups: groups.map { group in
+                EnvelopeGroupSignature(
+                    pid: group.pid,
+                    windows: group.windows.map { win in
+                        EnvelopeWindowSignature(
+                            wid: win.wid,
+                            width: Int(win.bounds.width.rounded()),
+                            height: Int(win.bounds.height.rounded())
+                        )
+                    }
+                )
+            }
+        )
+    }
+
+    private func applyFluidEnvelope(
+        _ envelope: DockTraySlideGeometry.EnvelopePlan,
+        activeLayout: TrayGroupLayout,
+        wasVisible: Bool,
+        wasFluidEnvelopeActive: Bool,
+        displayID: CGDirectDisplayID?
+    ) -> CGRect {
+        let placement = DockTraySlideGeometry.placement(
+            of: activeLayout.panelLayoutRect,
+            inside: envelope.envelopeContentRect
+        )
+        let shouldSnapSlide = !wasVisible
+            || !wasFluidEnvelopeActive
+            || lastEnvelopePosition != position
+            || lastEnvelopeDisplayID != displayID
+        if shouldSnapSlide {
+            traySlideEpoch &+= 1
+        }
+        lastEnvelopePosition = position
+        lastEnvelopeDisplayID = displayID
+        currentEnvelopeContentRect = envelope.envelopeContentRect
+        isFluidEnvelopeActive = true
+        trayEnvelopeSize = envelope.envelopeContentRect.size
+        trayTargetContentSize = activeLayout.targetContentSize
+        trayTargetOriginInEnvelope = placement.swiftUIOrigin
+        trayContentSize = activeLayout.targetContentSize
+        return envelope.envelopeWindowFrame
+    }
+
+    private func updateBottomRailPlacementInEnvelope(
+        for appIndex: Int,
+        group: AppGroup,
+        on screen: NSScreen
+    ) -> Bool {
+        guard isFluidEnvelopeActive,
+              let envelopeContentRect = currentEnvelopeContentRect,
+              let stripRect = currentStripContentRect,
+              trayPanel?.isVisible == true else {
+            return false
+        }
+        let avail = metrics.trayMaxAvailableSize(
+            visibleSize: screen.visibleFrame.size,
+            stripSize: stripContentSize,
+            position: position
+        )
+        trayAvailableSize = avail
+        let size = metrics.trayContentSize(
+            windows: group.windows,
+            layout: .rail,
+            position: position,
+            maxSize: avail,
+            selectedIndex: selectedWindowIndex,
+            sideStackExpanded: false
+        )
+        let anchor: CGFloat = Keys.isDockTrayCentered
+            ? stripRect.midX
+            : metrics.iconCenterAlongAxis(
+                at: appIndex,
+                itemCount: groups.count,
+                stripRect: stripRect,
+                position: position
+            )
+        let trayRect = DockLayoutGeometry.trayContentRect(
+            traySize: size,
+            stripRect: stripRect,
+            anchorCenterAlongAxis: anchor,
+            position: position,
+            screenFrame: screen.frame,
+            visibleFrame: screen.visibleFrame
+        )
+        let placement = DockTraySlideGeometry.placement(of: trayRect, inside: envelopeContentRect)
+        currentTrayContentRect = trayRect
+        trayContentSize = size
+        trayTargetContentSize = size
+        trayTargetOriginInEnvelope = placement.swiftUIOrigin
+        syncPanelMousePassthrough()
+        syncLivePreview(for: group)
+        return true
+    }
+
+    private func computeTrayGroupLayout(
+        for group: AppGroup,
+        at appIndex: Int,
+        itemCount: Int,
+        stripRect: CGRect,
+        screen: NSScreen,
+        layout: WindowLayout,
+        selectedIndex: Int,
+        sideStackExpanded: Bool,
+        anchoredTopY: CGFloat?,
+        forEnvelopeBounds: Bool
+    ) -> TrayGroupLayout {
         let isSideMultiRail = position.isVertical && layout == .rail && group.windows.count > 1
-        let updatedMetrics = DockMetrics.fitted(
+        let groupMetrics = DockMetrics.fitted(
             visibleSize: screen.visibleFrame.size,
             position: position,
             itemCount: itemCount,
             hasToggle: showsTailToggleButton,
             trayWindows: group.windows,
             layout: layout,
-            sideStackExpanded: isSideMultiRail ? true : isSideChipStackExpanded
+            sideStackExpanded: isSideMultiRail ? true : sideStackExpanded
         )
-        metrics = updatedMetrics
-
-        let avail = updatedMetrics.trayMaxAvailableSize(
+        let avail = groupMetrics.trayMaxAvailableSize(
             visibleSize: screen.visibleFrame.size,
             stripSize: stripContentSize,
             position: position
         )
-        trayAvailableSize = avail
-
         let anchor: CGFloat = Keys.isDockTrayCentered
             ? (position.isVertical ? stripRect.midY : stripRect.midX)
-            : updatedMetrics.iconCenterAlongAxis(
+            : groupMetrics.iconCenterAlongAxis(
                 at: appIndex,
                 itemCount: itemCount,
                 stripRect: stripRect,
                 position: position
             )
 
-        let panelLayoutRect: CGRect
         if isSideMultiRail {
             // 侧边多窗芯片叠卡：一次性按「展开态」尺寸预分配 `trayPanel` 与 `trayContentSize`（顶部对齐），
             // 收起态把 `currentTrayContentRect` 限制在上方收起区，使下方透明余量 100% 透传给底层 App；
             // 悬停展开时无需 `setFrame` 重建 IOSurface，也不再把底边图标的预览卡猛拽上移 ✓
-            let collapsedSize = updatedMetrics.trayContentSize(
+            let collapsedSize = groupMetrics.trayContentSize(
                 windows: group.windows,
                 layout: layout,
                 position: position,
                 maxSize: avail,
-                selectedIndex: selectedWindowIndex,
+                selectedIndex: selectedIndex,
                 sideStackExpanded: false
             )
-            let expandedSize = updatedMetrics.trayContentSize(
+            let expandedSize = groupMetrics.trayContentSize(
                 windows: group.windows,
                 layout: layout,
                 position: position,
                 maxSize: avail,
-                selectedIndex: selectedWindowIndex,
+                selectedIndex: selectedIndex,
                 sideStackExpanded: true
             )
-            trayContentSize = expandedSize
 
             var baseCollapsedRect = DockLayoutGeometry.trayContentRect(
                 traySize: collapsedSize,
@@ -640,12 +762,12 @@ extension DockController {
                 visibleFrame: screen.visibleFrame
             )
             let pad: CGFloat = 12
-            let collapsedGeom = updatedMetrics.sideRailGeometry(
+            let collapsedGeom = groupMetrics.sideRailGeometry(
                 windows: group.windows,
                 maxHeight: avail.height,
                 expanded: false
             )
-            let extraTailH = max(0, collapsedGeom.listHeight - updatedMetrics.chipH)
+            let extraTailH = max(0, collapsedGeom.listHeight - groupMetrics.chipH)
             if extraTailH > 0 {
                 let minColY = screen.visibleFrame.minY + pad
                 let maxColY = max(minColY, screen.visibleFrame.maxY - pad - collapsedSize.height)
@@ -668,58 +790,186 @@ extension DockController {
                 width: collapsedSize.width,
                 height: collapsedSize.height
             )
-            expandedSideTrayContentRect = expandedRect
-            currentTrayContentRect = isSideChipStackExpanded ? expandedRect : collapsedRect
-            panelLayoutRect = expandedRect
+            return TrayGroupLayout(
+                metrics: groupMetrics,
+                availableSize: avail,
+                panelLayoutRect: expandedRect,
+                activeContentRect: sideStackExpanded ? expandedRect : collapsedRect,
+                expandedSideRect: expandedRect,
+                targetContentSize: expandedSize
+            )
+        }
+
+        let size: CGSize
+        if forEnvelopeBounds, layout == .rail, !position.isVertical, group.windows.count > 1 {
+            size = groupMetrics.bottomRailEnvelopeContentSize(windows: group.windows)
         } else {
-            expandedSideTrayContentRect = nil
-            let size = updatedMetrics.trayContentSize(
+            size = groupMetrics.trayContentSize(
                 windows: group.windows,
                 layout: layout,
                 position: position,
                 maxSize: avail,
-                selectedIndex: selectedWindowIndex,
-                sideStackExpanded: isSideChipStackExpanded
+                selectedIndex: selectedIndex,
+                sideStackExpanded: sideStackExpanded
             )
-            trayContentSize = size
+        }
+        var trayRect = DockLayoutGeometry.trayContentRect(
+            traySize: size,
+            stripRect: stripRect,
+            anchorCenterAlongAxis: anchor,
+            position: position,
+            screenFrame: screen.frame,
+            visibleFrame: screen.visibleFrame
+        )
+        if let anchoredTopY {
+            let pad: CGFloat = 12
+            let minAllowedY = screen.visibleFrame.minY + pad
+            let maxAllowedY = max(minAllowedY, screen.visibleFrame.maxY - pad - size.height)
+            let desiredY = anchoredTopY - size.height
+            trayRect.origin.y = min(max(desiredY, minAllowedY), maxAllowedY)
+        }
+        return TrayGroupLayout(
+            metrics: groupMetrics,
+            availableSize: avail,
+            panelLayoutRect: trayRect,
+            activeContentRect: trayRect,
+            expandedSideRect: nil,
+            targetContentSize: size
+        )
+    }
 
-            var trayRect = DockLayoutGeometry.trayContentRect(
-                traySize: size,
-                stripRect: stripRect,
-                anchorCenterAlongAxis: anchor,
-                position: position,
-                screenFrame: screen.frame,
-                visibleFrame: screen.visibleFrame
-            )
-            if let anchoredTopY {
-                let pad: CGFloat = 12
-                let minAllowedY = screen.visibleFrame.minY + pad
-                let maxAllowedY = max(minAllowedY, screen.visibleFrame.maxY - pad - size.height)
-                let desiredY = anchoredTopY - size.height
-                trayRect.origin.y = min(max(desiredY, minAllowedY), maxAllowedY)
-            }
-            currentTrayContentRect = trayRect
-            panelLayoutRect = trayRect
+    func updateTray(
+        for appIndex: Int,
+        on screen: NSScreen,
+        anchoredTopY: CGFloat? = nil,
+        syncLive: Bool = true
+    ) {
+        guard groups.indices.contains(appIndex),
+              let stripRect = currentStripContentRect else {
+            hideTray()
+            return
+        }
+        let group = groups[appIndex]
+        guard !group.windows.isEmpty else {
+            hideTray()
+            return
         }
 
-        let windowFrame = panelLayoutRect.insetBy(
-            dx: -updatedMetrics.shadowPadPop,
-            dy: -updatedMetrics.shadowPadPop
+        let wasVisible = (trayPanel?.isVisible == true)
+            && (currentTrayContentRect != nil)
+            && !isExitingStrip
+        let wasFluidEnvelopeActive = isFluidEnvelopeActive
+
+        buildTrayPanelIfNeeded()
+        applyPanelChrome()
+        let layout = WindowLayout.current
+        let itemCount = groups.count
+        let activeLayout = computeTrayGroupLayout(
+            for: group,
+            at: appIndex,
+            itemCount: itemCount,
+            stripRect: stripRect,
+            screen: screen,
+            layout: layout,
+            selectedIndex: selectedWindowIndex,
+            sideStackExpanded: isSideChipStackExpanded,
+            anchoredTopY: anchoredTopY,
+            forEnvelopeBounds: false
         )
+        let updatedMetrics = activeLayout.metrics
+        metrics = updatedMetrics
+        trayAvailableSize = activeLayout.availableSize
+        expandedSideTrayContentRect = activeLayout.expandedSideRect
+        currentTrayContentRect = activeLayout.activeContentRect
+
+        let targetFrame: CGRect
+        if layout == .rail {
+            let currentDisplayID = activeDisplayID ?? Self.displayID(of: screen)
+            let cacheKey: EnvelopeCacheKey? = anchoredTopY == nil
+                ? makeEnvelopeCacheKey(
+                    displayID: currentDisplayID,
+                    screen: screen,
+                    stripRect: stripRect,
+                    shadowPadPop: updatedMetrics.shadowPadPop
+                )
+                : nil
+
+            if let cacheKey,
+               let cached = envelopeCache,
+               cached.key == cacheKey,
+               cached.plan.envelopeContentRect.insetBy(dx: -0.5, dy: -0.5).contains(activeLayout.panelLayoutRect) {
+                targetFrame = applyFluidEnvelope(
+                    cached.plan,
+                    activeLayout: activeLayout,
+                    wasVisible: wasVisible,
+                    wasFluidEnvelopeActive: wasFluidEnvelopeActive,
+                    displayID: currentDisplayID
+                )
+            } else {
+                var groupRects: [CGRect] = []
+                groupRects.reserveCapacity(groups.count)
+                for (idx, candidate) in groups.enumerated() where !candidate.windows.isEmpty {
+                    if idx == appIndex, !(!position.isVertical && candidate.windows.count > 1) {
+                        groupRects.append(activeLayout.panelLayoutRect)
+                    } else {
+                        let candidateLayout = computeTrayGroupLayout(
+                            for: candidate,
+                            at: idx,
+                            itemCount: itemCount,
+                            stripRect: stripRect,
+                            screen: screen,
+                            layout: .rail,
+                            selectedIndex: 0,
+                            sideStackExpanded: false,
+                            anchoredTopY: (idx == appIndex) ? anchoredTopY : nil,
+                            forEnvelopeBounds: true
+                        )
+                        groupRects.append(candidateLayout.panelLayoutRect)
+                    }
+                }
+
+                if let envelope = DockTraySlideGeometry.envelope(
+                    for: groupRects,
+                    shadowPad: updatedMetrics.shadowPadPop
+                ) {
+                    if let cacheKey {
+                        envelopeCache = EnvelopeCache(key: cacheKey, plan: envelope)
+                    } else {
+                        envelopeCache = nil
+                    }
+                    targetFrame = applyFluidEnvelope(
+                        envelope,
+                        activeLayout: activeLayout,
+                        wasVisible: wasVisible,
+                        wasFluidEnvelopeActive: wasFluidEnvelopeActive,
+                        displayID: currentDisplayID
+                    )
+                } else {
+                    resetFluidEnvelopeState()
+                    trayContentSize = activeLayout.targetContentSize
+                    targetFrame = activeLayout.panelLayoutRect
+                        .insetBy(dx: -updatedMetrics.shadowPadPop, dy: -updatedMetrics.shadowPadPop)
+                        .integral
+                }
+            }
+        } else {
+            resetFluidEnvelopeState()
+            trayContentSize = activeLayout.targetContentSize
+            targetFrame = activeLayout.panelLayoutRect
+                .insetBy(dx: -updatedMetrics.shadowPadPop, dy: -updatedMetrics.shadowPadPop)
+                .integral
+        }
+
         trayHostingView?.pad = updatedMetrics.shadowPadPop
-        let wasVisible = (trayPanel?.isVisible == true) && ((trayPanel?.alphaValue ?? 0) > 0.5)
-        stopTrayAnimation()
-        let targetFrame = windowFrame.integral
-        if let cur = trayPanel?.frame,
-           abs(cur.minX - targetFrame.minX) >= 0.5 || abs(cur.minY - targetFrame.minY) >= 0.5
-            || abs(cur.width - targetFrame.width) >= 0.5 || abs(cur.height - targetFrame.height) >= 0.5 {
+        if let cur = trayPanel?.frame, !Self.frameIsClose(cur, targetFrame) {
             trayPanel?.setFrame(targetFrame, display: false)
         }
         if !wasVisible {
+            stopTrayAnimation()
             trayPanel?.alphaValue = 0
             trayPanel?.orderFrontRegardless()
             animateTrayFadeIn(generation: openGeneration)
-        } else {
+        } else if trayAnimTimer == nil {
             trayPanel?.alphaValue = 1
         }
 
@@ -816,6 +1066,7 @@ extension DockController {
         currentTrayContentRect = nil
         expandedSideTrayContentRect = nil
         trayContentSize = .zero
+        resetFluidEnvelopeState()
         isSideChipStackExpanded = false
         syncPanelMousePassthrough()
         // 托盘不在了 ⇒ 斜向移入的宽限态一并作废（`toggleLaunchSegment` 也经由此处清理）

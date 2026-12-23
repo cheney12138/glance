@@ -15,6 +15,7 @@ final class GlanceAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
     }
+    var onReopen: (() -> Void)?
 
     private var didFinishLaunching = false
     private var didTrigger = false
@@ -22,6 +23,11 @@ final class GlanceAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         didFinishLaunching = true
         triggerIfNeeded()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        onReopen?()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -44,6 +50,7 @@ private final class LaunchGate {
     var statusBarController: StatusBarPopoverController?
     var wakeObservers: [NSObjectProtocol] = []
     var wakeVerifyWorkItem: DispatchWorkItem?
+    var reopenObserver: NSObjectProtocol?
 }
 
 // Glance 入口。T1 范围:菜单栏图标 + 设置占位 + 退出。
@@ -111,6 +118,9 @@ struct GlanceApp: App {
         let _ = {
             appDelegate.onDidFinishLaunching = {
                 performLaunchSetupIfNeeded()
+            }
+            appDelegate.onReopen = {
+                showSettings()
             }
         }()
 
@@ -278,6 +288,16 @@ struct GlanceApp: App {
             },
             onQuit: { NSApplication.shared.terminate(nil) }
         )
+
+        launchGate.reopenObserver = DistributedNotificationCenter.default().addObserver(
+            forName: .glanceReopenSettings,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                showSettings()
+            }
+        }
 
         // 恢复守卫 + 启动自愈要先装:上一次运行如果被 SIGKILL,原生 ⌘Tab 会一直死着
         // (见 NativeSwitcherHotkeys),这件事与权限是否齐备无关

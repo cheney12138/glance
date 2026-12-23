@@ -21,6 +21,17 @@ enum SingleInstanceGuard {
         guard let other = others.first else { return }
 
         let pid = other.processIdentifier
+        // 同路径再次打开时通知运行中实例弹出设置窗（隐藏菜单栏图标后的逃生通道）；
+        // 路径不同（例如 /Applications 与 DerivedData 并存）时不通知，避免误扰。
+        if let otherURL = other.bundleURL?.standardizedFileURL,
+           otherURL == Bundle.main.bundleURL.standardizedFileURL {
+            DistributedNotificationCenter.default().postNotificationName(
+                .glanceReopenSettings,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+        }
         // **路径必须打出来**(2026-09-15):装过 DMG 之后再从 Xcode ⌘R,新实例会静默退出 ——
         // 用户只看到「Run 了但没反应」。写明是 /Applications 那份还是 DerivedData 那份,
         // 一眼就知道该退谁(两份 bundle id 相同,所以互相视为同一个 App)。

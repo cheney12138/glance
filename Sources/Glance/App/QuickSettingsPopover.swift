@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Combine
+import QuartzCore
 import GlanceCore
 
 // MARK: - 状态栏图标 + 居中浮窗控制器
@@ -13,7 +14,8 @@ import GlanceCore
 /// 改由 `NSStatusItem` + 无边框 `NSPanel` 接管后：
 ///   1. 水平优先**正居中**在状态栏图标正下方，靠近右缘时自动向左收，永不向右溢出；
 ///   2. `mouseDown` 即开即关，状态栏按钮高亮态与 `Esc` / 窗外点击 / 失焦收口完全可控；
-///   3. macOS 26+ 原生 `NSGlassEffectView(.regular)`，macOS 14–25 自动回退 `.popover` 毛玻璃。
+///   3. macOS 26+ 采用与主环/程序坞同源的 `.glassEffect(.clear)` 折射基底 + 稳态磨砂层（`Equatable` 独立背景叶），
+///      避免 `.regular` 开窗后 200–350ms 自适应追染滞后；macOS 14–25 自动回退 `.popover` 毛玻璃。
 @MainActor
 final class StatusBarPopoverController: NSObject {
     private let statusItem: NSStatusItem
@@ -33,6 +35,14 @@ final class StatusBarPopoverController: NSObject {
     private var resignActiveObserver: NSObjectProtocol?
     private var cancellables: Set<AnyCancellable> = []
     private var lastClosedAt: TimeInterval = 0
+    private var isPopoverOpen = false
+    private var openGeneration: UInt64 = 0
+    private let revealGate = PopoverRevealGate()
+
+    /// 肉眼 0/255 不可见但非零的预显 alpha：让 WindowServer 立即合成 `.glassEffect(.clear)` 首帧，
+    /// 等 CA 提交并越过 1 个真实 VSync 后再显影，杜绝「控件先出、玻璃底色慢半拍追加」。
+    private static let preRevealAlpha: CGFloat = 0.0005
+    private static let microFadeDuration: Double = 0.035
 
     private let popoverWidth: CGFloat = 246
     private let cornerRadius: CGFloat = 16
@@ -60,7 +70,24 @@ final class StatusBarPopoverController: NSObject {
         super.init()
 
         configureStatusButton()
+        syncVisibility()
         bindPermissions()
+        bindVisibilityPreference()
+        schedulePrewarm()
+    }
+
+    private var shouldShowStatusItem: Bool {
+        Keys.showInMenuBar || !permissions.allGranted
+    }
+
+    func syncVisibility() {
+        let visible = shouldShowStatusItem
+        if statusItem.isVisible != visible {
+            statusItem.isVisible = visible
+        }
+        if !visible {
+            close()
+        }
     }
 
     private func configureStatusButton() {
@@ -78,9 +105,19 @@ final class StatusBarPopoverController: NSObject {
             .sink { [weak self] ax, sc in
                 guard let self else { return }
                 self.updateStatusIcon(allGranted: ax && sc)
-                if let panel = self.panel, panel.isVisible, let button = self.statusItem.button {
+                self.syncVisibility()
+                if self.isPopoverOpen, let panel = self.panel, let button = self.statusItem.button {
                     self.positionPanel(panel, relativeTo: button)
                 }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func bindVisibilityPreference() {
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.syncVisibility()
             }
             .store(in: &cancellables)
     }
@@ -99,8 +136,38 @@ final class StatusBarPopoverController: NSObject {
         button.toolTip = allGranted ? "Glance" : "Glance（需要授权）"
     }
 
+    /// 启动空闲后静默预热首帧：把品牌小标 16-bit 下采样、`NSHostingView` 首次排布与 `.glassEffect` 着色器编译
+    /// 提前在无感全透明帧付掉，首次点击状态栏图标即可 0 冷启动延迟弹出。
+    private func schedulePrewarm() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+            self?.prewarmIfNeeded()
+        }
+    }
+
+    private func prewarmIfNeeded() {
+        guard panel == nil, !isPopoverOpen else { return }
+        let scale = statusItem.button?.window?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? 2
+        QuickSettingsPopover.prewarmBrandLogo(scale: scale)
+
+        let panel = ensurePanel()
+        if let button = statusItem.button {
+            positionPanel(panel, relativeTo: button, display: false)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        panel.layoutIfNeeded()
+        panel.orderFrontRegardless()
+        panel.orderOut(nil)
+        panel.ignoresMouseEvents = false
+        CATransaction.commit()
+    }
+
     @objc private func handleStatusBarClick(_ sender: AnyObject?) {
-        if let panel, panel.isVisible {
+        if isPopoverOpen || (panel?.isVisible ?? false) {
             close()
             return
         }
@@ -113,37 +180,82 @@ final class StatusBarPopoverController: NSObject {
 
     func open() {
         guard let button = statusItem.button else { return }
-        let panel = ensurePanel()
-        positionPanel(panel, relativeTo: button)
+        openGeneration &+= 1
+        let gen = openGeneration
+        isPopoverOpen = true
+        revealGate.cancel()
 
-        let animate = !MotionPolicy.reduced
-        panel.alphaValue = animate ? 0.01 : 1
+        let panel = ensurePanel()
+        positionPanel(panel, relativeTo: button, display: false)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.ignoresMouseEvents = false
+        panel.alphaValue = Self.preRevealAlpha
+        CATransaction.commit()
+
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
         button.highlight(true)
         DispatchQueue.main.async { [weak self] in
-            if self?.panel?.isVisible == true {
-                self?.statusItem.button?.highlight(true)
-            }
+            guard let self, self.isPopoverOpen, self.openGeneration == gen else { return }
+            self.statusItem.button?.highlight(true)
         }
 
-        if animate {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.11
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.layoutIfNeeded()
+        CATransaction.commit()
+
+        installDismissMonitors(for: panel)
+
+        revealGate.schedule(on: panel.contentView, minCommitWait: 0.008, fallbackMs: 36) { [weak self, weak panel] in
+            guard let self, let panel, panel === self.panel,
+                  self.isPopoverOpen, self.openGeneration == gen else { return }
+            if MotionPolicy.reduced {
+                panel.alphaValue = 1
+            } else {
+                self.fadeIn(panel, generation: gen, duration: Self.microFadeDuration)
             }
         }
-        installDismissMonitors(for: panel)
+    }
+
+    private func fadeIn(_ panel: NSPanel, generation: UInt64, duration: Double) {
+        panel.alphaValue = max(Self.preRevealAlpha, panel.alphaValue)
+        let t0 = CACurrentMediaTime()
+        func step() {
+            guard isPopoverOpen, openGeneration == generation, panel === self.panel else { return }
+            let t = min(1, (CACurrentMediaTime() - t0) / max(duration, 0.008))
+            panel.alphaValue = max(Self.preRevealAlpha, CGFloat(1 - pow(1 - t, 3)))
+            if t < 1 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.008) { [weak self, weak panel] in
+                    guard let self, let panel, self.isPopoverOpen,
+                          self.openGeneration == generation, panel === self.panel else { return }
+                    step()
+                }
+            } else {
+                panel.alphaValue = 1
+            }
+        }
+        step()
     }
 
     func close() {
+        let wasOpen = isPopoverOpen || (panel?.isVisible ?? false)
+        openGeneration &+= 1
+        isPopoverOpen = false
+        revealGate.cancel()
         removeDismissMonitors()
         statusItem.button?.highlight(false)
-        guard let panel, panel.isVisible else { return }
+        guard let panel, wasOpen else { return }
         lastClosedAt = ProcessInfo.processInfo.systemUptime
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.alphaValue = 0
         panel.orderOut(nil)
+        CATransaction.commit()
+        CATransaction.flush()
     }
 
     private func ensurePanel() -> KeyablePopoverPanel {
@@ -194,7 +306,7 @@ final class StatusBarPopoverController: NSObject {
         return panel
     }
 
-    private func positionPanel(_ panel: NSPanel, relativeTo button: NSStatusBarButton) {
+    private func positionPanel(_ panel: NSPanel, relativeTo button: NSStatusBarButton, display: Bool = true) {
         guard let buttonWindow = button.window, let hostingView else { return }
         let buttonInWindow = button.convert(button.bounds, to: nil)
         let buttonOnScreen = buttonWindow.convertToScreen(buttonInWindow)
@@ -222,7 +334,7 @@ final class StatusBarPopoverController: NSObject {
             width: totalWidth,
             height: totalHeight
         )
-        panel.setFrame(panelFrame, display: true)
+        panel.setFrame(panelFrame, display: display)
         hostingView.frame = NSRect(origin: .zero, size: panelFrame.size)
     }
 
@@ -236,7 +348,7 @@ final class StatusBarPopoverController: NSObject {
         }
 
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
-            guard let self, let panel = self.panel, panel.isVisible else { return event }
+            guard let self, let panel = self.panel, self.isPopoverOpen else { return event }
             if event.type == .keyDown {
                 if event.keyCode == 53 { // Esc
                     self.close()
@@ -317,6 +429,93 @@ private final class PopoverHostingView<Content: View>: NSHostingView<Content> {
     }
 }
 
+/// 菜单栏浮窗首帧显影门（同 `PanelController.FirstFrameRevealGate` 三拍机制）：
+/// 等本轮 CA 事务提交并越过 1 个真实 VSync 边界后才显影，确保 `.glassEffect(.clear)` 折射与稳态磨砂层
+/// 已完整落进 WindowServer 合成器，绝不出现「内容先露、玻璃色慢半拍追染」。
+@MainActor
+private final class PopoverRevealGate: NSObject {
+    private var runLoopObserver: CFRunLoopObserver?
+    private var displayLink: CADisplayLink?
+    private var fallbackWork: DispatchWorkItem?
+    private var action: (@MainActor () -> Void)?
+    private var commitAt: CFTimeInterval = 0
+    private var minCommitWait: CFTimeInterval = 0.008
+
+    func schedule(on view: NSView?, minCommitWait: CFTimeInterval = 0.008, fallbackMs: Int = 36,
+                  _ block: @escaping @MainActor () -> Void) {
+        cancel()
+        self.minCommitWait = minCommitWait
+        action = block
+        let observer = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            false,
+            CFIndex.max
+        ) { [weak self] obs, _ in
+            if let obs { CFRunLoopRemoveObserver(CFRunLoopGetMain(), obs, .commonModes) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.runLoopObserver = nil
+                self.armAfterCommit(on: view, fallbackMs: fallbackMs)
+            }
+        }
+        if let observer {
+            runLoopObserver = observer
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self.armAfterCommit(on: view, fallbackMs: fallbackMs) }
+            }
+        }
+    }
+
+    private func armAfterCommit(on view: NSView?, fallbackMs: Int) {
+        commitAt = CACurrentMediaTime()
+        guard action != nil else { return }
+        guard let view, view.window != nil else {
+            armFallback(after: .milliseconds(16))
+            return
+        }
+        let link = view.displayLink(target: self, selector: #selector(handleTick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        armFallback(after: .milliseconds(fallbackMs))
+    }
+
+    private func armFallback(after delay: DispatchTimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.fire() }
+        }
+        fallbackWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    @objc private nonisolated func handleTick(_ link: CADisplayLink) {
+        MainActor.assumeIsolated {
+            guard CACurrentMediaTime() - commitAt >= minCommitWait else { return }
+            fire()
+        }
+    }
+
+    private func fire() {
+        guard let block = action else { return }
+        cancel()
+        block()
+    }
+
+    func cancel() {
+        if let runLoopObserver {
+            CFRunLoopRemoveObserver(CFRunLoopGetMain(), runLoopObserver, .commonModes)
+        }
+        runLoopObserver = nil
+        displayLink?.invalidate()
+        displayLink = nil
+        fallbackWork?.cancel()
+        fallbackWork = nil
+        action = nil
+    }
+}
+
 // MARK: - 快捷设置弹窗视图
 
 /// 菜单栏快捷设置弹窗（紧凑 Control Center 网格布局，宽 246pt）。
@@ -374,6 +573,12 @@ struct QuickSettingsPopover: View {
     /// （实测截图拉普拉斯均值 28.37，几乎等同单步双线性 27.83），考拉耳朵与眼镜出现刺眼白边和锯齿。
     /// 改在 16-bit `linearSRGB` 空间逐级折半预烘为 1:1 物理像素位图后，拉普拉斯均值降至 ~15.4，
     /// 静止态 1:1 像素对齐零二次重采样，hover 微缩放（1.07×）仅走温和双线性，边缘自然柔和。
+    @MainActor
+    static func prewarmBrandLogo(scale: CGFloat) {
+        let pixels = max(20, Int((Self.brandLogoSize * max(1, scale)).rounded()))
+        _ = downsampledBrandLogo(pixels: pixels)
+    }
+
     @MainActor
     private static func downsampledBrandLogo(pixels: Int) -> CGImage? {
         if let cached = brandLogoCache[pixels] { return cached }
@@ -457,7 +662,6 @@ struct QuickSettingsPopover: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let cardContent = VStack(spacing: 6) {
             brandHeader
 
@@ -528,21 +732,13 @@ struct QuickSettingsPopover: View {
         .frame(width: 246)
         .fixedSize(horizontal: false, vertical: true)
 
-        Group {
-            if #available(macOS 26.0, *) {
-                cardContent
-                    .glassEffect(.regular, in: shape)
-            } else {
-                cardContent
-                    .background(PopoverLegacyBackdrop(cornerRadius: cornerRadius))
-                    .clipShape(shape)
-                    .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+        cardContent
+            .background {
+                PopoverGlassBackdrop(cornerRadius: cornerRadius)
+                    .equatable()
             }
-        }
-        .shadow(color: PanelColors.ringGlassContactShadow, radius: 1.8, x: 0, y: 1)
-        .shadow(color: PanelColors.ringGlassLiftShadowCompact, radius: 10, x: 0, y: 4)
-        .padding(shadowInsets)
-        .focusEffectDisabled(!SettingsTheme.showsFocusRing)
+            .padding(shadowInsets)
+            .focusEffectDisabled(!SettingsTheme.showsFocusRing)
         .onAppear {
             if currentFps > 0 { lastNonZeroFps = currentFps }
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind ?? .builtIn
@@ -805,7 +1001,73 @@ struct QuickSettingsPopover: View {
 
 // MARK: - 子组件
 
-/// macOS 14–25 降级毛玻璃背景（macOS 26+ 走原生 `.glassEffect(.regular, in: shape)`）。
+/// 快捷浮窗静态液态玻璃背景叶（`Equatable`）：
+/// - **macOS 26+**：采用与主环/程序坞同源的 `.glassEffect(.clear, in: shape)` 提供瞬时光学边缘折射，
+///   叠一层走 `NSColor(name:)` 动态解析的稳态磨砂玻璃面 + 8pt 底弧内影 + 0.5pt 克制发丝边 + 双层外投影。
+///   病例（2026-12-22）：
+///   ① 旧版直接把 `.glassEffect(.regular, in: shape)` 与双层 `.shadow` 裹在整棵 `cardContent` 外，
+///      导致开窗后出现 ~200–350ms 追染延迟且 hover 重绘玻璃壳；改为 `.clear` + 稳态 `Equatable` 叶根治。
+///   ② 旧版叠加了主环用的 `ringGlassLip`（深色 `white 0.42` 1pt）与 `ringGlassBorder`（深色 `white 0.24` 0.75pt），
+///      与 `.glassEffect(.clear)` 原生顶沿高光三重叠加，深色背景下顶部出现一条刺眼白线；移除重复顶唇并将外发丝边
+///      收轻至 `0.5pt`（浅 `black 0.08` / 深 `white 0.08`），让四边折射均匀自然。
+/// - **macOS 14–25**：回退 `NSVisualEffectView(.popover)` 真实毛玻璃 + 细描边 + 双层外投影。
+private struct PopoverGlassBackdrop: View, Equatable {
+    let cornerRadius: CGFloat
+
+    private static let glassTop = dynamic(
+        NSColor(white: 1, alpha: 0.72),
+        NSColor(srgbRed: 32 / 255, green: 34 / 255, blue: 40 / 255, alpha: 0.72)
+    )
+    private static let glassBottom = dynamic(
+        NSColor(white: 1, alpha: 0.58),
+        NSColor(srgbRed: 20 / 255, green: 22 / 255, blue: 28 / 255, alpha: 0.64)
+    )
+    private static let glassBorder = dynamic(
+        NSColor.black.withAlphaComponent(0.08),
+        NSColor(white: 1, alpha: 0.08)
+    )
+
+    private static func dynamic(_ light: NSColor, _ dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+        })
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if #available(macOS 26.0, *) {
+            shape
+                .fill(LinearGradient(
+                    colors: [Self.glassTop, Self.glassBottom],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ))
+                .overlay(alignment: .bottom) {
+                    LinearGradient(
+                        colors: [.clear, PanelColors.ringGlassBellyShadow],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 8)
+                }
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Self.glassBorder, lineWidth: 0.5))
+                .allowsHitTesting(false)
+                .glassEffect(.clear, in: shape)
+                .shadow(color: PanelColors.ringGlassContactShadow, radius: 1.8, x: 0, y: 1)
+                .shadow(color: PanelColors.ringGlassLiftShadowCompact, radius: 10, x: 0, y: 4)
+        } else {
+            PopoverLegacyBackdrop(cornerRadius: cornerRadius)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+                .allowsHitTesting(false)
+                .shadow(color: PanelColors.ringGlassContactShadow, radius: 1.8, x: 0, y: 1)
+                .shadow(color: PanelColors.ringGlassLiftShadowCompact, radius: 10, x: 0, y: 4)
+        }
+    }
+}
+
+/// macOS 14–25 降级毛玻璃背景（macOS 26+ 走 `PopoverGlassBackdrop` 原生 `.glassEffect(.clear, in: shape)`）。
 private struct PopoverLegacyBackdrop: NSViewRepresentable {
     let cornerRadius: CGFloat
 

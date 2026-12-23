@@ -971,6 +971,668 @@ extension View {
     }
 }
 
+/// Hardware Render-Server `CALayer` fluid aperture card — renders inside a session-fixed canvas
+/// and drives `position`, `bounds`, `cornerRadius`, `shadowPath`, and proportional `resizeAspectFill`
+/// via one unified critically-damped `CASpringAnimation` around center anchor `(0.5, 0.5)`
+/// (`0.00ms/frame` Main Thread CPU after frame 0; zero SwiftUI `.offset` fight with `NSViewRepresentable`).
+struct FluidApertureCardView: NSViewRepresentable {
+    let canvasSize: CGSize
+    let targetRect: CGRect
+    var visualScale: CGFloat = 1.0
+    let cornerRadius: CGFloat
+    let shadowLevel: PanelElevation
+    let isHidden: Bool
+    let isMinimized: Bool
+    let isActive: Bool
+    let animateMorph: Bool
+    let snapEpoch: Int
+    let staticImage: CGImage?
+    let liveFrame: CGImage?
+    let fallbackIcon: NSImage?
+    let contentScale: CGFloat
+    var canvasAnchorTop: Bool = false
+
+    func makeNSView(context: Context) -> FluidApertureHostView {
+        let view = FluidApertureHostView()
+        view.update(
+            canvasSize: canvasSize,
+            targetRect: targetRect,
+            visualScale: visualScale,
+            cornerRadius: cornerRadius,
+            shadowLevel: shadowLevel,
+            isHidden: isHidden,
+            isMinimized: isMinimized,
+            isActive: isActive,
+            animateMorph: animateMorph,
+            snapEpoch: snapEpoch,
+            staticImage: staticImage,
+            liveFrame: liveFrame,
+            fallbackIcon: fallbackIcon,
+            contentScale: contentScale,
+            canvasAnchorTop: canvasAnchorTop
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: FluidApertureHostView, context: Context) {
+        nsView.update(
+            canvasSize: canvasSize,
+            targetRect: targetRect,
+            visualScale: visualScale,
+            cornerRadius: cornerRadius,
+            shadowLevel: shadowLevel,
+            isHidden: isHidden,
+            isMinimized: isMinimized,
+            isActive: isActive,
+            animateMorph: animateMorph,
+            snapEpoch: snapEpoch,
+            staticImage: staticImage,
+            liveFrame: liveFrame,
+            fallbackIcon: fallbackIcon,
+            contentScale: contentScale,
+            canvasAnchorTop: canvasAnchorTop
+        )
+    }
+}
+
+final class FluidApertureHostView: NSView {
+    private let rootLayer = CALayer()
+    private let shadowLayer = CALayer()
+    private let clipLayer = CALayer()
+    private let shotLayer = CALayer()
+    private let liveLayer = CALayer()
+    private let fallbackLayer = CALayer()
+
+    private var lastCanvasSize: CGSize = .zero
+    private var lastTargetPosition: CGPoint = .zero
+    private var lastTargetSize: CGSize = .zero
+    private var lastSnapEpoch: Int = -1
+    private var hasInitialized = false
+    private var lastStaticID: ObjectIdentifier? = nil
+    private var lastLiveID: ObjectIdentifier? = nil
+    private var lastFallbackID: ObjectIdentifier? = nil
+    private var lastDark: Bool? = nil
+    private var lastHidden = false
+    private var lastMinimized = false
+    private var lastActive = true
+    private var lastShadowLevel: PanelElevation? = nil
+    private var lastCornerRadius: CGFloat = -1
+    private var lastScale: CGFloat = 0
+    private var currentShadowLevel: PanelElevation = .thumbLift
+    private var currentHidden = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        rootLayer.masksToBounds = false
+        layer = rootLayer
+        wantsLayer = true
+        clipsToBounds = false
+
+        shadowLayer.masksToBounds = false
+        shadowLayer.backgroundColor = nil
+        shadowLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        shadowLayer.shadowColor = NSColor.black.cgColor
+
+        clipLayer.masksToBounds = true
+        clipLayer.cornerCurve = .continuous
+        clipLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+
+        shotLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        shotLayer.position = .zero
+        shotLayer.contentsGravity = .resizeAspectFill
+        shotLayer.magnificationFilter = .trilinear
+        shotLayer.minificationFilter = .trilinear
+
+        liveLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        liveLayer.position = .zero
+        liveLayer.contentsGravity = .resizeAspectFill
+        liveLayer.magnificationFilter = .linear
+        liveLayer.minificationFilter = .linear
+
+        fallbackLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        fallbackLayer.position = .zero
+        fallbackLayer.contentsGravity = .resizeAspect
+        fallbackLayer.opacity = 0.35
+
+        clipLayer.addSublayer(shotLayer)
+        clipLayer.addSublayer(liveLayer)
+        clipLayer.addSublayer(fallbackLayer)
+        rootLayer.addSublayer(shadowLayer)
+        rootLayer.addSublayer(clipLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        // `clipLayer`/`shadowLayer` 的 `position` 与 `bounds` 完全由 `update(...)` 在固定画布坐标系中管理，
+        // 这里绝不重置 `position`，避免 AppKit 布局打断 Render Server 正在推进的位移动画 ✓
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearanceAndShadow(force: true)
+    }
+
+    static func makeSpring(keyPath: String, from: Any, to: Any) -> CASpringAnimation {
+        let spec = PanelMotion.slideSpring
+        let omega = 2.0 * Double.pi / max(spec.response, 0.01)
+        let anim = CASpringAnimation(keyPath: keyPath)
+        anim.mass = 1.0
+        anim.stiffness = CGFloat(omega * omega)
+        anim.damping = CGFloat(2.0 * spec.dampingFraction * omega)
+        anim.initialVelocity = 0
+        anim.fromValue = from
+        anim.toValue = to
+        anim.duration = anim.settlingDuration
+        anim.fillMode = .backwards
+        return anim
+    }
+
+    private func applyAppearanceAndShadow(force: Bool = false) {
+        guard force
+            || lastDark == nil
+            || currentShadowLevel != lastShadowLevel
+            || currentHidden != lastHidden else {
+            return
+        }
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        lastDark = isDark
+        lastShadowLevel = currentShadowLevel
+        lastHidden = currentHidden
+
+        var bgCG = NSColor(white: isDark ? 0.17 : 0.93, alpha: 1).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            bgCG = NSColor(PanelColors.thumbBg).cgColor
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        clipLayer.backgroundColor = bgCG
+        if currentHidden {
+            shadowLayer.shadowOpacity = 0
+        } else {
+            let s = currentShadowLevel.shadow
+            shadowLayer.shadowColor = NSColor.black.cgColor
+            shadowLayer.shadowOpacity = Float(isDark ? s.dark : s.light)
+            shadowLayer.shadowRadius = s.radius
+            shadowLayer.shadowOffset = CGSize(width: 0, height: -s.y)
+        }
+        CATransaction.commit()
+    }
+
+    func update(
+        canvasSize: CGSize,
+        targetRect: CGRect,
+        visualScale: CGFloat,
+        cornerRadius: CGFloat,
+        shadowLevel: PanelElevation,
+        isHidden: Bool,
+        isMinimized: Bool,
+        isActive: Bool,
+        animateMorph: Bool,
+        snapEpoch: Int,
+        staticImage: CGImage?,
+        liveFrame: CGImage?,
+        fallbackIcon: NSImage?,
+        contentScale: CGFloat,
+        canvasAnchorTop: Bool = false
+    ) {
+        currentShadowLevel = shadowLevel
+        currentHidden = isHidden
+
+        if isHidden {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            rootLayer.removeAllAnimations()
+            shadowLayer.removeAllAnimations()
+            clipLayer.removeAllAnimations()
+            shotLayer.removeAllAnimations()
+            liveLayer.removeAllAnimations()
+            rootLayer.opacity = 0
+            shadowLayer.shadowOpacity = 0
+            shotLayer.contents = nil
+            liveLayer.contents = nil
+            fallbackLayer.contents = nil
+            shotLayer.isHidden = true
+            liveLayer.isHidden = true
+            fallbackLayer.isHidden = true
+            CATransaction.commit()
+            lastStaticID = nil
+            lastLiveID = nil
+            lastFallbackID = nil
+            lastHidden = true
+            hasInitialized = false
+            return
+        }
+
+        let wasHidden = lastHidden
+        let scale = contentScale > 0
+            ? contentScale
+            : (window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        let scaleChanged = abs(scale - lastScale) > 0.01
+        if scaleChanged {
+            lastScale = scale
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            rootLayer.contentsScale = scale
+            shadowLayer.contentsScale = scale
+            clipLayer.contentsScale = scale
+            shotLayer.contentsScale = scale
+            liveLayer.contentsScale = scale
+            fallbackLayer.contentsScale = scale
+            CATransaction.commit()
+        }
+
+        applyAppearanceAndShadow(force: wasHidden)
+
+        let vScale = max(visualScale, 0.1)
+        let w = max(targetRect.width * vScale, 1)
+        let h = max(targetRect.height * vScale, 1)
+        let canvasH = max(canvasSize.height, 1)
+        let swiftUICenterY = targetRect.maxY - h / 2
+        let targetPosition = CGPoint(x: targetRect.midX, y: canvasH - swiftUICenterY)
+
+        let staticID = staticImage.map { ObjectIdentifier($0) }
+        let liveID = liveFrame.map { ObjectIdentifier($0) }
+        let hasAnyImage = (staticImage != nil || liveFrame != nil)
+        let fallbackID = hasAnyImage ? nil : fallbackIcon.map { ObjectIdentifier($0) }
+        let iconSide = min(w, h) * 0.35
+        let fallbackBounds = CGRect(origin: .zero, size: CGSize(width: iconSide, height: iconSide))
+        let contentOpacity: Float = isMinimized ? 0.85 : (isActive ? 1.0 : 0.86)
+        let sizeChanged = abs(w - lastTargetSize.width) > 0.5 || abs(h - lastTargetSize.height) > 0.5
+        let posChanged = abs(targetPosition.x - lastTargetPosition.x) > 0.5 || abs(targetPosition.y - lastTargetPosition.y) > 0.5
+
+        if staticID != lastStaticID
+            || liveID != lastLiveID
+            || fallbackID != lastFallbackID
+            || isMinimized != lastMinimized
+            || isActive != lastActive
+            || wasHidden
+            || (!hasAnyImage && (sizeChanged || scaleChanged)) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if wasHidden || rootLayer.opacity < 1 {
+                rootLayer.opacity = 1
+            }
+            if staticID != lastStaticID {
+                shotLayer.contents = staticImage
+                lastStaticID = staticID
+            }
+            if liveID != lastLiveID {
+                liveLayer.contents = liveFrame
+                lastLiveID = liveID
+            }
+            if hasAnyImage {
+                fallbackLayer.isHidden = true
+                if fallbackLayer.contents != nil {
+                    fallbackLayer.contents = nil
+                }
+                lastFallbackID = nil
+                // 与 WindowThumb / DockThumbCard 保持严格互斥：实时帧就位后立刻隐藏静帧底图，
+                // 避免半透明窗口或圆角抗锯齿边透出陈旧静帧并减半合成器过绘 ✓
+                shotLayer.isHidden = (liveFrame != nil || staticImage == nil)
+                liveLayer.isHidden = (liveFrame == nil)
+                shotLayer.opacity = contentOpacity
+                liveLayer.opacity = contentOpacity
+            } else {
+                shotLayer.isHidden = true
+                liveLayer.isHidden = true
+                fallbackLayer.isHidden = (fallbackIcon == nil)
+                if fallbackID != lastFallbackID || scaleChanged {
+                    fallbackLayer.contents = fallbackIcon?.layerContents(forContentsScale: scale)
+                    lastFallbackID = fallbackID
+                }
+                fallbackLayer.bounds = fallbackBounds
+                fallbackLayer.opacity = 0.35 * contentOpacity
+            }
+            CATransaction.commit()
+            lastMinimized = isMinimized
+            lastActive = isActive
+        }
+
+        let targetBounds = CGRect(x: -w / 2, y: -h / 2, width: w, height: h)
+        let r = max(0, min(cornerRadius * vScale, min(w, h) / 2))
+        let targetImgBounds = CGRect(origin: .zero, size: CGSize(width: w + 6, height: h + 6))
+
+        let shouldSnap = !hasInitialized || snapEpoch != lastSnapEpoch || !animateMorph || MotionPolicy.reduced
+        let radiusChanged = abs(r - lastCornerRadius) > 0.5
+
+        if shouldSnap {
+            if !hasInitialized || snapEpoch != lastSnapEpoch || posChanged || sizeChanged || radiusChanged || wasHidden {
+                let targetPath = CGPath(roundedRect: targetBounds, cornerWidth: r, cornerHeight: r, transform: nil)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                clipLayer.removeAnimation(forKey: "aperturePosition")
+                clipLayer.removeAnimation(forKey: "apertureBounds")
+                clipLayer.removeAnimation(forKey: "apertureRadius")
+                shadowLayer.removeAnimation(forKey: "aperturePosition")
+                shadowLayer.removeAnimation(forKey: "apertureBounds")
+                shadowLayer.removeAnimation(forKey: "aperturePath")
+                shotLayer.removeAnimation(forKey: "imgBounds")
+                liveLayer.removeAnimation(forKey: "imgBounds")
+
+                clipLayer.position = targetPosition
+                clipLayer.bounds = targetBounds
+                clipLayer.cornerRadius = r
+                shadowLayer.position = targetPosition
+                shadowLayer.bounds = targetBounds
+                shadowLayer.shadowPath = targetPath
+                shotLayer.bounds = targetImgBounds
+                liveLayer.bounds = targetImgBounds
+                CATransaction.commit()
+            }
+        } else if posChanged || sizeChanged || radiusChanged {
+            let targetPath = CGPath(roundedRect: targetBounds, cornerWidth: r, cornerHeight: r, transform: nil)
+            var fromPos = clipLayer.presentation()?.position ?? clipLayer.position
+            if abs(canvasSize.width - lastCanvasSize.width) > 0.5, lastCanvasSize.width > 0 {
+                fromPos.x += (canvasSize.width - lastCanvasSize.width) / 2
+            }
+            if canvasAnchorTop, abs(canvasSize.height - lastCanvasSize.height) > 0.5, lastCanvasSize.height > 0 {
+                fromPos.y += (canvasSize.height - lastCanvasSize.height)
+            }
+            let fromBounds = clipLayer.presentation()?.bounds ?? clipLayer.bounds
+            let fromPath = shadowLayer.presentation()?.shadowPath ?? shadowLayer.shadowPath ?? targetPath
+            let fromR = clipLayer.presentation()?.cornerRadius ?? clipLayer.cornerRadius
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            clipLayer.position = targetPosition
+            clipLayer.bounds = targetBounds
+            clipLayer.cornerRadius = r
+            shadowLayer.position = targetPosition
+            shadowLayer.bounds = targetBounds
+            shadowLayer.shadowPath = targetPath
+            shotLayer.bounds = targetImgBounds
+            liveLayer.bounds = targetImgBounds
+            CATransaction.commit()
+
+            if hypot(fromPos.x - targetPosition.x, fromPos.y - targetPosition.y) > 0.1 {
+                clipLayer.add(
+                    Self.makeSpring(keyPath: "position", from: NSValue(point: fromPos), to: NSValue(point: targetPosition)),
+                    forKey: "aperturePosition"
+                )
+                shadowLayer.add(
+                    Self.makeSpring(keyPath: "position", from: NSValue(point: fromPos), to: NSValue(point: targetPosition)),
+                    forKey: "aperturePosition"
+                )
+            }
+            if abs(fromBounds.width - w) > 0.1 || abs(fromBounds.height - h) > 0.1 {
+                clipLayer.add(
+                    Self.makeSpring(keyPath: "bounds", from: NSValue(rect: fromBounds), to: NSValue(rect: targetBounds)),
+                    forKey: "apertureBounds"
+                )
+                shadowLayer.add(
+                    Self.makeSpring(keyPath: "bounds", from: NSValue(rect: fromBounds), to: NSValue(rect: targetBounds)),
+                    forKey: "apertureBounds"
+                )
+                shadowLayer.add(
+                    Self.makeSpring(keyPath: "shadowPath", from: fromPath, to: targetPath),
+                    forKey: "aperturePath"
+                )
+
+                let fromImgW = max(fromBounds.width, targetBounds.width) + 6
+                let fromImgH = max(fromBounds.height, targetBounds.height) + 6
+                if fromImgW > targetImgBounds.width + 0.5 || fromImgH > targetImgBounds.height + 0.5 {
+                    let fromImgBounds = CGRect(origin: .zero, size: CGSize(width: fromImgW, height: fromImgH))
+                    shotLayer.add(
+                        Self.makeSpring(keyPath: "bounds", from: NSValue(rect: fromImgBounds), to: NSValue(rect: targetImgBounds)),
+                        forKey: "imgBounds"
+                    )
+                    liveLayer.add(
+                        Self.makeSpring(keyPath: "bounds", from: NSValue(rect: fromImgBounds), to: NSValue(rect: targetImgBounds)),
+                        forKey: "imgBounds"
+                    )
+                } else {
+                    shotLayer.removeAnimation(forKey: "imgBounds")
+                    liveLayer.removeAnimation(forKey: "imgBounds")
+                }
+            }
+            if abs(fromR - r) > 0.1 {
+                clipLayer.add(
+                    Self.makeSpring(keyPath: "cornerRadius", from: fromR, to: r),
+                    forKey: "apertureRadius"
+                )
+            }
+        }
+
+        hasInitialized = true
+        lastCanvasSize = canvasSize
+        lastTargetPosition = targetPosition
+        lastTargetSize = CGSize(width: w, height: h)
+        lastSnapEpoch = snapEpoch
+        lastCornerRadius = r
+    }
+}
+
+/// Hardware Render-Server `CALayer` slide host for SwiftUI chips / rails inside a fixed canvas.
+/// Isolates inner SwiftUI updates (`rootView` swaps with zero animation so `Text` never detaches
+/// into floating crossfade ghosts) while driving translation, opacity, and horizontal scale with
+/// the exact same `FluidApertureHostView.makeSpring` `CASpringAnimation` as the preview card.
+struct FluidSlideHost<Content: View>: NSViewRepresentable {
+    let canvasSize: CGSize
+    let targetRect: CGRect
+    var targetOpacity: Double = 1.0
+    var targetScaleX: CGFloat = 1.0
+    var isInteractive: Bool = true
+    let animate: Bool
+    let snapEpoch: Int
+    var canvasAnchorTop: Bool = false
+    @ViewBuilder let content: () -> Content
+
+    func makeNSView(context: Context) -> FluidSlideHostView<Content> {
+        let view = FluidSlideHostView(content: content())
+        view.update(
+            canvasSize: canvasSize,
+            targetRect: targetRect,
+            targetOpacity: targetOpacity,
+            targetScaleX: targetScaleX,
+            isInteractive: isInteractive,
+            animate: animate,
+            snapEpoch: snapEpoch,
+            canvasAnchorTop: canvasAnchorTop,
+            content: content()
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: FluidSlideHostView<Content>, context: Context) {
+        nsView.update(
+            canvasSize: canvasSize,
+            targetRect: targetRect,
+            targetOpacity: targetOpacity,
+            targetScaleX: targetScaleX,
+            isInteractive: isInteractive,
+            animate: animate,
+            snapEpoch: snapEpoch,
+            canvasAnchorTop: canvasAnchorTop,
+            content: content()
+        )
+    }
+}
+
+final class FluidSlideHostView<Content: View>: NSView {
+    private static var shadowPad: CGFloat { 12 }
+
+    private struct PaddedRoot: View {
+        let content: Content
+        let size: CGSize
+        let pad: CGFloat
+
+        var body: some View {
+            content
+                .frame(width: size.width, height: size.height, alignment: .top)
+                .padding(pad)
+        }
+    }
+
+    private let hostingView: NSHostingView<PaddedRoot>
+    private var hasInitialized = false
+    private var lastSnapEpoch = -1
+    private var lastCanvasSize: CGSize = .zero
+    private var lastPaddedOrigin: CGPoint = .zero
+    private var lastPaddedSize: CGSize = .zero
+    private var lastHitRect: CGRect = .zero
+    private var lastOpacity: Float = 1
+    private var lastScaleX: CGFloat = 1
+    private var isInteractive = true
+
+    init(content: Content) {
+        self.hostingView = NSHostingView(
+            rootView: PaddedRoot(content: content, size: CGSize(width: 1, height: 1), pad: Self.shadowPad)
+        )
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        clipsToBounds = false
+
+        hostingView.wantsLayer = true
+        hostingView.clipsToBounds = false
+        hostingView.layer?.masksToBounds = false
+        hostingView.sizingOptions = []
+        addSubview(hostingView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard isInteractive, lastOpacity > 0.01 else { return nil }
+        let local = convert(point, from: superview)
+        guard lastHitRect.contains(local) else { return nil }
+        return super.hitTest(point)
+    }
+
+    func update(
+        canvasSize: CGSize,
+        targetRect: CGRect,
+        targetOpacity: Double,
+        targetScaleX: CGFloat,
+        isInteractive: Bool,
+        animate: Bool,
+        snapEpoch: Int,
+        canvasAnchorTop: Bool,
+        content: Content
+    ) {
+        self.isInteractive = isInteractive
+        let pad = Self.shadowPad
+        let canvasH = max(canvasSize.height, 1)
+        let w = max(targetRect.width, 1)
+        let h = max(targetRect.height, 1)
+        let hitRect = CGRect(x: targetRect.minX, y: canvasH - targetRect.maxY, width: w, height: h)
+        let paddedFrame = hitRect.insetBy(dx: -pad, dy: -pad)
+        let paddedOrigin = paddedFrame.origin
+        let paddedSize = paddedFrame.size
+        let clampedOpacity = Float(min(max(targetOpacity, 0), 1))
+        let clampedScaleX = max(targetScaleX, 0.01)
+
+        // 子 `NSHostingView` 拥有独立空事务：`Text` 文案替换严格在胶囊内部原地完成，不拆分悬空残影 ✓
+        hostingView.rootView = PaddedRoot(content: content, size: CGSize(width: w, height: h), pad: pad)
+        lastHitRect = hitRect
+
+        guard let hostingLayer = hostingView.layer else {
+            hostingView.frame = paddedFrame
+            return
+        }
+
+        let shouldSnap = !hasInitialized || snapEpoch != lastSnapEpoch || !animate || MotionPolicy.reduced
+        let geomChanged = abs(paddedOrigin.x - lastPaddedOrigin.x) > 0.5
+            || abs(paddedOrigin.y - lastPaddedOrigin.y) > 0.5
+            || abs(paddedSize.width - lastPaddedSize.width) > 0.5
+            || abs(paddedSize.height - lastPaddedSize.height) > 0.5
+        let opacityChanged = abs(clampedOpacity - lastOpacity) > 0.005
+        let scaleChanged = abs(clampedScaleX - lastScaleX) > 0.005
+        let targetTransform = abs(clampedScaleX - 1) < 0.001
+            ? CATransform3DIdentity
+            : CATransform3DMakeScale(clampedScaleX, 1, 1)
+
+        if shouldSnap {
+            if !hasInitialized || snapEpoch != lastSnapEpoch || geomChanged || opacityChanged || scaleChanged {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                hostingLayer.removeAnimation(forKey: "slideTx")
+                hostingLayer.removeAnimation(forKey: "slideTy")
+                hostingLayer.removeAnimation(forKey: "slideOpacity")
+                hostingLayer.removeAnimation(forKey: "slideScaleX")
+                hostingView.frame = paddedFrame
+                hostingLayer.opacity = clampedOpacity
+                hostingLayer.transform = targetTransform
+                CATransaction.commit()
+            }
+        } else if geomChanged || opacityChanged || scaleChanged {
+            let pres = hostingLayer.presentation()
+            let curTx = (pres?.value(forKeyPath: "transform.translation.x") as? CGFloat) ?? 0
+            let curTy = (pres?.value(forKeyPath: "transform.translation.y") as? CGFloat) ?? 0
+            let curOpacity = pres?.opacity ?? hostingLayer.opacity
+            let curScaleX = (pres?.value(forKeyPath: "transform.scale.x") as? CGFloat) ?? lastScaleX
+
+            var oldCenterX = lastPaddedOrigin.x + curTx + lastPaddedSize.width / 2
+            var oldTopY = lastPaddedOrigin.y + curTy + lastPaddedSize.height
+            if abs(canvasSize.width - lastCanvasSize.width) > 0.5, lastCanvasSize.width > 0 {
+                oldCenterX += (canvasSize.width - lastCanvasSize.width) / 2
+            }
+            if canvasAnchorTop, abs(canvasSize.height - lastCanvasSize.height) > 0.5, lastCanvasSize.height > 0 {
+                oldTopY += (canvasSize.height - lastCanvasSize.height)
+            }
+            let newCenterX = paddedOrigin.x + paddedSize.width / 2
+            let newTopY = paddedOrigin.y + paddedSize.height
+            let startTx = oldCenterX - newCenterX
+            let startTy = oldTopY - newTopY
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            hostingView.frame = paddedFrame
+            hostingLayer.opacity = clampedOpacity
+            hostingLayer.transform = targetTransform
+            CATransaction.commit()
+
+            if abs(startTx) > 0.1 {
+                hostingLayer.add(
+                    FluidApertureHostView.makeSpring(keyPath: "transform.translation.x", from: startTx, to: CGFloat(0)),
+                    forKey: "slideTx"
+                )
+            }
+            if abs(startTy) > 0.1 {
+                hostingLayer.add(
+                    FluidApertureHostView.makeSpring(keyPath: "transform.translation.y", from: startTy, to: CGFloat(0)),
+                    forKey: "slideTy"
+                )
+            }
+            if abs(curOpacity - clampedOpacity) > 0.005 {
+                hostingLayer.add(
+                    FluidApertureHostView.makeSpring(keyPath: "opacity", from: curOpacity, to: clampedOpacity),
+                    forKey: "slideOpacity"
+                )
+            }
+            if abs(curScaleX - clampedScaleX) > 0.005 {
+                hostingLayer.add(
+                    FluidApertureHostView.makeSpring(keyPath: "transform.scale.x", from: curScaleX, to: clampedScaleX),
+                    forKey: "slideScaleX"
+                )
+            }
+        }
+
+        hasInitialized = true
+        lastSnapEpoch = snapEpoch
+        lastCanvasSize = canvasSize
+        lastPaddedOrigin = paddedOrigin
+        lastPaddedSize = paddedSize
+        lastOpacity = clampedOpacity
+        lastScaleX = clampedScaleX
+    }
+}
+
 private final class CardOpticalCoordinator: ObservableObject {
     var policy = CardOpticalSwapPolicy()
     var lastSessionToken: Int? = nil
@@ -1188,11 +1850,11 @@ private struct CardOpticalSwapModifier: ViewModifier {
                 .timingCurve(0.25, 0.46, 0.45, 0.94, duration: inDur),
                 reduced: CardOpticalSwapPolicy.reducedDuration
             )
+            inOpacity = 1
             inScaleAnim = MotionPolicy.animation(
                 .timingCurve(0.22, 0.61, 0.36, 1.0, duration: inDur),
                 reduced: CardOpticalSwapPolicy.reducedDuration
             )
-            inOpacity = 1
             inScale = 1
         }
     }
@@ -1244,7 +1906,6 @@ private final class CardOpticalGhostHostView: NSView {
 
     override func layout() {
         super.layout()
-        layer?.masksToBounds = false
         guard bounds.width > 1, bounds.height > 1 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1276,7 +1937,6 @@ private final class CardOpticalGhostHostView: NSView {
         guard box.width > 1, box.height > 1 else { return }
         if !wantsLayer { wantsLayer = true }
         guard let root = layer else { return }
-        root.masksToBounds = false
 
         if let oldStaged = stagedGhost {
             Self.removeGhostLayer(oldStaged.layer)
@@ -1287,18 +1947,23 @@ private final class CardOpticalGhostHostView: NSView {
             Self.removeGhostLayer(oldest.layer)
         }
 
+        let container = CALayer()
+        container.bounds = CGRect(origin: .zero, size: box)
+        container.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        let refSize = (bounds.width > 1 && bounds.height > 1) ? bounds.size : hostBox
+        let cx = refSize.width / 2
+        let cy = (anchor == .bottom) ? (box.height / 2) : (refSize.height / 2)
+        container.position = CGPoint(x: cx, y: cy)
+        container.opacity = Float(startOpacity)
+
+        let scaleFactor = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        container.contentsScale = scaleFactor
+
         let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         var bgCG = NSColor(white: isDark ? 0.17 : 0.93, alpha: 1).cgColor
         effectiveAppearance.performAsCurrentDrawingAppearance {
             bgCG = NSColor(PanelColors.thumbBg).cgColor
         }
-
-        let container = CALayer()
-        container.bounds = CGRect(origin: .zero, size: box)
-        container.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-        let cx = hostBox.width / 2
-        let cy = (anchor == .bottom) ? (box.height / 2) : (hostBox.height / 2)
-        container.position = CGPoint(x: cx, y: cy)
 
         let s = shadowLevel.shadow
         container.shadowColor = NSColor.black.cgColor
@@ -1311,11 +1976,7 @@ private final class CardOpticalGhostHostView: NSView {
             cornerHeight: cornerRadius,
             transform: nil
         )
-        container.opacity = Float(startOpacity)
         container.transform = CATransform3DMakeScale(startScale, startScale, 1)
-
-        let scaleFactor = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-        container.contentsScale = scaleFactor
 
         let clipLayer = CALayer()
         clipLayer.frame = container.bounds

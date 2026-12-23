@@ -507,7 +507,16 @@ struct SettingsTabRail: View {
             }
             .padding(.leading, SettingsMetrics.sidebarInset + SettingsMetrics.sidebarRowPadX)
             .padding(.trailing, SettingsMetrics.sidebarInset)
-            .padding(.bottom, SettingsMetrics.tabsBottom + 4)
+            .padding(.bottom, 10)
+
+            Rectangle()
+                .fill(SettingsTheme.hairline)
+                .frame(height: SettingsMetrics.hairline)
+                .padding(.horizontal, SettingsMetrics.sidebarInset)
+                .padding(.bottom, 10)
+
+            SidebarLinksFooter()
+                .padding(.horizontal, SettingsMetrics.sidebarInset)
         }
         .onChange(of: page) { _, _ in
             // 换页的子菜单淡入分两拍(与 SettingsView 的切页淡入同一套写法):
@@ -597,6 +606,116 @@ struct SettingsTabRail: View {
         .focusEffectDisabled(!SettingsTheme.showsFocusRing)
         // 字重不可插值,颜色可以:选中/未选之间文字颜色淡入淡出
         .animation(MotionPolicy.animation(SettingsMotion.hover), value: selection)
+    }
+}
+
+/// 侧栏底部轻量外链条（GitHub 仓库 + 一键预填环境提 Issue），严格沿用 `SettingsTheme` 纸面与玻璃舌头 token。
+private struct SidebarLinksFooter: View {
+    private static let repoURLString = "https://github.com/cheney12138/glance"
+
+    var body: some View {
+        HStack(spacing: 6) {
+            SidebarFooterPill(
+                label: "GitHub",
+                icon: "arrow.up.right",
+                iconTrailing: true,
+                helpText: "打开 GitHub 仓库（github.com/cheney12138/glance）"
+            ) {
+                if let url = URL(string: Self.repoURLString) {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            SidebarFooterPill(
+                label: "提 Issue",
+                icon: "exclamationmark.bubble",
+                iconTrailing: false,
+                helpText: "在 GitHub 一键提 Issue（自动预填版本号与系统信息）"
+            ) {
+                if let url = Self.issueURL() {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
+
+    private static func issueURL() -> URL? {
+        let info = Bundle.main.infoDictionary
+        let shortVer = (info?["CFBundleShortVersionString"] as? String) ?? "unknown"
+        let buildVer = (info?["CFBundleVersion"] as? String) ?? ""
+        let verLine = buildVer.isEmpty ? "v\(shortVer)" : "v\(shortVer) (\(buildVer))"
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        #if arch(arm64)
+        let arch = "Apple Silicon (arm64)"
+        #else
+        let arch = "Intel (x86_64)"
+        #endif
+
+        let body = """
+        ### 问题描述
+        （请简述遇到的现象或功能建议）
+
+        ### 复现步骤
+        1.\u{0020}
+        2.\u{0020}
+
+        ### 运行环境
+        - Glance: \(verLine)
+        - macOS: \(osVer)
+        - 芯片: \(arch)
+        """
+
+        var comps = URLComponents(string: "\(repoURLString)/issues/new")
+        comps?.queryItems = [URLQueryItem(name: "body", value: body)]
+        return comps?.url ?? URL(string: "\(repoURLString)/issues/new")
+    }
+}
+
+private struct SidebarFooterPill: View {
+    let label: String
+    let icon: String
+    let iconTrailing: Bool
+    let helpText: String
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if !iconTrailing {
+                    Image(systemName: icon)
+                        .font(.system(size: 10, weight: .medium))
+                }
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                if iconTrailing {
+                    Image(systemName: icon)
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+            }
+            .foregroundStyle(hovering ? SettingsTheme.ink : SettingsTheme.ink2)
+            .frame(maxWidth: .infinity)
+            .frame(height: 25)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hovering ? SettingsTheme.puck : SettingsTheme.tabRail)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(hovering ? SettingsTheme.puckLip : SettingsTheme.hairline,
+                                          lineWidth: SettingsMetrics.hairline)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(SettingsButtonStyle(scale: 0.97, hoverTint: false, cornerRadius: 6))
+        .focusEffectDisabled(!SettingsTheme.showsFocusRing)
+        .onHover { inside in
+            withAnimation(MotionPolicy.animation(SettingsMotion.hover)) {
+                hovering = inside
+            }
+        }
+        .help(helpText)
     }
 }
 

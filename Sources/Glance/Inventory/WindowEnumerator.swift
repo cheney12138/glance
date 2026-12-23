@@ -238,6 +238,17 @@ enum WindowEnumerator {
             minimizedPIDs: minimizedPIDs
         )
 
+        // 若某 App 在屏上的 CG 候选窗全被 AX 判定为纯空壳窗（admission.admitted 里一个都不命中），
+        // 从 allOnScreenWindowedPIDs 移除：.regular 应用会自然落入下方无窗应用循环（点击走 focusWindowlessApp / reopen），
+        // 而退回菜单栏的 .accessory 应用（如 YouTu）仍由 `.regular` 守卫排除在切换器外。
+        for pid in admissionPIDs {
+            guard let admission = inspectionsByPID[pid]?.admission else { continue }
+            let hasAdmittedCandidate = candidatesByPID[pid]?.contains(where: { admission.admitted.contains($0.wid) }) ?? false
+            if !hasAdmittedCandidate {
+                allOnScreenWindowedPIDs.remove(pid)
+            }
+        }
+
         for (pid, group) in candidatesByPID where admissionPIDs.contains(pid) {
             guard let admission = inspectionsByPID[pid]?.admission else { continue }
             let dropped = group.filter { !admission.admitted.contains($0.wid) }

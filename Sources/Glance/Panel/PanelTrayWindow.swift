@@ -35,16 +35,16 @@ extension PanelController {
     /// 与 PreviewPanelView 的 .frame(previewContentSize) 同源。
     /// 带参数的版本给"本会期尺寸上限"用:它要量**所有组**里最宽的那个,而不是当前选中组。
     /// T88:卡宽随窗比例,尺寸按每张卡的实际宽算(不再有 count × 定尺的省事)
-    func previewContentSize(for group: AppGroup?) -> NSSize {
+    func previewContentSize(for group: AppGroup?, useGroupMax: Bool = false) -> NSSize {
         guard let group, !group.windows.isEmpty else { return .zero }
         // ★ 轨道版式(ADR-0017)有自己的尺寸账 —— 此前只有行算术 ⇒ 玻璃只包住卡,
         //   轨道悬在玻璃外;且窗框追内容连跳数帧 = 「小→大」阶梯(用户录屏逐帧实锤)✗
         if WindowLayout.current == .rail, group.windows.count > 1 {
             let sizes = Self.cardSizes(group.windows)
             // ★ 与视图同源:槽宽 = **选中卡宽**(2026-10-26,消掉卡与轨道之间那道缝 ✓)
-            //   选中项不在这一组里(换组那一拍)⇒ 退回组内最宽卡(当拍的过渡值)
+            //   选中项不在这一组里(换组那一拍)或要求组内包络(`useGroupMax`)⇒ 退回组内最宽/最高卡
             let selIdx = min(max(winIndex, 0), max(group.windows.count - 1, 0))
-            let selectedGroup = (currentGroup?.bundleID == group.bundleID)
+            let selectedGroup = !useGroupMax && (currentGroup?.bundleID == group.bundleID)
             let slotW = (selectedGroup ? (sizes[selIdx].width) : (sizes.map(\.width).max() ?? 0))
             let cardH = (selectedGroup ? sizes[selIdx].height : (sizes.map(\.height).max() ?? 0))
             return NSSize(

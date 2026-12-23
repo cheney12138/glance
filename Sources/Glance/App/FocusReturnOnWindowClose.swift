@@ -720,9 +720,10 @@ final class FocusReturnOnWindowClose {
 
         for candidatePID in candidateOrder {
             guard let records = windowsByPID[candidatePID], !records.isEmpty else { continue }
-            // 仅一扇窗时 AX admission 的安全阀必放行；多窗且最前窗有明确标题时也直接落焦，
-            // 省掉对 Chrome/IDEA 的跨进程 AX IPC（约 15–50ms）
-            if records.count == 1 || records[0].title != "(无标题)" {
+            // 最前窗有明确标题时直接落焦，省掉对 Chrome/IDEA 的跨进程 AX IPC（约 15–50ms）；
+            // 若最前窗是 "(无标题)"（哪怕只有一扇），仍须经过 AX admission 校验，
+            // 防止纯空壳幽灵窗被误选为回焦目标。
+            if records[0].title != "(无标题)" {
                 return records[0]
             }
             if let admission = AXWindowList.admission(ofPID: candidatePID) {

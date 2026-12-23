@@ -74,6 +74,19 @@ struct PreviewPanelView: View {
     /// 避免每次「0窗 → 1窗」整棵重建卡片子树产生 11–16ms 主线程尖峰（随 `glassEpoch` 每局自动清零）。
     @State private var cachedRailWindows: [WindowRecord] = []
     @State private var cachedRailBundleID: String? = nil
+    @State private var railMorphInitialized = false
+    @State private var railWasEmpty = false
+    @State private var lastSyncedEntryTick = -1
+    @State private var railSnapEpoch = 0
+    @State private var cachedMultiWindows: [WindowRecord] = []
+    @State private var cachedMultiBundleID: String? = nil
+    @State private var cachedMultiSelected: Int = 0
+    @State private var cachedMultiRailHeight: CGFloat = 0
+
+    private struct RailMorphKey: Equatable {
+        let wids: [CGWindowID]
+        let winIndex: Int
+    }
 
     private var windows: [WindowRecord] { controller.currentGroup?.windows ?? [] }
 
@@ -98,7 +111,10 @@ struct PreviewPanelView: View {
         .padding(.top, PanelMetrics.trayPadTop)
         .padding(.horizontal, PanelMetrics.trayPadX)
         .padding(.bottom, PanelMetrics.trayPadBottom + PanelMetrics.trayBottomBreath)
-        .frame(width: controller.previewContentSize().width, height: controller.previewContentSize().height)
+        .frame(
+            width: (WindowLayout.current == .rail && !controller.entrySelected) ? nil : controller.previewContentSize().width,
+            height: (WindowLayout.current == .rail && !controller.entrySelected) ? nil : controller.previewContentSize().height
+        )
         // ★★ 2026-10-26(用户:「卡片变化的时候芯片轨道的移动有点怪, 好像有先后顺序」):
         //   换窗时控制器在同一轮里跑的 `withAnimation`(环/翻牌)是**全局事务** ——
         //   托盘这块 hosting 也会吃到 ⇒ 卡当拍跳、芯片列却被插值 0.2s,读作"卡先到、轨道后到" ✗
@@ -252,59 +268,160 @@ struct PreviewPanelView: View {
                     let activeWin = activeWindows[activeSelIndex]
                     let selBox = PanelMetrics.thumbSize(real: activeWin.bounds.size,
                                                         aspect: activeWin.aspect)
-                    let slotW = PanelMetrics.thumbWidth(aspect: activeWin.aspect)
                     let slotH = multi
                         ? (activeWindows.map { PanelMetrics.thumbSize(real: $0.bounds.size,
                                                                       aspect: $0.aspect).height }.max() ?? selBox.height)
                         : selBox.height
-                    // ★★ 2026-12-03 + 2026-12-16 掉帧根治：
-                    //   1. 单窗、多窗与 0 窗占位共用同一棵 `WindowThumb` + 常驻 `ChipRailList` 骨架（去 `if multi` / `if !windows.isEmpty` 拆建）；
-                    //   2. 横扫「0窗 ↔ 1窗 ↔ 多窗」原地更新属性、不再整棵拆建视图与 NSTrackingArea，消除 10–19ms 主线程尖峰 ✓
-                    HStack(alignment: .center, spacing: multi ? PanelMetrics.thumbGap : 0) {
-                        thumb(record: activeWin,
-                              index: activeSelIndex,
-                              windowCount: activeWindows.count,
-                              bundleID: activeBundleID,
-                              showsChip: !multi,
-                              face: multi ? selBox : nil,
-                              allowOpticalGhost: true,
-                              isHidden: isRailEmpty)
-                            .frame(width: multi ? slotW : nil, alignment: .center)
-                            .transaction { $0.animation = nil }
-                            .animation(nil, value: selBox)
-                            .onTapGesture { controller.cardTapped(localX: 0) }
-                        ChipRailList(
-                            windows: multi ? activeWindows : [],
-                            selected: activeSelIndex,
-                            bundleID: activeBundleID,
-                            railHeight: slotH,
-                            collapsed: !multi,
-                            onSelect: { controller.hoverWindow($0) },
-                            onTap: { i in controller.hoverWindow(i); controller.confirmSelection() },
-                            entryTick: controller.entryTick,
-                            visible: controller.isVisible,
-                            suppressExitAnimation: controller.isContentSwapInFlight || controller.isRingSwapInFlight
-                        )
+                    let displayRailWindows = multi ? activeWindows : cachedMultiWindows
+                    let displayRailBundleID = multi ? activeBundleID : cachedMultiBundleID
+                    let displayRailSelected = multi ? activeSelIndex : min(max(cachedMultiSelected, 0), max(cachedMultiWindows.count - 1, 0))
+                    let displayRailHeight = multi ? slotH : (cachedMultiRailHeight > 0 ? cachedMultiRailHeight : slotH)
+                    let shot = (isRailEmpty || activeWin.isMinimized) ? nil : snapshotter.cache[activeWin.wid]
+                    let preparedCG = shot.flatMap { ns in
+                        CardImageCache.shared.image(wid: activeWin.wid, source: ns, target: selBox)?.cg
+                            ?? ns.cgImage(forProposedRect: nil, context: nil, hints: nil)
                     }
+
+                    let canAnimateMorph = railMorphInitialized
+                        && !railWasEmpty
+                        && !isRailEmpty
+                        && (lastSyncedEntryTick == controller.entryTick)
+                        && controller.isVisible
+                        && !controller.isRingSwapInFlight
+                        && !controller.listSettling
+                    let morphAnim: Animation? = canAnimateMorph ? PanelMotion.fluidMorphAnimation : nil
+                    let effectiveSnapEpoch = railSnapEpoch &+ controller.entryTick &* 1024
+                    let railCanvasW = max(
+                        controller.trayMaxContentSize.width - PanelMetrics.trayPadX * 2,
+                        selBox.width + PanelMetrics.thumbGap + PanelMetrics.chipRailWidth,
+                        1
+                    )
+                    let railCanvasH = max(
+                        controller.trayMaxContentSize.height
+                            - PanelMetrics.trayPadTop
+                            - PanelMetrics.trayPadBottom
+                            - PanelMetrics.trayBottomBreath,
+                        max(displayRailHeight, selBox.height + PanelMetrics.chipGap + PanelMetrics.chipH),
+                        1
+                    )
+                    let railCanvasSize = CGSize(width: railCanvasW, height: railCanvasH)
+
+                    // ★★ 100% GPU Render-Server 固定画布 `.rail` 液态画框与平滑平移（0.00ms/frame 主线程 `hosting.layout`）：
+                    //   · 卡片固定铺满会话画布，位移 `position`、形变 `bounds` 与阴影路径由 `FluidApertureCardView`
+                    //     内部同一条 `CASpringAnimation` 围绕中心 `(0.5, 0.5)` 同步推进，彻底杜绝 SwiftUI `.offset`
+                    //     与 `NSViewRepresentable` 事务冲突导致的瞬移或方向割裂 ✓
+                    RailSoloMorphContainer(
+                        canvasSize: railCanvasSize,
+                        selBox: selBox,
+                        railHeight: displayRailHeight,
+                        isMultiActive: multi,
+                        isHidden: isRailEmpty,
+                        animateMorph: canAnimateMorph,
+                        snapEpoch: effectiveSnapEpoch,
+                        soloChip: {
+                            RailSoloChipView(
+                                record: activeWin,
+                                bundleID: activeBundleID,
+                                width: selBox.width,
+                                isHidden: isRailEmpty
+                            )
+                        },
+                        card: { cardRect in
+                            RailApertureCardLeaf(
+                                record: activeWin,
+                                bundleID: activeBundleID,
+                                canvasSize: railCanvasSize,
+                                targetRect: cardRect,
+                                isHidden: isRailEmpty,
+                                animateMorph: canAnimateMorph,
+                                morphAnim: morphAnim,
+                                snapEpoch: effectiveSnapEpoch,
+                                staticImage: preparedCG,
+                                liveBox: LivePreviewPool.shared.box(for: activeWin.wid),
+                                close: { controller.closeWindowClicked(activeWin.wid) },
+                                minimize: { controller.minimizeWindowClicked(activeWin.wid) },
+                                zoom: { controller.zoomWindowClicked(activeWin.wid) },
+                                onTap: { controller.cardTapped(localX: 0) }
+                            )
+                        },
+                        rail: {
+                            ChipRailList(
+                                windows: displayRailWindows,
+                                selected: displayRailSelected,
+                                bundleID: displayRailBundleID,
+                                railHeight: displayRailHeight,
+                                collapsed: !multi,
+                                onSelect: { controller.hoverWindow($0) },
+                                onTap: { i in controller.hoverWindow(i); controller.confirmSelection() },
+                                entryTick: controller.entryTick,
+                                visible: controller.isVisible,
+                                suppressExitAnimation: !multi || controller.isContentSwapInFlight || controller.isRingSwapInFlight
+                            )
+                        }
+                    )
                     .opacity(isRailEmpty ? 0 : 1)
                     .allowsHitTesting(!isRailEmpty)
                 }
             }
             .onAppear {
+                railWasEmpty = windows.isEmpty
                 if !windows.isEmpty {
                     cachedRailWindows = windows
                     cachedRailBundleID = controller.currentGroup?.bundleID
                 }
+                railSnapEpoch &+= 1
+                syncRailMorph(snap: true)
             }
-            .onChange(of: windows.map(\.wid)) { _, _ in
+            .onChange(of: RailMorphKey(wids: windows.map(\.wid), winIndex: controller.winIndex)) { _, _ in
+                let wasEmpty = railWasEmpty
+                railWasEmpty = windows.isEmpty
                 if !windows.isEmpty {
                     cachedRailWindows = windows
                     cachedRailBundleID = controller.currentGroup?.bundleID
+                }
+                let shouldSnap = wasEmpty || windows.isEmpty || controller.isRingSwapInFlight || controller.listSettling
+                syncRailMorph(snap: shouldSnap)
+            }
+            .onChange(of: controller.entryTick) { _, _ in
+                railMorphInitialized = false
+                railSnapEpoch &+= 1
+                syncRailMorph(snap: true)
+            }
+            .onChange(of: controller.isVisible) { _, visible in
+                if !visible {
+                    railMorphInitialized = false
+                    railSnapEpoch &+= 1
+                } else if !railMorphInitialized {
+                    syncRailMorph(snap: true)
                 }
             }
         } else {
             cardRowGrid
         }
+    }
+
+    private func syncRailMorph(snap: Bool) {
+        guard WindowLayout.current == .rail else { return }
+        if snap {
+            railSnapEpoch &+= 1
+        }
+        lastSyncedEntryTick = controller.entryTick
+        let curWindows = windows
+        guard !curWindows.isEmpty else {
+            railMorphInitialized = false
+            return
+        }
+        let multi = curWindows.count > 1
+        let selIdx = min(max(controller.winIndex, 0), curWindows.count - 1)
+        if multi {
+            cachedMultiWindows = curWindows
+            cachedMultiBundleID = controller.currentGroup?.bundleID
+            cachedMultiSelected = selIdx
+            cachedMultiRailHeight = curWindows.map {
+                PanelMetrics.thumbSize(real: $0.bounds.size, aspect: $0.aspect).height
+            }.max() ?? 0
+        }
+        railMorphInitialized = controller.isVisible
     }
 
     private var cardRowGrid: some View {
@@ -764,18 +881,25 @@ private struct WindowThumb<Overlay: View>: View {
         // (用户口径:"不跟预览窗耦合" —— 所以选中态的各种形变不会拖着芯片一起动)
         // ★ 2026-12-16：保留底芯片常驻并用 0 高 + 0 透明度折叠（`.row` 下 `showsChip` 恒 true 无变化），
         //   消除 `.rail` 模式下「1窗 ↔ 多窗」切换时底芯片反复拆建开销 ✓
-        VStack(spacing: showsChip ? PanelMetrics.chipGap : 0) {
+        let chipVis: CGFloat = showsChip ? 1 : 0
+        let chipGap = PanelMetrics.chipGap * chipVis
+        let chipHeight = PanelMetrics.chipH * chipVis
+        VStack(spacing: chipGap) {
             card
             chip
-                .opacity(showsChip ? 1 : 0)
-                .allowsHitTesting(showsChip)
+                .opacity(Double(chipVis))
+                .frame(width: box.width, height: chipHeight, alignment: .top)
+                .clipped()
+                .shadow(color: .black.opacity(showsChip && !isHidden && selected ? 0.10 * Double(chipVis) : 0),
+                        radius: showsChip && !isHidden && selected ? 3 : 0,
+                        y: showsChip && !isHidden && selected ? 1 : 0)
+                .allowsHitTesting(chipVis > 0.5)
         }
         // 卡片 + 芯片的总高 = 卡片实际高 + 芯片那一段(芯片段高度 = thumbH − shotH,是本局的常量)
         // ★★ 2026-10-26 病例(用户:「是不是没相对居中呀,卡片」):轨道版式 `showsChip = false`,
         //   但这里**仍然预留了芯片那一段高** ⇒ 卡片内容被顶到框的上半截,和右侧轨道(按卡高居中)
         //   一比就是"卡偏上"✗ ⇒ 没有芯片就不留那一段 ✓
-        .frame(width: box.width,
-               height: box.height + (showsChip ? (PanelMetrics.thumbH - PanelMetrics.shotH) : 0))
+        .frame(width: box.width, height: box.height + chipGap + chipHeight)
         // ★★ 2026-10-26 逐帧实锤的元凶(录屏 203→213 帧:卡宽用 10 帧缩了 37pt、芯片列跟着挪 13pt):
         //   卡宽 `box` = **选中那扇窗自己的尺寸**(今天才这么改的),而本视图外层的
         //   `.animation(fadeMotion, value: dim)` 会**自己造一个事务** ⇒ 同一拍里 `box` 的
@@ -843,63 +967,40 @@ private struct WindowThumb<Overlay: View>: View {
     /// ⇒ 只做**变换**(scale),不碰布局、不做淡入、不做位移:渲染服务器一手包,最便宜的一种 ✓
     @State private var land: CGFloat = 1
 
-    private var card: some View {
+    @ViewBuilder
+    private var screenshotContent: some View {
+        let fillW = box.width + 6
+        let fillH = box.height + 6
         ZStack {
             // ★ 分支条件必须是"有**任何一种**图":只看 image 会在"有实时帧、还没截图"时掉进静默态 ✗
             //   (S3 摘掉截图之后,live 开时那种情况就是常态 ✓)
             if liveFrame != nil || image != nil {
-                // **fill 定版**(2026-09-14 试过 fit,退回):
-                // fit 虽然不裁内容,但卡片是**定尺**的窗口卡,而红绿灯锚在卡片左上角 ——
-                // 宽窗(终端 1.83)被 fit 上下留出"信纸边"后,三粒灯就落在浅色空边上,
-                // 用户实评"加歪了"。fill 只裁两侧几个点,内容仍是满幅,灯稳稳落在画面里。
-                // ★ 2026-09-21:底图走**缓存**(已按卡片像素尺寸缩放过)。
-                //   病灶:`Image(nsImage:)` 每次重建都要 decode + 把 720px 缩到卡片尺寸 ✗
-                //   ⇒ 实机:托盘更新平时 0.1–0.3ms,一换 app 就 10–27ms(滑块那一帧掉帧)。
-                //   没缩好时先用原图,下一次渲染就走缓存 ✓
-                // ★★★ 2026-10-20 定版(第五次,这次是"结构"而不是"调参"):
-                //   **静帧永远垫在最底下,实时帧叠在它上面** —— 不是"二选一"。
-                //   为什么这才对(病历):半透明窗口(用户的 Sublime,alpha≈0.886)那两张图
-                //   **本质不同**:
-                //     · 静帧 `SCScreenshotManager` = 已合成的**成品**(桌面透出来的样子,不透明)
-                //     · 实时帧 `SCStream` = 带 alpha 的**原料**(叠在卡片深色底上 ⇒ 暗 12%)
-                //   "二选一"式的切换 ⇒ 无论怎么调都一样跳 ✗(色彩空间/缩放/初帧都排查过,均不是)
-                //   ⇒ 改成**叠放**:不透明窗口被实时帧 100% 盖住(切换零感知 ✓);
-                //     半透明区域实时帧与静帧混合 ⇒ 样子与静帧一致 ⇒ 切换也看不见 ✓✓
                 ZStack {
                     if let image,
                        let prepared = CardImageCache.shared.image(wid: record.wid, source: image,
                                                                  target: imageBox) {
                         Image(decorative: prepared.cg, scale: prepared.scale).resizable()
                             .scaledToFill()
-                            .frame(width: box.width + 6, height: box.height + 6)
+                            .frame(width: fillW, height: fillH)
                             .clipped()
                     } else if let image {
                         Image(nsImage: image).resizable()
                             .scaledToFill()
-                            .frame(width: box.width + 6, height: box.height + 6)
+                            .frame(width: fillW, height: fillH)
                             .clipped()
                     }
-                    // ★★★ 2026-10-25:非选中卡盖一层**烘焙好的磨砂**(见 `CardImageCache.blurredImage`)。
-                    //   ① 让"有流/没流"在视觉上不存在 ⇒ 只给选中那张起流(22 条 → 1 条)✓
-                    //   ② 交接走 **0.16s 的"对焦"**(磨砂层淡出/淡入),不是硬切:
-                    //      同一张图的模糊↔清晰,不是"两个时刻的鬼影"⇒ 不会重演 dissolve 那条禁令 ✓
                     if let liveFrame {
-                        // ★ S2:实时帧优先(现在**不分选中** —— 见 `liveFrame` 的病例)。池的缓冲按"卡片上限高 × 窗口比例"出图 ⇒ 与 imageBox 同比例
-                        //   ⇒ 既不放大也不裁边(与截图那条**同一把尺子**)✓
                         Image(decorative: liveFrame, scale: 1).resizable()
                             .scaledToFill()
-                            .frame(width: box.width + 6, height: box.height + 6)
+                            .frame(width: fillW, height: fillH)
                             .clipped()
                     }
-                    // ★★★ 磨砂层**盖在最上面**(它必须糊住"最新的那一帧"):
-                    //   · 优先用**实时帧的磨砂版**(选中期间一直在后台按 ≤5fps 重算)⇒ 内容是新的 ✓
-                    //   · 还没有过任何实时帧(本次运行从没选中过它)⇒ 退回**快照的磨砂版** ✓
                     if !selected {
                         let _ = blurRev
                         if let b = blurredLive {
                             Image(decorative: b, scale: 1).resizable()
                                 .scaledToFill()
-                                .frame(width: box.width + 6, height: box.height + 6)
+                                .frame(width: fillW, height: fillH)
                                 .clipped()
                                 .opacity(blurFade)
                         } else if let image,
@@ -908,33 +1009,14 @@ private struct WindowThumb<Overlay: View>: View {
                                     radius: PanelColors.cardBlur) {
                             Image(decorative: blurred.cg, scale: blurred.scale).resizable()
                                 .scaledToFill()
-                                .frame(width: box.width + 6, height: box.height + 6)
+                                .frame(width: fillW, height: fillH)
                                 .clipped()
                                 .opacity(blurFade)
                         }
                     }
                 }
-                    // ⚠️⚠️ 交接**不做溶解**(2026-10-20 第二次实测定案,别再试 ✗):
-                    //   70ms 短溶解也被读成闪,抽帧量出原因 —— 两端亮度**完全一致**、
-                    //   只有中间那 1–2 帧更亮 5%:
-                    //     224-226 RGB 45.1(快照) → 228-230 RGB 47.4(混合) → 232+ RGB 45.1(实时)
-                    //   两张图来自**同一条管线**(SCScreenshotManager + 同一个 filter/cfg ⇒ 几何、
-                    //   色彩都对得上),差的是**时刻**:光标、字符抗锯齿、终端输出都在变 ⇒
-                    //   叠起来是"两个时刻的鬼影",不是亮度差 ⇒ 任何 dissolve 都会闪 ✓
-                    //   ⇒ **硬切**。要让它真的看不出来,只能让两帧是同一个时刻 —— 做不到 ✓
-                    // 定尺 = 这张卡自己的 box ⇒ 图与卡面同比例(既不拉伸也不留白 ✓)
-                    // ★ 2026-10-19:内容**向外多画 1pt**(超扫)——
-                    //   卡片图层边缘有 1–2px 缝:实测换组时那里会露出 2px 纯黑(2,2,2) 或近白,
-                    //   缝里透的是别层(底面/邻层)✗ ⇒ 超扫后被 `clipped()+clipShape` 裁掉,
-                    //   缝里看到的永远是卡片自己的内容 ✓
-                    // 向外多画 3pt(不是 1pt):除了盖图层缝,**还把窗口截图自带的 1px 白边挤到卡片外**
-                    //   (用户:「白边也不要了」—— 那圈 1px 近白 (216,219,222) 量过,正是截图边缘)
-                    .frame(width: box.width + 6, height: box.height + 6)
+                .frame(width: fillW, height: fillH)
             } else {
-                // ★ 静默态(2026-09-21 定版):**该窗所属 App 的淡图标**。
-                //   为什么不是深色块:用户实报"像没加载出来/黑窗" ✗;为什么不是"截图中…":那是 loading 文案 ✗。
-                //   淡图标自解释"这是谁的窗",而且它是**静默**的(不闪、不变、没有进度感)✓。
-                //   出现时机:本次运行里这扇窗还没有过任何一帧(实测 ≈40–150ms)⇒ 一闪而过。
                 ZStack {
                     Rectangle().fill(PanelColors.thumbBg)
                     Image(nsImage: IconProvider.art(for: record.pid, bundleID: bundleID).image)
@@ -942,145 +1024,83 @@ private struct WindowThumb<Overlay: View>: View {
                         .frame(width: box.height * 0.34, height: box.height * 0.34)
                         .opacity(0.35)
                 }
+                .frame(width: box.width, height: box.height)
             }
         }
-        // ★★★ 2026-10-27(用户连着两轮「没修好」,录屏逐帧:整列芯片左移用了 ~12 帧):
-        //   明暗那两条 `.animation(fadeMotion, value: dim / blurFade)` 挂在 **frame 外面** ——
-        //   注释里写的"布局完全不依赖 dim"在**卡宽恒定**的年代成立;今天卡宽 = 选中窗自己的尺寸,
-        //   于是 `dim` 一变(组内换窗就会变),这两条动画就把 **frame 的尺寸** 一起插值 ✗
-        //   ⇒ 把"明暗/模糊"挪进 frame **里面**(只包住绘制),frame 留在动画之外 ⇒ 几何当拍落 ✓
         .opacity(dim)
         .saturation(record.isMinimized ? 0 : (selected ? 1 : 0.88))
         .brightness(record.isMinimized ? -0.05 : 0)
-        .animation(fadeMotion, value: dim)      // 只认 dim(现在它真的只影响绘制 ✓)
+        .animation(fadeMotion, value: dim)
         .animation(fadeMotion, value: blurFade)
-        .frame(width: box.width, height: box.height)
-        // ★ demo `.win:not(.sel) .thumb{filter:brightness(.72) saturate(.88)}`(2026-10-19)
-        //   旧口径是"整卡压到 30% 不透明度"—— 未选中的卡几乎塌成一块灰,用户读作
-        //   「缩小的时候先下沉了」✗。demo 的压色**保形保色**,只是暗下去一档 ✓
-        // ★★★ 2026-10-20 定版(踩过两次的坑):
-        //   ① 闪的最后一层 = 换组那一拍 `selMotion` 为 nil,把**明暗**也一起关掉了
-        //      ⇒ 旧卡一帧掉到 0.72、新卡一帧亮起来 = 亮度突变 ✗
-        //   ② 第一次修:`.animation(fadeMotion, value: selected)` —— **左滑入场又回来了** ✗
-        //      因为 `.animation(_:value:)` 的事务会**往上带走布局**:换组那一拍整行重排
-        //      (新组的卡位置不同)被一起动画化 ⇒ 卡片从左边滑进来 ✗
-        //   ⇒ 现在:只动一个**标量** `dim`(布局完全不依赖它),用 `withAnimation` 单独改它 ✓
-        //     几何(缩放/上浮/阴影)继续听 `selMotion`,换组时照样当拍 ✓
-        .clipped()
-        // ★★ 雾檐(2026-09-24 深夜,用户拍板「遮罩改到容器顶部,不坐在画面上」):
-        //   原来的「座」= 把这扇窗的画面自己糊一份叠上去 —— **图像派生** ⇒ 要等图、要后台算、
-        //   换屏要作废 ⇒ "卡面先到、檐后浮"治不干净(前两轮预热只把它缩短,没消灭 ✗)。
-        //   檐现在长在**容器自己身上**:静态雾条(`PanelColors.thumbHaze`),首帧就在、
-        //   不依赖任何源、无异步 ⇒ 没有后置渲染 ✓。三版座的历史留在案底,免得重走:
-        //     · 径向暗斑 → "阴影做的太捞了";· 整条暗渐变 → "要毛玻璃";· 画面自糊(座)→ 后浮 ✗。
-        //   形状对齐 demo `.wframe::before`:**单线性** color→clear、只盖过灯胶囊(可读性主力
-        //   是灯的胶囊座,这条雾退为兜底 ⇒ 短而淡);单一支线性到 clear ⇒ 没有截断底边 ✓
-        // ★ 2026-10-19:**雾檐整条撤掉**(用户:「雾蒙蒙的,不好看。要不就去掉吧」✓)
-        //   当年它的职责是"保证红绿灯在浅色画面上可读";但红绿灯现在有自己的**胶囊座**
-        //   (半透明底 + hairline + 投影,见 `TrafficLights`),可读性由座承担 ⇒ 雾是重复投保 ✗
-        //   而代价是**整条横幅压在画面上** = 为了左上角三粒灯糊掉大半张卡 ✗
-        //   ⇒ 真遇到纯白窗口看不清灯,应当加强**灯座**(局部 60pt 宽),不是给整卡盖雾 ✓
-        // 三粒灯压在最上面(落位对齐 demo `.lights`:top 8 / left 9)。
-        // 点它们不会关面板:点击落在面板内,不触发"面板外点击 = 放弃"那套判定
-        .overlay(alignment: .topLeading) {
-            if box.width >= PanelMetrics.thumbLightsMinW, box.height >= PanelMetrics.thumbLightsMinH {
-                traffic()
-                    .padding(.top, 8).padding(.leading, 9)
-                    // demo `.lights{opacity:0;translateY(-5px)}` → `.win:hover/.sel .lights{opacity:1;none}`
-                    .opacity(hovered || selected ? 1 : 0)
-                    // ⚡ 2026-10-19:**去掉上下位移**(用户:「红绿灯还是掉下来的」):
-                    //   demo 的 `translateY(-5px)→0` 在这个场景里只有副作用 ——
-                    //   换组时卡片视图被复用,新组的灯是"从隐藏态浮现",那条上落动画照样会播 ⇒ 掉下来 ✗
-                    //   灯只做**淡入淡出** ⇒ 无论从哪条路径出现,都不会有竖直位移 ✓
-                    // 藏着的时候不吃点击(不然点在卡顶会误触红绿灯)
-                    .allowsHitTesting(hovered || selected)
-                    // ★★ 2026-10-19 定版(用户:「正常单窗口是没有淡入淡出的,不一致了」):
-                    //   灯**一律不做过渡** —— 要么在、要么不在,与单窗口时的观感完全一致 ✓
-                    //   走过的弯路都在这里,别再捡回来:
-                    //     · `offset(y:-5→0)` 上落 ⇒ 换组时被读成「红绿灯跟蜘蛛一样从上面掉下来」✗
-                    //     · 只守换组那一拍 ⇒ 灯常在守卫窗口之后才浮现,拦不住 ✗
-                    //     · 改为纯淡入淡出 ⇒ 与单窗口(直接亮)不一致 ✗
-                    //   ⇒ 无过渡 = 唯一与"正常情况"一致的做法 ✓
-                    // ⚠️ 但**光删自己的 `.animation` 没用**:卡片末尾那条
-                    //   `.animation(selMotion, value: selected)` 会给整棵子树加动画(灯的 opacity 也在里面)✗
-                    //   ⇒ 必须在这里**断掉继承的动画事务** ✓
-                    .transaction { $0.animation = nil }
+    }
+
+    @ViewBuilder
+    private var trafficLightsOverlay: some View {
+        if box.width >= PanelMetrics.thumbLightsMinW,
+           box.height >= PanelMetrics.thumbLightsMinH {
+            traffic()
+                .padding(.top, 8).padding(.leading, 9)
+                .opacity(hovered || selected ? 1 : 0)
+                .allowsHitTesting(hovered || selected)
+                .transaction { $0.animation = nil }
+        }
+    }
+
+    @ViewBuilder
+    private var minimizedBadge: some View {
+        if record.isMinimized {
+            HStack(spacing: 4) {
+                Image(systemName: "minus.circle.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(PanelColors.tlMin)
+                Text("已最小化")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.92))
             }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Color.black.opacity(0.55))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                    )
+            )
+            .padding(8)
+            .allowsHitTesting(false)
         }
-        .overlay(alignment: .topTrailing) {
-            if record.isMinimized {
-                HStack(spacing: 4) {
-                    Image(systemName: "minus.circle.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(PanelColors.tlMin)
-                    Text("已最小化")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.92))
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(Color.black.opacity(0.55))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
-                        )
-                )
-                .padding(8)
-                .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private var card: some View {
+        screenshotContent
+            .frame(width: box.width, height: box.height)
+            .clipped()
+            .overlay(alignment: .topLeading) { trafficLightsOverlay }
+            .overlay(alignment: .topTrailing) { minimizedBadge }
+            .background(PanelColors.thumbBg)
+            .clipShape(RoundedRectangle(cornerRadius: PanelMetrics.rThumb, style: .continuous))
+            .background {
+                RoundedRectangle(cornerRadius: PanelMetrics.rThumb, style: .continuous)
+                    .fill(PanelColors.thumbBg)
+                    .elevation(selected ? .thumbLift : .thumb)
             }
-        }
-        .background(PanelColors.thumbBg)
-        .clipShape(RoundedRectangle(cornerRadius: PanelMetrics.rThumb, style: .continuous))
-        // ★★ 2026-10-20(用户:「卡片有点太单薄了,加点阴影,显得有厚度」):两层影子,挂在**一块
-        //   不变的形状**上,而不是挂在内容上 ——
-        //   ⚠️ 中途试过"深色受光边"(顶亮→底隐的 1pt 渐变):实机读成**一圈亮描边**(还带蓝),
-        //      用户评「有点丑,而且没什么感知强化的作用」⇒ 撤掉。深色下的厚度只能靠影子本身,
-        //      亮线一画就是"框"(那个旋钮此路不通,别再试 ✗)
-        //   ① 内容 = 20fps 的实时预览,影子若包着它,每来一帧都要把整卡重新离屏糊一次(贵);
-        //      单独一块等尺寸的圆角矩形是静态的,系统的光栅化结果能复用 ✓
-        //   ② 影子**只留一层**:试过加"贴身接触影"做厚度,实机评「意义不大」⇒ 撤 ✓
-        //      卡片想要"厚",在深色下不是靠影子层数(用户已连否三条:亮描边/接触影/加重散影)
-        .background {
-            RoundedRectangle(cornerRadius: PanelMetrics.rThumb, style: .continuous)
-                .fill(PanelColors.thumbBg)
-                .elevation(selected ? .thumbLift : .thumb)
-        }
-        // ⚠️ 2026-10-19:这里曾有一层"向外 1pt 的卡片底色"(给图层缝做双保险)——
-        //   它比卡片大一圈、又是深色 ⇒ 在深色模式下等于给卡片**描了一道 1pt 暗边** ✗
-        //   (用户实拍「深色模式下卡片怎么还有边框」;实测边缘正是 2px 的 (33,38,43))
-        //   缝已由截图超扫盖住(见上面 `box.width + 6`)⇒ 这层保险撤掉 ✓
-        // ★ 选中 = **阴影强化**(2026-10-19 用户:「不要这个环了,demo 好像是用阴影强化表达的」✓)
-        //   旧病:换成 `thumbActive`(y 8→10 / r 9→11)在芯片背后变浓 ⇒ 读作"芯片被按了一下"✗
-        //   ⇒ 新档 `thumbLift`:**大 blur(34)+ 远 y(18)** ⇒ 影子散开、边界糊 ⇒ 只读"抬起来",
-        //     透出半透明芯片时也是渐变而非硬边 ✓
-        .animation(selMotion, value: selected)
-        .cardOpticalSwap(
-            box: box,
-            wid: record.wid,
-            sessionToken: entryTick,
-            cornerRadius: PanelMetrics.rThumb,
-            anchor: .center,
-            isHidden: isHidden,
-            isMinimized: record.isMinimized,
-            allowGhost: allowOpticalGhost,
-            shadowLevel: selected ? .thumbLift : .thumb,
-            imageForWindow: imageForWindow
-        )
-        // ★ demo `.win:not(.sel) .thumb{scale(.94)}` / `.win.sel .thumb{scale(1.05)}`
-        //   缩放**只作用在卡片上,芯片一动不动**(2026-10-19 用户第三次裁定:
-        //   「不能固定吗?只动窗口」—— 之前把整体一起缩,芯片跟着上下浮 = 打地鼠 ✗)
-        //   hover 不参与(否则指针扫过整排集体伸缩 = 太空漫步机 ✗)
-        //   锚点 = **底边中心**:卡片的下缘钉在芯片上方不动 ⇒ 卡片与芯片的间距恒定,
-        //   芯片永远不会"被落下"(2026-10-19 用户:「芯片又跟着下沉了」✗ —— 中心锚点缩小时
-        //   卡片下缘上移,间距被撑大,读起来就是芯片下沉)
-        // 🔬 2026-10-19 实验结论:缩放置 1.0 时右缘那条线**照样闪** ⇒ 与缩放无关,已恢复
-        .scaleEffect(selected ? 1.05 : 0.94, anchor: .bottom)
-        // ⚡ 不用 demo 那条带过冲的 ease-spring(2026-10-19 用户:「切换的话,有那个弹簧效果」✗):
-        //   连按 Tab 换选中时几次过冲叠在一起 = 弹跳感;鼠标一格一格挪时看不出来
-        //   ⇒ 与环/阴影同一条 easeOut 0.3s ⇒ 键盘与鼠标**完全同一种动效** ✓
-        .animation(selMotion, value: selected)
+            .animation(selMotion, value: selected)
+            .cardOpticalSwap(
+                box: box,
+                wid: record.wid,
+                sessionToken: entryTick,
+                cornerRadius: PanelMetrics.rThumb,
+                anchor: .center,
+                isHidden: isHidden,
+                isMinimized: record.isMinimized,
+                allowGhost: allowOpticalGhost,
+                shadowLevel: selected ? .thumbLift : .thumb,
+                imageForWindow: imageForWindow
+            )
+            .scaleEffect(selected ? 1.05 : 0.94, anchor: .bottom)
+            .animation(selMotion, value: selected)
     }
 
     /// 窗口名**芯片**(2026-09-24 按「预览容器整体设计 Demo」重塑):
@@ -1128,12 +1148,6 @@ private struct WindowThumb<Overlay: View>: View {
             .padding(.trailing, 10)
             .padding(.vertical, 3)
             .background(Capsule(style: .continuous).fill(PanelColors.chipBg))
-            // ★ 2026-09-21:外层玻璃撤掉后,芯片浮在任何背景上 ⇒ 补一层**极淡投影**,
-            //   纯白背景上也能读出一块(与加深后的 chipBg 互补,不是替代)
-            // V3:未选中**不投影**(影子是"浮起来"的语言,不属于非选中)⇒ 只留选中那枚的影子
-            .shadow(color: .black.opacity(showsChip && !isHidden && selected ? 0.10 : 0),
-                    radius: showsChip && !isHidden && selected ? 3 : 0,
-                    y: showsChip && !isHidden && selected ? 1 : 0)
             .overlay(chipCapsuleBorder(selected ? PanelColors.chipBorder : PanelColors.chipBorderOff,
                                        minimized: record.isMinimized))
             // **没有高光唇**(2026-09-14 深夜删掉的那一段,别加回来):
@@ -1152,7 +1166,7 @@ private struct WindowThumb<Overlay: View>: View {
             //   ⇒ 动画写在 frame **里面**(只包绘制:圆点/文字颜色),frame 留到动画外面 ✓
             .animation(motionSuppressed ? nil
                        : ringSelectMotion, value: selected)
-            .frame(width: box.width, height: showsChip ? PanelMetrics.chipH : 0)
+            .frame(width: box.width, height: PanelMetrics.chipH)
     }
 }
 
@@ -2371,6 +2385,251 @@ final class CardImageCache {
 // 芯片轨道(ADR-0017)—— 与上面的「卡片行」完全隔离的一支
 // ═══════════════════════════════════════════════════════════════════
 
+/// `.rail` 模式下「多窗右侧轨道 ↔ 单窗底芯片」的纯 GPU 固定画布容器（无 `Animatable`、零每帧 `hosting.layout`）。
+private struct RailSoloMorphContainer<SoloChip: View, Card: View, Rail: View>: View {
+    let canvasSize: CGSize
+    let selBox: CGSize
+    let railHeight: CGFloat
+    let isMultiActive: Bool
+    let isHidden: Bool
+    let animateMorph: Bool
+    let snapEpoch: Int
+    @ViewBuilder let soloChip: () -> SoloChip
+    @ViewBuilder let card: (_ cardRect: CGRect) -> Card
+    @ViewBuilder let rail: () -> Rail
+
+    var body: some View {
+        let railW = PanelMetrics.chipRailWidth
+        let railGap = PanelMetrics.thumbGap
+        let chipBlockH = PanelMetrics.chipGap + PanelMetrics.chipH
+        let multi = isMultiActive && !isHidden
+        let canvasMidX = canvasSize.width / 2
+        let layout = RailSoloMorphPolicy.bottomLayout(
+            canvasSize: canvasSize,
+            trayCenterX: canvasMidX,
+            selBox: selBox,
+            railWidth: railW,
+            railGap: railGap,
+            railHeight: railHeight,
+            chipBlockHeight: chipBlockH,
+            bottomPadding: 0,
+            isMultiActive: multi
+        )
+        let soloChipRect = CGRect(
+            x: canvasMidX + layout.soloChipOffsetX - selBox.width / 2,
+            y: canvasSize.height + layout.soloChipOffsetY - PanelMetrics.chipH,
+            width: selBox.width,
+            height: PanelMetrics.chipH
+        )
+        let railRect = CGRect(
+            x: canvasMidX + layout.railOffsetX - railW / 2,
+            y: canvasSize.height + layout.railOffsetY - railHeight,
+            width: railW,
+            height: railHeight
+        )
+
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .frame(width: canvasSize.width, height: canvasSize.height)
+
+            FluidSlideHost(
+                canvasSize: canvasSize,
+                targetRect: soloChipRect,
+                targetOpacity: multi ? 0 : 1,
+                isInteractive: !multi && !isHidden,
+                animate: animateMorph,
+                snapEpoch: snapEpoch
+            ) {
+                soloChip()
+                    .frame(width: selBox.width, height: PanelMetrics.chipH)
+            }
+            .frame(width: canvasSize.width, height: canvasSize.height)
+
+            FluidSlideHost(
+                canvasSize: canvasSize,
+                targetRect: railRect,
+                targetOpacity: multi ? 1 : 0,
+                targetScaleX: multi ? 1 : RailSoloMorphPolicy.collapsedRailScaleX,
+                isInteractive: multi && !isHidden,
+                animate: animateMorph,
+                snapEpoch: snapEpoch
+            ) {
+                rail()
+                    .frame(width: railW, height: railHeight, alignment: .topLeading)
+            }
+            .frame(width: canvasSize.width, height: canvasSize.height)
+
+            card(layout.cardRect)
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
+    }
+}
+
+/// `.rail` 模式下仅观察单张卡片 `LiveFrameBox` 的叶子视图：
+/// 15–30fps 实时流帧更新只重绘本叶子与 `FluidApertureCardView.liveLayer.contents`，绝不触发 `PreviewPanelView` 或 `ChipRailList` 重算 ✓
+private struct RailApertureCardLeaf: View {
+    let record: WindowRecord
+    let bundleID: String?
+    let canvasSize: CGSize
+    let targetRect: CGRect
+    let isHidden: Bool
+    let animateMorph: Bool
+    let morphAnim: Animation?
+    let snapEpoch: Int
+    let staticImage: CGImage?
+    @ObservedObject var liveBox: LiveFrameBox
+    let close: () -> Void
+    let minimize: () -> Void
+    let zoom: () -> Void
+    let onTap: () -> Void
+
+    private static let visualScale: CGFloat = 1.05
+
+    var body: some View {
+        let liveFrame: CGImage? = (!isHidden && !record.isMinimized && LivePreviewPool.enabled)
+            ? liveBox.image
+            : nil
+        let fallbackIcon: NSImage? = (!isHidden && staticImage == nil && liveFrame == nil)
+            ? IconProvider.art(for: record.pid, bundleID: bundleID).image
+            : nil
+        let vw = targetRect.width * Self.visualScale
+        let vh = targetRect.height * Self.visualScale
+        let visualRect = CGRect(
+            x: targetRect.midX - vw / 2,
+            y: targetRect.maxY - vh,
+            width: vw,
+            height: vh
+        )
+
+        ZStack(alignment: .topLeading) {
+            FluidApertureCardView(
+                canvasSize: canvasSize,
+                targetRect: targetRect,
+                visualScale: Self.visualScale,
+                cornerRadius: PanelMetrics.rThumb,
+                shadowLevel: .thumbLift,
+                isHidden: isHidden,
+                isMinimized: record.isMinimized,
+                isActive: true,
+                animateMorph: animateMorph,
+                snapEpoch: snapEpoch,
+                staticImage: staticImage,
+                liveFrame: liveFrame,
+                fallbackIcon: fallbackIcon,
+                contentScale: PanelScreen.scale
+            )
+            .frame(width: canvasSize.width, height: canvasSize.height)
+            .allowsHitTesting(false)
+
+            if !isHidden {
+                Color.clear
+                    .frame(width: max(visualRect.width, 1), height: max(visualRect.height, 1))
+                    .contentShape(Rectangle())
+                    .onTapGesture { onTap() }
+                    .offset(x: visualRect.minX, y: visualRect.minY)
+                    .animation(morphAnim, value: visualRect)
+            }
+
+            if !isHidden,
+               targetRect.width >= PanelMetrics.thumbLightsMinW,
+               targetRect.height >= PanelMetrics.thumbLightsMinH {
+                ZStack(alignment: .topLeading) {
+                    Color.clear.frame(width: 1, height: 1)
+                    TrafficLights(
+                        wid: record.wid,
+                        close: close,
+                        minimize: minimize,
+                        zoom: zoom,
+                        dimmed: false,
+                        closeDisabled: record.pid == ProcessInfo.processInfo.processIdentifier,
+                        minimizeDisabled: record.isMinimized
+                    )
+                    .fixedSize()
+                    .padding(.top, 8)
+                    .padding(.leading, 9)
+                }
+                .frame(width: 1, height: 1, alignment: .topLeading)
+                .offset(x: visualRect.minX, y: visualRect.minY)
+                .animation(morphAnim, value: visualRect)
+            }
+
+            if !isHidden, record.isMinimized {
+                ZStack(alignment: .topTrailing) {
+                    Color.clear.frame(width: 1, height: 1)
+                    HStack(spacing: 4) {
+                        Image(systemName: "minus.circle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(PanelColors.tlMin)
+                        Text("已最小化")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.92))
+                    }
+                    .fixedSize()
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.black.opacity(0.55))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                            )
+                    )
+                    .padding(8)
+                    .allowsHitTesting(false)
+                }
+                .frame(width: 1, height: 1, alignment: .topTrailing)
+                .offset(x: visualRect.maxX, y: visualRect.minY)
+                .animation(morphAnim, value: visualRect)
+            }
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
+    }
+}
+
+private struct RailSoloChipView: View {
+    let record: WindowRecord
+    let bundleID: String?
+    let width: CGFloat
+    let isHidden: Bool
+
+    private var displayTitle: String {
+        PanelLayout.title(WindowTitle.display(raw: record.title, bundleID: bundleID))
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(nsImage: IconProvider.art(for: record.pid, bundleID: bundleID).smallImage)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: PanelMetrics.chipIcon, height: PanelMetrics.chipIcon)
+                .clipShape(RoundedRectangle(cornerRadius: PanelMetrics.chipIcon * 0.30, style: .continuous))
+                .saturation(record.isMinimized ? 0 : 1)
+                .opacity(record.isMinimized ? 0.60 : 1)
+            Text(displayTitle)
+                .font(.system(size: PanelMetrics.titleSize, weight: .regular))
+                .foregroundStyle(PanelColors.thumbTitle)
+                .opacity(record.isMinimized ? 0.88 : 1)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if record.isMinimized {
+                chipMinimizeBadge(opacity: 0.95)
+            }
+            Circle()
+                .fill(PanelColors.chipDotOn)
+                .frame(width: PanelMetrics.chipDot, height: PanelMetrics.chipDot)
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 10)
+        .padding(.vertical, 3)
+        .background(Capsule(style: .continuous).fill(PanelColors.chipBg))
+        .overlay(chipCapsuleBorder(PanelColors.chipBorder, minimized: record.isMinimized))
+        .frame(width: width, height: PanelMetrics.chipH)
+        .shadow(color: .black.opacity(isHidden ? 0 : 0.10), radius: isHidden ? 0 : 3, y: isHidden ? 0 : 1)
+    }
+}
+
 /// **芯片轨道**(ADR-0017)—— 与现行「卡片行」完全隔离的第二套组内呈现。
 ///
 /// 什么时候用:设置里 `panel.windowLayout == .rail`,且这一组**多于 1 扇窗**
@@ -2429,7 +2688,6 @@ struct ChipRailList: View {
 
     var body: some View {
         rail
-            .transaction { $0.animation = nil }
             .onAppear {
                 runtimeBox.allowScrollAfter = CFAbsoluteTimeGetCurrent() + 0.30
                 var t = Transaction(); t.disablesAnimations = true
@@ -2504,14 +2762,14 @@ struct ChipRailList: View {
 
     @ViewBuilder
     private var rail: some View {
-        let lane: CGFloat = collapsed ? 0 : PanelMetrics.chipRailWidth
-        let height: CGFloat = collapsed ? 0 : railHeight
+        let lane: CGFloat = PanelMetrics.chipRailWidth
+        let height: CGFloat = railHeight
         let step = PanelMetrics.chipRailStep
         let oneSet = CGFloat(windows.count) * step
         let fits = self.fits
-        let offsetY: CGFloat = collapsed ? 0 : (fits
+        let offsetY: CGFloat = fits
             ? (height - oneSet) / 2
-            : -CGFloat(viewPos) * step)
+            : -CGFloat(viewPos) * step
         let showTop = !collapsed && !fits && viewPos > 0
         let showBottom = !collapsed && !fits && viewPos + slotCount < windows.count
         let indexed = Array(windows.enumerated())
@@ -2527,15 +2785,12 @@ struct ChipRailList: View {
                                 : .opacity.combined(with: .scale(scale: 0.90))))
                 }
             }
-            // ★ 2026-12-16：换组/换环窗口期直接传 nil，避免内层 `.animation` 覆盖外层 `.transaction`
-            //   在「多窗 App → 多窗 App」切组时把整列芯片拆建放进 0.28s 弹簧事务 ✓
-            .animation(suppressExitAnimation
-                       ? nil
-                       : MotionPolicy.animation(.spring(response: 0.28, dampingFraction: 0.86)),
-                       value: windows.map(\.wid))
-            .transaction { t in
-                if suppressExitAnimation { t.animation = nil }
-            }
+            // ★ 仅同组关窗重排（!suppressExitAnimation）才驱动列表删行弹簧；换组/单多窗切换时锁定常值 0，
+            //   既不拆建动画，也不拦截外层 `.offset`/`.opacity`/`.scaleEffect` 的整体滑入事务 ✓
+            .animation(
+                MotionPolicy.animation(.spring(response: 0.28, dampingFraction: 0.86)),
+                value: suppressExitAnimation ? 0 : windows.count
+            )
             .frame(width: lane, alignment: .topLeading)
             .offset(y: offsetY)
         }
@@ -2558,7 +2813,6 @@ struct ChipRailList: View {
                 list
             }
         }
-        .opacity(collapsed ? 0 : 1)
         .allowsHitTesting(!collapsed)
         .overlay(alignment: .top) { edgeBand(up: false) }
         .overlay(alignment: .bottom) { edgeBand(up: true) }

@@ -107,6 +107,7 @@ struct SettingsView: View {
     /// 打开的未启动环名单编辑器(nil = 关着)。白/黑共用一个编辑器视图
     @State private var launchEditor: LaunchListEditor.Kind?
     @AppStorage(Keys.panelPinOnRelease) private var pinPanel = KeyDefaults.pinOnRelease
+    @AppStorage(Keys.appShowInMenuBar) private var showInMenuBar = KeyDefaults.showInMenuBar
     @AppStorage(Keys.switchIncludeMinimized) private var includeMinimized = KeyDefaults.includeMinimized
     @AppStorage(Keys.ringAutoQuitZombies) private var autoQuitZombies = KeyDefaults.autoQuitZombies
     @AppStorage(Keys.switchAutoReturnFocus) private var autoReturnFocus = KeyDefaults.autoReturnFocus
@@ -461,6 +462,10 @@ struct SettingsView: View {
             SettingsGroup(label: "应用与面板", icon: "macwindow", anchor: Page.general.anchor("应用与面板")) {
                 SettingsRow(title: "登录时启动", desc: "关闭后需手动启动。") {
                     BeamSwitch(isOn: $store.launchAtLogin)
+                }
+                SettingsRow(title: "显示在菜单栏",
+                            desc: "隐藏后可从聚焦搜索或「应用程序」再次打开 Glance，或在面板唤起时按 ? 进入设置。") {
+                    BeamSwitch(isOn: $showInMenuBar)
                 }
                 SettingsRow(title: "黑名单",
                             desc: "在运行的 App 只要在这里,即使有窗也不进切换器。") {
