@@ -31,6 +31,7 @@ enum NativeDockTakeover {
         lock.lock()
         suppressRestoreForSelfRelaunch = true
         lock.unlock()
+        NativeGestureTakeover.markSelfRelaunching()
     }
 
     // MARK: - 公开入口
@@ -327,6 +328,11 @@ enum NativeDockTakeover {
     ///
     /// 异步路径挂 `terminationHandler`：若 `killall Dock` 因 Dock 正处于上次退出的重启间隙而扑空（非 0 退出码），
     /// 0.7s 后最多补发一次重试，确保新拉起的 Dock 进程读取到最新偏好。
+    /// 供同层接管器（如 `NativeGestureTakeover`）复用的原生 Dock 重载入口，避免重复实现 `killall Dock` 与重试逻辑。
+    nonisolated static func reloadDockProcessIfNeeded(waitForExit: Bool) {
+        reloadDockProcess(waitForExit: waitForExit)
+    }
+
     private nonisolated static func reloadDockProcess(waitForExit: Bool, allowRetry: Bool = true) {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/killall")

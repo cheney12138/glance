@@ -16,6 +16,7 @@ final class GlanceAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     var onReopen: (() -> Void)?
+    var onWillTerminate: (() -> Void)?
 
     private var didFinishLaunching = false
     private var didTrigger = false
@@ -31,6 +32,7 @@ final class GlanceAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
         ThreeFingerTap.shared.stop(reason: "应用退出")
         NativeDockGuard.shared.stop()
     }
@@ -50,7 +52,30 @@ private final class LaunchGate {
     var statusBarController: StatusBarPopoverController?
     var wakeObservers: [NSObjectProtocol] = []
     var wakeVerifyWorkItem: DispatchWorkItem?
+    var sleepTrimObservers: [NSObjectProtocol] = []
+    var memoryPressureSource: DispatchSourceMemoryPressure?
     var reopenObserver: NSObjectProtocol?
+    var stageGestureTakeoverObserver: NSObjectProtocol?
+
+    func stopSystemListeners() {
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for token in sleepTrimObservers { wsCenter.removeObserver(token) }
+        sleepTrimObservers.removeAll()
+        for token in wakeObservers { wsCenter.removeObserver(token) }
+        wakeObservers.removeAll()
+        wakeVerifyWorkItem?.cancel()
+        wakeVerifyWorkItem = nil
+        if let reopenObserver {
+            DistributedNotificationCenter.default().removeObserver(reopenObserver)
+            self.reopenObserver = nil
+        }
+        if let stageGestureTakeoverObserver {
+            NotificationCenter.default.removeObserver(stageGestureTakeoverObserver)
+            self.stageGestureTakeoverObserver = nil
+        }
+    }
 }
 
 // Glance 入口。T1 范围:菜单栏图标 + 设置占位 + 退出。
@@ -113,6 +138,7 @@ struct GlanceApp: App {
     private let panelController = PanelController()
     private let dockController = DockController()
     private let dockEdgeSensor = DockEdgeSensor()
+    private let stageController = StageController()
 
     var body: some Scene {
         let _ = {
@@ -121,6 +147,12 @@ struct GlanceApp: App {
             }
             appDelegate.onReopen = {
                 showSettings()
+            }
+            appDelegate.onWillTerminate = { [launchGate, stageController] in
+                if stageController.isVisible || stageController.isInteractiveOverlayVisible {
+                    stageController.dismiss()
+                }
+                launchGate.stopSystemListeners()
             }
         }()
 
@@ -153,6 +185,7 @@ struct GlanceApp: App {
         .onChange(of: permissions.allGranted) { _, granted in
             if granted {
                 hotkeys.start(); scheduleWarmup()
+                ThreeFingerTap.shared.refreshStageSwipeConfig()
                 ThreeFingerTap.shared.start()
                 if self.permissionWindowShown && Keys.onboardingCompleted {
                     dismissWindow(id: "permissions")
@@ -160,6 +193,9 @@ struct GlanceApp: App {
                 }
             } else {
                 hotkeys.closePermissionGate()
+                if stageController.isVisible || stageController.isInteractiveOverlayVisible {
+                    stageController.dismiss()
+                }
                 if permissions.hasCheckedSinceLaunch {
                     showPermissions()
                 }
@@ -303,7 +339,37 @@ struct GlanceApp: App {
         // (见 NativeSwitcherHotkeys),这件事与权限是否齐备无关
         NativeHotkeyGuards.install()
         NativeHotkeys.restoreAll()
+        // 先于 Dock 恢复运行；若 Dock 同时开启，合并为单次 killall Dock 避免双闪
+        var pendingDockReloadFromGesture = NativeGestureTakeover.recoverDirtyTakeoverOnLaunchIfNeeded(reloadDock: !Keys.isDockEnabled)
+        let launchMcEnabled = StagePolicy.isTakeoverEnabled()
+        let launchExposeEnabled = StagePolicy.isAppExposeTakeoverEnabled()
+        if launchMcEnabled || launchExposeEnabled {
+            pendingDockReloadFromGesture = NativeGestureTakeover.apply(
+                missionControlEnabled: launchMcEnabled,
+                appExposeEnabled: launchExposeEnabled,
+                reloadDock: !Keys.isDockEnabled
+            ) || pendingDockReloadFromGesture
+        }
         NativeDockTakeover.recoverDirtyTakeoverOnLaunchIfNeeded()
+        launchGate.stageGestureTakeoverObserver = NotificationCenter.default.addObserver(
+            forName: .glanceStageGestureTakeoverDidChange,
+            object: nil,
+            queue: .main
+        ) { [permissions] _ in
+            Task { @MainActor in
+                let mcEnabled = StagePolicy.isTakeoverEnabled()
+                let exposeEnabled = StagePolicy.isAppExposeTakeoverEnabled()
+                NativeGestureTakeover.apply(
+                    missionControlEnabled: mcEnabled,
+                    appExposeEnabled: exposeEnabled,
+                    reloadDock: true
+                )
+                ThreeFingerTap.shared.refreshStageSwipeConfig()
+                if (mcEnabled || exposeEnabled) && permissions.allGranted {
+                    ThreeFingerTap.shared.start()
+                }
+            }
+        }
         permissions.refresh()
         // ★ 弹窗决策帄到 onChange(见权限 Window 的注释):这里只记读数供对账
         glog("[权限] 启动读数 AX=\(permissions.accessibilityGranted) 录屏=\(permissions.screenCaptureGranted)")
@@ -430,6 +496,33 @@ struct GlanceApp: App {
             panelController?.invalidateThreeFingerDoubleTapSession()
             panelController?.requestLaunchRing()   // ⚠️ 只记意图:此刻 launchables 还是上一局的
         }
+        // ★ 自由排窗工作台（Stage 1）手势、逃生口与快捷键装配
+        stageController.onShowNativeMissionControlEscape = {
+            NativeDockGuard.shared.notifySystemGesture(reason: "Stage 逃生口进原生调度中心")
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Mission Control.app"))
+        }
+        ThreeFingerTap.shared.isStageSwipeEnabled = { StagePolicy.isTakeoverEnabled() }
+        ThreeFingerTap.shared.isStageAppExposeSwipeEnabled = { StagePolicy.isAppExposeTakeoverEnabled() }
+        ThreeFingerTap.shared.stageOverlayMode = { [weak stageController] in
+            stageController?.overlayModeNonisolated ?? .none
+        }
+        ThreeFingerTap.shared.isStageVisible = { [weak stageController] in
+            stageController?.isInteractiveOverlayVisibleNonisolated ?? false
+        }
+        ThreeFingerTap.shared.stageSwipeRequiredFingers = { NativeGestureTakeover.effectiveFingerCount() }
+        ThreeFingerTap.shared.onStageSwipeEvent = { [weak stageController] event in
+            stageController?.handleSwipeEvent(event)
+        }
+        ThreeFingerTap.shared.refreshStageSwipeConfig()
+        hotkeys.onStageToggle = { [weak stageController] in
+            stageController?.toggle()
+        }
+        hotkeys.onStageUndoClear = { [weak stageController] in
+            stageController?.undoFocusClear()
+        }
+        hotkeys.onStageQuickApply = { [weak stageController] idx in
+            stageController?.quickApplyTemplate(atOneBasedIndex: idx)
+        }
         // ★ 门禁(2026-11-09 用户实报「没给权限三指也能唤起」):三指/四指走
         //   MultitouchSupport,**不需要辅助功能权限** —— 启动就缺权时不能装它。
         //   Trigger 禁引 PermissionMonitor ⇒ 由 App 层在这里决定装不装。
@@ -448,17 +541,21 @@ struct GlanceApp: App {
             hotkeys?.isPinnedSession ?? false
         }
         panelController.onOpenCheatSheet = { showCheatSheet() }
-        // 独立程序坞与切换器面板、边缘传感器、焦点归还的跨子系统互斥统一交由 InteractionArbiter 仲裁（ADR-0018）
+        // 独立程序坞、自由排窗工作台与切换器面板、边缘传感器、焦点归还的跨子系统互斥统一交由 InteractionArbiter 仲裁（ADR-0018）
         let arbiter = InteractionArbiter(
             hotkeys: hotkeys,
             panelController: panelController,
             dockController: dockController,
-            dockEdgeSensor: dockEdgeSensor
+            dockEdgeSensor: dockEdgeSensor,
+            stageController: stageController
         )
         launchGate.interactionArbiter = arbiter
         arbiter.wireAll()
         if permissions.allGranted { hotkeys.start(); scheduleWarmup() }
         syncDockSubsystem(permissionsGranted: permissions.allGranted)
+        if pendingDockReloadFromGesture {
+            NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: false)
+        }
         let wsCenter = NSWorkspace.shared.notificationCenter
         launchGate.wakeObservers = [
             NSWorkspace.didWakeNotification,
@@ -466,16 +563,65 @@ struct GlanceApp: App {
         ].map { name in
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { [launchGate, permissions] _ in
                 Task { @MainActor in
+                    ThreeFingerTap.shared.refreshStageSwipeConfig()
                     launchGate.wakeVerifyWorkItem?.cancel()
                     let item = DispatchWorkItem {
-                        guard Keys.isDockEnabled && permissions.allGranted else { return }
-                        NativeDockTakeover.verifyAndReapplyIfNeeded(glancePosition: Keys.currentDockPosition)
+                        guard permissions.allGranted else { return }
+                        if Keys.isDockEnabled {
+                            NativeDockTakeover.verifyAndReapplyIfNeeded(glancePosition: Keys.currentDockPosition)
+                        }
+                        let mcEnabled = StagePolicy.isTakeoverEnabled()
+                        let exposeEnabled = StagePolicy.isAppExposeTakeoverEnabled()
+                        if mcEnabled || exposeEnabled {
+                            NativeGestureTakeover.apply(
+                                missionControlEnabled: mcEnabled,
+                                appExposeEnabled: exposeEnabled,
+                                reloadDock: true
+                            )
+                        }
                     }
                     launchGate.wakeVerifyWorkItem = item
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
                 }
             }
         }
+        // 系统休眠 / 熄屏温和瘦身：仅在面板/托盘不可见时释放过期快照与已退出 PID 图标，保留热图供唤醒秒开
+        launchGate.sleepTrimObservers = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+        ].map { name in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
+                Task { @MainActor in
+                    guard !PanelStageProbe.isVisible() else { return }
+                    Snapshotter.shared.trimForSleep()
+                    IconProvider.reapTerminatedPIDs()
+                    DockAppsProvider.trimIconCache(keepingActiveCandidates: true)
+                }
+            }
+        }
+        // 系统内存压力监听：.warning 按热保留瘦身，.critical 全量释放可重建图像与色板缓存
+        let pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressureSource.setEventHandler { [weak pressureSource] in
+            guard let source = pressureSource else { return }
+            let isCritical = source.data.contains(.critical)
+            Task { @MainActor in
+                let beforeMB = Double(Snapshotter.shared.cacheMemoryBytes) / 1_048_576.0
+                Snapshotter.shared.trimForMemoryPressure(critical: isCritical)
+                if isCritical {
+                    ImageCacheRegistry.resetAll()
+                    IconTint.reset()
+                } else {
+                    ImageCacheRegistry.trimAll(keepingFraction: 0.5)
+                }
+                IconProvider.trimCaches(critical: isCritical)
+                DockAppsProvider.trimIconCache(keepingActiveCandidates: !isCritical)
+                let afterMB = Double(Snapshotter.shared.cacheMemoryBytes) / 1_048_576.0
+                glog(String(format: "[内存] 系统内存压力(%@) ⇒ 快照缓存 %.1fMB → %.1fMB，已同步瘦身图片/图标缓存",
+                            isCritical ? "critical" : "warning", beforeMB, afterMB))
+            }
+        }
+        pressureSource.resume()
+        launchGate.memoryPressureSource = pressureSource
         // 冷启动 +4s 空闲后拉起 Sparkle 24h 自动检查器：避开首局预热与冷扫屏，且不受 TCC 门禁影响
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
             UpdateChecker.start()
@@ -595,6 +741,9 @@ struct GlanceApp: App {
         //   扫屏(coldStartSweep)仍留 2.5s —— 那一支才是真贵的(百 ms 级 AX/CGWindowList/SCK)。
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [panelController] in
             panelController.prewarmPanels()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [stageController] in
+            stageController.prewarmOverlayIfNeeded()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             ThumbnailRefresher.shared.coldStartSweep()   // 这一支用不到 panelController ⇒ 别写 capture ✗

@@ -54,7 +54,7 @@ struct DockMetrics: Equatable, Sendable {
     var dot: CGFloat { max(4 * scale, 3) }
     var dotGap: CGFloat { 3 * scale }
     var dashHeight: CGFloat { dot * 0.6 }
-    var dotBottom: CGFloat { 7 * scale }
+    var dotBottom: CGFloat { 8.5 * scale }
     var dotLift: CGFloat { iconLift - selectionOverflow }
 
     var tally: WindowTally.Metrics {

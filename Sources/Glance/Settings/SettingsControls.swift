@@ -163,6 +163,76 @@ struct SettingsRow<Trailing: View>: View {
     }
 }
 
+/// 隶属于上方父设置项的嵌套子行（如「无窗应用」→「替代程序坞同步收纳」）。
+///
+/// 视觉语法：父行在子行展开时关闭自身 `hairline`，由本视图通过「左侧缩进 + 2pt 强调从属竖线 +
+/// `tabRail` 轻底圆角子卡 + `↳` 符号 + 底部共用发丝线」把父与子包成同一个配置单元，
+/// 一眼读出从属关系，避免子选项展开时像平级行一样突兀冒出。
+struct SettingsSubRow<Trailing: View>: View {
+    let title: String
+    var desc: String? = nil
+    var hairline: Bool = true
+    @ViewBuilder var trailing: Trailing
+    @State private var hovered = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 10) {
+                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                    .fill(SettingsTheme.beam.opacity(0.45))
+                    .frame(width: 2)
+                    .padding(.vertical, 3)
+
+                HStack(alignment: .center, spacing: SettingsMetrics.rowGap) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.turn.down.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(SettingsTheme.ink2.opacity(0.70))
+                            Text(title)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(SettingsTheme.ink.opacity(0.92))
+                        }
+                        if let desc {
+                            Text(desc)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SettingsTheme.ink2)
+                                .lineSpacing(3.5)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: SettingsMetrics.descMaxW - 24, alignment: .leading)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    trailing
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(hovered ? SettingsTheme.keyBg : SettingsTheme.tabRail)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(SettingsTheme.hairline, lineWidth: SettingsMetrics.hairline)
+                        )
+                }
+                .onHover { over in
+                    withAnimation(MotionPolicy.animation(SettingsMotion.hover)) { hovered = over }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 10)
+            .padding(.bottom, SettingsMetrics.rowPadY)
+
+            if hairline {
+                Rectangle()
+                    .fill(SettingsTheme.hairline)
+                    .frame(height: SettingsMetrics.hairline)
+            }
+        }
+    }
+}
+
 /// demo `.row-value`:右侧纯文本值(未开启 / 1.0.0 / 已授权)。
 struct RowValue: View {
     let text: String
@@ -459,26 +529,36 @@ struct SettingsTabRail: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 2) {
             ForEach(SettingsView.Page.allCases) { p in
                 tab(p)
                 if page == p {
-                    ForEach(p.groups, id: \.self) { g in
-                        subTab(page: p, group: g)
-                            // ★★ 2026-11-12 病例(用户实拍:「导航栏点击切换的时候…乱七八糟」):
-                            //   切页那一下旧页的子菜单走**默认过渡 = 淡出** ⇒ 旧文字还没淡完、
-                            //   新页子菜单已插入、下面的行还在下滑 ⇒ 三层叠在一起 = "叠影乱跳" ✗
-                            //   ⇒ 旧子菜单**瞬移退场**(removal .identity:不淡、不滑、立刻让位 ✓);
-                            //   新子菜单快速淡入(只动 opacity,不碰布局 ✓);行位移继续平滑下移 ✓
-                            //   舌头(puck)照常滑 —— 它挂在页面行上,与子菜单的过渡互不相干 ✓
-                            //
-                            // ★ 2026-11-25 改参数驱动(原来这里是 `.transition(.asymmetric(...))`):
-                            //   本机 `com.apple.universalAccess reduceMotion = 1`,SwiftUI 会把 `.transition`
-                            //   直接抹成瞬切 ⇒ 那段"新子菜单淡入"根本看不见 ✗
-                            //   换成 `submenuReveal`(opacity)后:旧子菜单仍**当帧让位**(布局瞬切、不淡出 ⇒ 不叠影 ✓),
-                            //   新子菜单按 `SettingsMotion.contentSwap` 柔和浮现 —— 不依赖框架的过渡处理 ✓
+                    // 子菜单作为父页的从属树枝：左侧连接竖线居中于父图标（x = sidebarRowPadX + 7.5pt），
+                    // 子项文字起于 x = sidebarRowPadX + 15 + 7 = 32pt，与一级标题逐像素左对齐；
+                    // 底部留 8pt 呼吸间隙，遵循格式塔接近原则，与下一个一级目录干净断开。
+                    VStack(alignment: .leading, spacing: 1) {
+                        ForEach(p.groups, id: \.self) { g in
+                            subTab(page: p, group: g)
+                        }
                     }
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(SettingsTheme.hairline.opacity(0.95))
+                            .frame(width: 1)
+                            .padding(.vertical, 5)
+                            .padding(.leading, SettingsMetrics.sidebarRowPadX + 7)
+                    }
+                    .padding(.top, 2)
+                    .padding(.bottom, 8)
                     .opacity(submenuReveal)
+                }
+                // 四段域间轻分隔：全局 / 三大核心模块 / 操控与快捷键 / 关于
+                if p == .general || p == .stage || p == .shortcut {
+                    Rectangle()
+                        .fill(SettingsTheme.hairline.opacity(0.55))
+                        .frame(height: SettingsMetrics.hairline)
+                        .padding(.horizontal, SettingsMetrics.sidebarRowPadX)
+                        .padding(.vertical, 5)
                 }
             }
             .padding(.horizontal, SettingsMetrics.sidebarInset)   // 选中块内缩,不贴侧栏边
@@ -518,7 +598,11 @@ struct SettingsTabRail: View {
             SidebarLinksFooter()
                 .padding(.horizontal, SettingsMetrics.sidebarInset)
         }
-        .onChange(of: page) { _, _ in
+        .onChange(of: page) { _, newPage in
+            // 跨页直跳（如「前往快捷键」按钮）在外部改写 page 时同步舌头位置
+            if puckPage != newPage {
+                withAnimation(MotionPolicy.animation(SettingsMotion.puck)) { puckPage = newPage }
+            }
             // 换页的子菜单淡入分两拍(与 SettingsView 的切页淡入同一套写法):
             //   第一拍归零 —— 用 `disablesAnimations` 的事务,保证旧子菜单**不淡出**当帧让位;
             //   第二拍淡回 —— 走 `SettingsMotion.contentSwap`,已被 `MotionPolicy` 纳管 ✓
@@ -548,18 +632,21 @@ struct SettingsTabRail: View {
             withAnimation(MotionPolicy.animation(SettingsMotion.puck)) { puckPage = p }
             selection = p.topAnchor   // 切页或重点当前页均回到页顶（确保「关于」页完整展示考拉 Logo 头图 ✓）
         } label: {
+            let isSelected = page == p
             HStack(spacing: 7) {
                 Image(systemName: p.icon)
-                    .font(.system(size: 12))
+                    .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
+                    .symbolRenderingMode(.hierarchical)
                     .frame(width: 15)
-                    .foregroundStyle(SettingsTheme.ink)
+                    .foregroundStyle(isSelected ? SettingsTheme.beam : SettingsTheme.ink2.opacity(0.82))
                 Text(p.rawValue)
-                    .font(.system(size: 13, weight: page == p ? .semibold : .medium))
-                    .foregroundStyle(SettingsTheme.ink)   // 主行未选也用墨色:页是"地方",层级必须压住组
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? SettingsTheme.ink : SettingsTheme.ink.opacity(0.82))
                 Spacer(minLength: 0)
             }
+            .animation(MotionPolicy.animation(SettingsMotion.tint), value: isSelected)
             .padding(.horizontal, SettingsMetrics.sidebarRowPadX)
-            .padding(.vertical, 7)
+            .padding(.vertical, 5.5)
             .background {
                 if puckPage == p {
                     // 选中块**内缩**(不随行全宽出血):System Settings/DockDoor 的侧栏做法,
@@ -582,30 +669,35 @@ struct SettingsTabRail: View {
         .focusEffectDisabled(!SettingsTheme.showsFocusRing)
     }
 
-    /// 组子菜单:缩进挂在页面行下,点击 = 页内滚到该组。选中 = 墨色加粗,不再铺块(避免与页面行的 puck 打架)
-    /// 层级三线拉开(2026-09-19 用户实评「主副菜单不够明显」,判据见 settings-spec §4-11):
-    /// 比主行小一档半(11.5 vs 13)、常规字重、未选与选中都灰(选中只加重转墨,不上色不上块)
-    ///
-    /// 2026-11-25:hover 淡底 + 按压微缩交给 `SettingsButtonStyle`(与全窗其余可点元素同一层手感),
-    /// 选中态的颜色变化走 `SettingsMotion.hover` —— 跟手反馈不能比指针慢一档 ✓
+    /// 组子菜单：缩进与父页标题文字严格共线（x = sidebarRowPadX + 15 + 7 = 32pt），
+    /// 左侧以 `1pt` 树形连接线 + 当前项 `2pt` 强调色短标呈现从属关系，避免子项字重压过下一级主目录。
     private func subTab(page p: SettingsView.Page, group g: String) -> some View {
         let id = p.anchor(g)
-        return Button {
-            selection = id
-        } label: {
-            Text(g)
-                .font(.system(size: 11.5, weight: selection == id ? .semibold : .regular))
-                .foregroundStyle(selection == id ? SettingsTheme.ink : SettingsTheme.ink2)
-                .padding(.leading, 22)          // 缩进:正好落在页面行文字的起点下
-                .padding(.trailing, 8)
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+        let isSelected = selection == id || (selection == p.topAnchor && g == p.groups.first)
+        return ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                .fill(SettingsTheme.beam)
+                .frame(width: 2, height: 12)
+                .opacity(isSelected ? 1 : 0)
+                .padding(.leading, SettingsMetrics.sidebarRowPadX + 6.5)
+
+            Button {
+                selection = id
+            } label: {
+                Text(g)
+                    .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? SettingsTheme.ink.opacity(0.94) : SettingsTheme.ink2.opacity(0.86))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(SettingsButtonStyle(scale: 0.98, hoverTint: true, cornerRadius: 6))
+            .focusEffectDisabled(!SettingsTheme.showsFocusRing)
+            .padding(.leading, SettingsMetrics.sidebarRowPadX + 15)
         }
-        .buttonStyle(SettingsButtonStyle(scale: 0.98, hoverTint: true, cornerRadius: 6))
-        .focusEffectDisabled(!SettingsTheme.showsFocusRing)
-        // 字重不可插值,颜色可以:选中/未选之间文字颜色淡入淡出
-        .animation(MotionPolicy.animation(SettingsMotion.hover), value: selection)
+        // 选中/未选之间文字颜色与竖线短标同步柔和过渡
+        .animation(MotionPolicy.animation(SettingsMotion.hover), value: isSelected)
     }
 }
 

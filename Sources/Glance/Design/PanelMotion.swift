@@ -255,6 +255,34 @@ enum PanelMotion {
         .easeOut(duration: max(0.05, Double(DebugFlags.summonPopMs) / 1000))
     }
 
+    // MARK: - 关窗即时动效(⌘W / 红绿灯关窗,与 ⌘Q 退场彻底区分)
+
+    /// 动效 A:GPU 预览卡向底部选中图标吸回(Tuck-in)
+    static let closeTuckDuration: Double = 0.28
+    static let closeTuckReducedDuration: Double = 0.12
+    static let closeTuckCleanupDelay: Double = 0.34
+    static let closeTuckScale: CGFloat = 0.24
+    static let closeTuckTiltDegrees: CGFloat = 16
+    static let closeTuckExtraDropY: CGFloat = 46
+
+    /// 动效 B:底部图标原地全彩弹性压扁-回弹承接(Squash & Stretch)
+    static let closeBounceDelay: Double = 0.10
+    static let closeBounceDownDuration: Double = 0.085
+    static let closeBounceOffsetY: CGFloat = 7
+    static let closeBounceScaleX: CGFloat = 1.07
+    static let closeBounceScaleY: CGFloat = 0.87
+    static let closeBounceReturn = Animation.spring(response: 0.30, dampingFraction: 0.48)
+
+    /// 动效 C:非主环无窗模式下关末窗,清晰二拍 + 向上轻抬 3D 后翻入背面收槽
+    static let closeFoldDelay: Double = 0.22
+    static let closeFoldSlotSpring = Animation.spring(response: 0.32, dampingFraction: 0.90)
+    static let closeFoldFinishDelay: Double = 0.48
+    static let closeFoldReducedDuration: Double = 0.12
+    static let closeFoldMaxAngle: Double = -105
+    static let closeFoldScale: CGFloat = 0.80
+    static let closeFoldOffsetY: CGFloat = -14
+    static let closeDismissDelay: Double = 0.28
+
 }
 
 

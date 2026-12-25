@@ -13,6 +13,7 @@ final class InteractionArbiter {
     private let panelController: PanelController
     private let dockController: DockController
     private let dockEdgeSensor: DockEdgeSensor
+    private let stageController: StageController
 
     /// 重入保护：防止 `dockEdgeSensor.onCloseDock -> dockController.dismiss -> onDidDismiss -> notifyDockClosedExternally`
     /// 形成无意义的二次重入。
@@ -22,30 +23,39 @@ final class InteractionArbiter {
         hotkeys: HotkeyTapCenter,
         panelController: PanelController,
         dockController: DockController,
-        dockEdgeSensor: DockEdgeSensor
+        dockEdgeSensor: DockEdgeSensor,
+        stageController: StageController
     ) {
         self.hotkeys = hotkeys
         self.panelController = panelController
         self.dockController = dockController
         self.dockEdgeSensor = dockEdgeSensor
+        self.stageController = stageController
     }
 
-    /// 是否有任何预览舞台在台上（供 `Snapshotter` 预拍门禁退让，覆盖 ⌘Tab 与 Dock 托盘两边）。
+    /// 是否有任何预览舞台在台上（供 `Snapshotter` 预拍门禁退让，覆盖 ⌘Tab、Dock 托盘与自由排窗工作台）。
     var isPreviewStageBusy: Bool {
-        panelController.isStageActive || dockController.isTrayVisible
+        panelController.isStageActive
+            || dockController.isTrayVisible
+            || stageController.isInteractiveOverlayVisible
     }
 
     /// 是否有任何前景交互在进行（供 `FocusReturnOnWindowClose` 抑制中途抢焦）。
     var isAnyInteractionBusy: Bool {
         panelController.isVisible
             || dockController.isInteractionActive
+            || stageController.isInteractiveOverlayVisible
+            || stageController.isApplyingLayout
             || hotkeys.state == .navigating
             || MoveFocusedWindowToNextScreen.isInFlight
     }
 
-    /// 边缘传感器是否应被抑制（切换器面板或导航热键活跃时禁止误触程序坞）。
+    /// 边缘传感器是否应被抑制（切换器面板、导航热键或自由排窗工作台活跃时禁止误触程序坞）。
     var isDockEdgeSuppressed: Bool {
-        panelController.isVisible || hotkeys.state == .navigating
+        panelController.isVisible
+            || stageController.isInteractiveOverlayVisible
+            || stageController.isApplyingLayout
+            || hotkeys.state == .navigating
     }
 
     /// 将所有跨子系统互斥、感知与让路钩子统一接入本仲裁器（幂等，在启动装配时调一次）。
@@ -56,14 +66,36 @@ final class InteractionArbiter {
         FocusReturnOnWindowClose.shared.isInteractionBusy = { [weak self] in
             self?.isAnyInteractionBusy ?? false
         }
-        dockController.isReserveGuardSuppressed = {
-            MoveFocusedWindowToNextScreen.isInFlight
+        dockController.isReserveGuardSuppressed = { [weak stageController] in
+            MoveFocusedWindowToNextScreen.isInFlight || (stageController?.isApplyingLayout ?? false)
         }
         MoveFocusedWindowToNextScreen.onWillMoveWindows = { [weak dockController] _, wids in
             dockController?.suppressReserveGuardDuringExternalMove(wids: wids)
         }
         MoveFocusedWindowToNextScreen.onDidMoveWindows = { [weak dockController] _, wids in
             dockController?.suppressReserveGuardDuringExternalMove(wids: wids)
+        }
+
+        stageController.reservedVisibleFrameProvider = { [weak dockController] screen in
+            dockController?.reservedQuartzVisibleFrame(for: screen)
+        }
+        stageController.onWillOpen = { [weak self] in
+            self?.yieldSwitcherAndDockForStage()
+        }
+        stageController.onWillCommitWindows = { [weak dockController] wids in
+            dockController?.suppressReserveGuardDuringExternalMove(wids: wids)
+        }
+        stageController.onDidCommitWindows = { [weak dockController] wids in
+            dockController?.suppressReserveGuardDuringExternalMove(wids: wids)
+        }
+        stageController.onKeyboardCaptureChanged = { [weak hotkeys] active in
+            hotkeys?.setStageKeyboardActive(active)
+        }
+        hotkeys.onStageKeyDown = { [weak stageController] keyCode, flags in
+            stageController?.handleGlobalKeyDown(keyCode: keyCode, cgFlags: flags) ?? false
+        }
+        NativeDockGuard.shared.onMissionControlShortcut = { [weak stageController] in
+            stageController?.dismiss()
         }
 
         dockController.onWillOpen = { [weak self] in
@@ -102,8 +134,11 @@ final class InteractionArbiter {
         }
     }
 
-    /// 切换器（⌘Tab / ⌘` / 三指 / 四指）唤起前，按当前运行态让程序坞退让。
-    func yieldDockForSwitcher(reason: String) {
+    /// 切换器（⌘Tab / ⌘` / 三指 / 四指）唤起前，按当前运行态让程序坞与自由排窗工作台退让。
+    func yieldDockForSwitcher(reason: String, dismissStage: Bool = true) {
+        if dismissStage && stageController.isInteractiveOverlayVisible {
+            stageController.dismiss()
+        }
         let effectiveMode: DockDisplayMode = dockController.isAlwaysOnActive
             ? Keys.currentDockDisplayMode
             : .autoHide
@@ -119,8 +154,19 @@ final class InteractionArbiter {
         }
     }
 
-    /// 程序坞唤起前，若 ⌘Tab 面板正开着则取消它。
+    /// 自由排窗工作台唤起前，收起 ⌘Tab 面板并让程序坞按既有策略退让。
+    private func yieldSwitcherAndDockForStage() {
+        if panelController.isVisible {
+            panelController.handle(.cancel)
+        }
+        yieldDockForSwitcher(reason: "自由排窗工作台唤起互斥", dismissStage: false)
+    }
+
+    /// 程序坞唤起前，若 ⌘Tab 面板或自由排窗工作台正开着则让位收起。
     private func yieldSwitcherForDock() {
+        if stageController.isInteractiveOverlayVisible {
+            stageController.dismiss()
+        }
         if panelController.isVisible {
             panelController.handle(.cancel)
         }

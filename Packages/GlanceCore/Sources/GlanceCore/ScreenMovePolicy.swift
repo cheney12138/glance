@@ -68,6 +68,8 @@ public enum ScreenMovePolicy {
         case preserveTiledProportion
         case fitToTarget
         case keepSize
+        /// 按原始 `planned.frame` 精确原位恢复，不做 `.fillScreen` 居中、贴边重算或单屏夹紧。
+        case exactFrame
     }
 
     /// `planFrame` 的纯函数输出：目标整点矩形、是否需要调整尺寸、以及此次尺寸意图。
@@ -305,6 +307,10 @@ public enum ScreenMovePolicy {
                                                achieved: CGSize,
                                                in target: CGRect,
                                                overflowRule: OverflowRule) -> CGPoint {
+        if planned.intent == .exactFrame {
+            return CGPoint(x: planned.frame.minX.rounded(), y: planned.frame.minY.rounded())
+        }
+
         if achieved.width > target.width + 2 || achieved.height > target.height + 2 {
             let x: CGFloat
             if achieved.width > target.width + 2 {

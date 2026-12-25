@@ -27,43 +27,76 @@ let coreAllowedImports: Set<String> = ["Foundation", "CoreGraphics", "Carbon", "
 let forbiddenSymbols: [String: [String]] = [
     "Design": ["PanelController", "PanelView", "PreviewPanelView", "DockController", "DockStripView", "DockTrayView",
                "SettingsStore", "SettingsView", "PermissionMonitor", "PermissionGuideView",
-               "HotkeyTapCenter", "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "DockEdgeSensor",
+               "HotkeyTapCenter", "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "NativeGestureTakeover", "DockEdgeSensor",
+               "StageController", "StageOverlayWindow", "StageLayoutExecutor", "StageLayoutStore",
+               "StageWorkbenchView", "StageCanvasView", "StageTopBarView", "StageBottomPoolView",
+               "StageUndoToastView", "StageMetrics",
                "WindowEnumerator", "Snapshotter", "MruEvidence", "WindowFocuser", "CmdClickFix"],
     "Diagnostics": ["PanelController", "PanelView", "PreviewPanelView", "DockController", "DockStripView", "DockTrayView",
                     "SettingsStore", "SettingsView", "PermissionMonitor", "PermissionGuideView",
-                    "HotkeyTapCenter", "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "DockEdgeSensor",
+                    "HotkeyTapCenter", "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "NativeGestureTakeover", "DockEdgeSensor",
+                    "StageController", "StageOverlayWindow", "StageLayoutExecutor", "StageLayoutStore",
+                    "StageWorkbenchView", "StageCanvasView", "StageTopBarView", "StageBottomPoolView",
+                    "StageUndoToastView", "StageMetrics",
                     "WindowEnumerator", "Snapshotter", "MruEvidence", "WindowFocuser", "CmdClickFix",
                     "AppIconProvider", "PanelMetrics", "PanelColors", "PanelMotion", "MotionPolicy"],
     // 输入管线不许反向依赖 UI:面板通过闭包(onAction/onOpenDock)接线,不通过类型
     "Trigger": ["PanelController", "PanelView", "PreviewPanelView", "DockController", "DockStripView", "DockTrayView",
+                "StageController", "StageOverlayWindow", "StageLayoutExecutor", "StageLayoutStore",
+                "StageWorkbenchView", "StageCanvasView", "StageTopBarView", "StageBottomPoolView",
+                "StageUndoToastView", "StageMetrics",
                 "SettingsStore", "SettingsView", "PermissionMonitor", "PermissionGuideView",
                 "WindowEnumerator", "Snapshotter", "MruEvidence", "WindowFocuser", "CmdClickFix",
                 "AppIconProvider", "PanelMetrics", "PanelColors", "PanelMotion", "MotionPolicy"],
     "Inventory": ["PanelController", "PanelView", "PreviewPanelView", "DockController", "DockStripView", "DockTrayView",
                   "SettingsStore", "SettingsView", "PermissionMonitor", "PermissionGuideView",
-                  "HotkeyTapCenter", "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "DockEdgeSensor",
+                  "HotkeyTapCenter", "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "NativeGestureTakeover", "DockEdgeSensor",
+                  "StageController", "StageOverlayWindow", "StageLayoutExecutor", "StageLayoutStore",
+                  "StageWorkbenchView", "StageCanvasView", "StageTopBarView", "StageBottomPoolView",
+                  "StageUndoToastView", "StageMetrics",
                   "WindowFocuser", "CmdClickFix", "AppIconProvider", "PanelMetrics", "PanelColors",
                   "PanelMotion", "MotionPolicy"],
     "Focus": ["PanelController", "PanelView", "PreviewPanelView", "DockController", "DockStripView", "DockTrayView",
               "SettingsStore", "SettingsView", "PermissionMonitor", "PermissionGuideView",
-              "HotkeyTapCenter", "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "DockEdgeSensor",
+              "HotkeyTapCenter", "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "NativeGestureTakeover", "DockEdgeSensor",
+              "StageController", "StageOverlayWindow", "StageLayoutExecutor", "StageLayoutStore",
+              "StageWorkbenchView", "StageCanvasView", "StageTopBarView", "StageBottomPoolView",
+              "StageUndoToastView", "StageMetrics",
               "WindowEnumerator", "Snapshotter", "MruEvidence", "AppIconProvider", "PanelMetrics",
               "PanelColors", "PanelMotion", "MotionPolicy"],
-    // 面板可以要 Design/Inventory/Focus 与 Trigger 的 Action 词表;不许碰设置、权限与独立 Dock 模块
+    // 面板可以要 Design/Inventory/Focus 与 Trigger 的 Action 词表;不许碰设置、权限与独立 Dock / Stage 模块
     "Panel": ["SettingsStore", "SettingsView", "PermissionMonitor", "PermissionGuideView",
-              "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "DockEdgeSensor",
-              "DockController", "DockStripView", "DockTrayView", "DockMetrics"],
-    // 独立 Dock 模块与 Panel 硬隔离(ADR-0018):可复用 Design/Inventory/Focus,严禁碰 Panel/Trigger/Settings/Permissions
+              "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "NativeGestureTakeover", "DockEdgeSensor",
+              "DockController", "DockStripView", "DockTrayView", "DockMetrics",
+              "StageController", "StageOverlayWindow", "StageLayoutExecutor", "StageLayoutStore",
+              "StageWorkbenchView", "StageCanvasView", "StageTopBarView", "StageBottomPoolView",
+              "StageUndoToastView", "StageMetrics"],
+    // 独立 Dock 模块与 Panel / Stage 硬隔离(ADR-0018):可复用 Design/Inventory/Focus,严禁碰 Panel/Stage/Trigger/Settings/Permissions
     "Dock": ["PanelController", "PanelView", "PreviewPanelView", "HotkeyTapCenter",
+             "StageController", "StageOverlayWindow", "StageLayoutExecutor", "StageLayoutStore",
+             "StageWorkbenchView", "StageCanvasView", "StageTopBarView", "StageBottomPoolView",
+             "StageUndoToastView", "StageMetrics",
              "SettingsStore", "SettingsView", "PermissionMonitor", "PermissionGuideView",
-             "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "DockEdgeSensor"],
-    // 设置窗可以要 Design/Permissions 与核;不许碰面板、Dock 与清点
+             "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard", "NativeGestureTakeover", "DockEdgeSensor"],
+    // 自由排窗工作台（Stage 1）与 Panel / Dock / Trigger / Settings / Permissions 硬隔离
+    "Stage": ["PanelController", "PanelView", "PreviewPanelView",
+              "DockController", "DockStripView", "DockTrayView", "DockMetrics",
+              "SettingsStore", "SettingsView", "PermissionMonitor", "PermissionGuideView",
+              "HotkeyTapCenter", "NativeHotkeyGuards", "NativeDockTakeover", "NativeDockGuard",
+              "NativeGestureTakeover", "DockEdgeSensor"],
+    // 设置窗可以要 Design/Permissions 与核;不许碰面板、Dock、Stage 与清点
     "Settings": ["PanelController", "PanelView", "PreviewPanelView", "DockController", "DockStripView", "DockTrayView",
-                 "HotkeyTapCenter", "NativeDockTakeover", "NativeDockGuard", "DockEdgeSensor",
+                 "StageController", "StageOverlayWindow", "StageLayoutExecutor", "StageLayoutStore",
+                 "StageWorkbenchView", "StageCanvasView", "StageTopBarView", "StageBottomPoolView",
+                 "StageUndoToastView", "StageMetrics",
+                 "HotkeyTapCenter", "NativeDockTakeover", "NativeDockGuard", "NativeGestureTakeover", "DockEdgeSensor",
                  "WindowEnumerator", "Snapshotter", "MruEvidence", "WindowFocuser", "CmdClickFix"],
     "Permissions": ["PanelController", "PanelView", "PreviewPanelView", "DockController", "DockStripView", "DockTrayView",
+                    "StageController", "StageOverlayWindow", "StageLayoutExecutor", "StageLayoutStore",
+                    "StageWorkbenchView", "StageCanvasView", "StageTopBarView", "StageBottomPoolView",
+                    "StageUndoToastView", "StageMetrics",
                     "SettingsStore", "SettingsView", "HotkeyTapCenter", "NativeHotkeyGuards",
-                    "NativeDockTakeover", "NativeDockGuard", "DockEdgeSensor", "WindowEnumerator", "Snapshotter",
+                    "NativeDockTakeover", "NativeDockGuard", "NativeGestureTakeover", "DockEdgeSensor", "WindowEnumerator", "Snapshotter",
                     "MruEvidence", "WindowFocuser", "CmdClickFix", "AppIconProvider", "PanelMetrics",
                     "PanelColors", "PanelMotion", "MotionPolicy"],
 ]
@@ -176,8 +209,13 @@ let keyDeclPattern = try NSRegularExpression(pattern: #"static let (\w+) = (\"[^
 let keysPath = "Sources/Glance/App/Keys.swift"
 let keysCode = stripCommentsAndStrings(try String(contentsOfFile: keysPath, encoding: .utf8))
 var declaredKeys: [(name: String, literal: String?, alias: String?)] = []
-for line in keysCode.split(separator: "\n") {
+var inKeysEnum = false
+for line in keysCode.split(separator: "\n", omittingEmptySubsequences: false) {
     let s = String(line)
+    let trimmed = s.trimmingCharacters(in: .whitespaces)
+    if trimmed == "enum Keys {" { inKeysEnum = true; continue }
+    if inKeysEnum && s.hasPrefix("}") { inKeysEnum = false; continue }
+    guard inKeysEnum else { continue }
     guard let m = keyDeclPattern.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
           let nameRange = Range(m.range(at: 1), in: s) else { continue }
     let name = String(s[nameRange])
@@ -213,6 +251,7 @@ for (name, literal, alias) in declaredKeys.sorted(by: { $0.name < $1.name }) {
     //   ⚠️ 别名要去掉类型前缀(`HapticPolicy.defaultsKey` ⇒ `defaultsKey`):
     //      声明与读取都在**那个类型内部**,不会写成 `HapticPolicy.defaultsKey` ✗(假阳性来源 ✓)
     if let alias {
+        if appCode.contains(alias) { continue }
         let bare = alias.split(separator: ".").last.map(String.init) ?? alias
         if coreCodeRaw.components(separatedBy: bare).count - 1 >= 2 { continue }
     }

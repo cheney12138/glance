@@ -218,6 +218,7 @@ struct PanelView: View {
 
     private func ringEntryCell(_ entry: PanelController.MainRingEntry) -> some View {
         let isExiting: Bool
+        let exitKind: PanelController.ExitingRingSlot.ExitKind
         let p: CGFloat
         let pid: pid_t
         let bundleID: String?
@@ -226,10 +227,12 @@ struct PanelView: View {
         let selected: Bool
         let motion: Animation?
         let entryRise: CGFloat
+        let closeBounceSeq: Int
 
         switch entry {
         case .live(let i, let group):
             isExiting = false
+            exitKind = .quit
             p = 1.0
             pid = group.pid
             bundleID = group.bundleID
@@ -238,8 +241,10 @@ struct PanelView: View {
             selected = (i == controller.appIndex && !controller.entrySelected)
             motion = controller.selectionAnimation(PanelMotion.select)
             entryRise = selected ? controller.contentEntryRise : 0
+            closeBounceSeq = controller.closeBounceSeqByPID[group.pid] ?? 0
         case .exiting(let slot):
             isExiting = true
+            exitKind = slot.kind
             p = min(max(slot.progress, 0), 1)
             pid = slot.pid
             bundleID = slot.bundleID
@@ -248,6 +253,7 @@ struct PanelView: View {
             selected = slot.wasSelected
             motion = nil
             entryRise = 0
+            closeBounceSeq = 0
         }
 
         return IconCell(
@@ -266,13 +272,11 @@ struct PanelView: View {
             //   本格子是纯值参数子视图 ⇒ 父视图重算时把这一枚 Int 一并递进来,
             //   它一变 `body` 就会重算 ⇒ `IconProvider.art` 拿到刚落的真图标 ✓
             //   (不递这个 token 的话:后台 20ms 就把真 logo 落账了,屏幕却死死卡着白纸 ✗)
-            iconRevision: controller.iconRevision
+            iconRevision: controller.iconRevision,
+            closeBounceSeq: closeBounceSeq
         )
         .equatable()
-        .scaleEffect(isExiting ? (0.68 + 0.32 * p) : 1)
-        .offset(y: isExiting ? (1 - p) * 10 : entryRise)
-        .opacity(isExiting ? Double(p) : 1)
-        .animation(isExiting ? MotionPolicy.animation(.easeOut(duration: 0.11), reduced: 0.08) : nil, value: p)
+        .modifier(ExitingSlotEffect(isExiting: isExiting, kind: exitKind, progress: p, entryRise: entryRise))
         .frame(width: isExiting ? PanelMetrics.pitch * p : PanelMetrics.pitch, height: PanelMetrics.icon)
         .contentShape(Rectangle())
         .allowsHitTesting(!isExiting)
@@ -302,17 +306,36 @@ struct PanelView: View {
     private func launchRingCell(_ i: Int) -> some View {
         let app = controller.launchables[i]
         let sel = i == controller.launchIndex
+        let isRunning = app.isWindowlessRunning
+        let showSeparator = !isRunning && i > 0 && controller.launchables[i - 1].isWindowlessRunning
         return Image(nsImage: app.icon)
             .resizable()
             .renderingMode(.original)
             .aspectRatio(contentMode: .fit)
             .frame(width: PanelMetrics.icon, height: PanelMetrics.icon)
-            .saturation(sel ? 1.0 : 0.38)
-            .brightness(sel ? 0 : -0.07)
+            .saturation(isRunning || sel ? 1.0 : 0.38)
+            .brightness(isRunning || sel ? 0 : -0.07)
             .scaleEffect((sel ? PanelMetrics.iconScale : 1) * app.fill)
             .offset(y: sel ? controller.contentEntryRise - PanelMetrics.iconLift : 0)
             .elevation(.icon, active: sel)
+            .overlay(alignment: .bottom) {
+                if isRunning {
+                    Circle()
+                        .strokeBorder(Color.accentColor.opacity(sel ? 0.92 : 0.68), lineWidth: 1.35)
+                        .frame(width: PanelMetrics.dot * 1.3, height: PanelMetrics.dot * 1.3)
+                        .offset(y: PanelMetrics.dotBottom - (sel ? PanelMetrics.dotLift : 0) + (sel ? controller.contentEntryRise : 0))
+                        .allowsHitTesting(false)
+                }
+            }
             .frame(width: PanelMetrics.pitch, height: PanelMetrics.icon)
+            .overlay(alignment: .leading) {
+                if showSeparator {
+                    Rectangle()
+                        .fill(PanelColors.entrySeparator)
+                        .frame(width: 1, height: PanelMetrics.icon * 0.56)
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(Rectangle())
             .onHover { inside in if inside { controller.hoverApp(i) } }
             .onTapGesture { controller.launchAt(i) }
@@ -336,7 +359,9 @@ struct PanelView: View {
 
     private var launchPuck: some View {
         let idx = controller.launchIndex ?? 0
-        return Puck(style: .launch,
+        let isWindowless = controller.launchables.indices.contains(idx)
+            && controller.launchables[idx].isWindowlessRunning
+        return Puck(style: isWindowless ? .running : .launch,
                     offsetX: Puck.offsetX(appIndex: idx),
                     entryRise: controller.contentEntryRise,
                     visible: controller.entrySelected && controller.launchIndex != nil && !controller.launchables.isEmpty,
@@ -423,6 +448,12 @@ private struct IconCell: View, Equatable {
     /// 父视图重算时若所有参数一比特没变,SwiftUI 会跳过 `body` ⇒ 真 logo 永远画不上屏 ✗
     let iconRevision: Int
 
+    /// 关窗承接微弹令牌：仅命中的 `pid` 递增，其余格子恒为 0，保持 `Equatable` 精准局部刷新。
+    let closeBounceSeq: Int
+
+    @State private var bouncePhase: Int = 0
+    @State private var bounceToken: Int = 0
+
     static func == (lhs: IconCell, rhs: IconCell) -> Bool {
         lhs.pid == rhs.pid
             && lhs.bundleID == rhs.bundleID
@@ -431,6 +462,7 @@ private struct IconCell: View, Equatable {
             && lhs.selected == rhs.selected
             && lhs.motion == rhs.motion
             && lhs.iconRevision == rhs.iconRevision
+            && lhs.closeBounceSeq == rhs.closeBounceSeq
     }
 
     var body: some View {
@@ -467,6 +499,32 @@ private struct IconCell: View, Equatable {
             .animation(motion, value: selected)
             // 记号(⌘M 收纳 ⇒ 整枚变灰):硬切读起来像"图没画出来",给 0.18s 才读成"状态变了"
             .animation(MotionPolicy.animation(.easeOut(duration: 0.18)), value: mark)
+            // 关窗原地全彩承接弹性压扁-回弹（独立于 selected/mark 动画，绝不串扰）
+            .scaleEffect(
+                x: bouncePhase == 1 ? PanelMotion.closeBounceScaleX : 1,
+                y: bouncePhase == 1 ? PanelMotion.closeBounceScaleY : 1,
+                anchor: .bottom
+            )
+            .offset(y: bouncePhase == 1 ? PanelMotion.closeBounceOffsetY : 0)
+            .onChange(of: closeBounceSeq) { _, seq in
+                guard seq > 0 else { return }
+                triggerCatchBounce()
+            }
+    }
+
+    private func triggerCatchBounce() {
+        guard !MotionPolicy.reduced else { return }
+        bounceToken &+= 1
+        let token = bounceToken
+        withAnimation(.easeOut(duration: PanelMotion.closeBounceDownDuration)) {
+            bouncePhase = 1
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.closeBounceDownDuration) {
+            guard bounceToken == token else { return }
+            withAnimation(PanelMotion.closeBounceReturn) {
+                bouncePhase = 0
+            }
+        }
     }
 
         /// **状态记号**(右下角一枚)
@@ -834,6 +892,64 @@ struct SheenOverlay: View {
     }
 }
 
+
+/// 关末窗非主环模式：逐帧驱动 3D 后翻、缩放、向上轻抬与分段延迟淡出，
+/// 与外层单根弹簧 `closeFoldSlotSpring` 同频锁相（内部绝不叠加冲突动画）。
+private struct FoldToBackEffect: ViewModifier, Animatable {
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let t = min(max(1 - progress, 0), 1)
+        let alpha: CGFloat = t < 0.45
+            ? (1.0 - 0.15 * (t / 0.45))
+            : (0.85 * max(0, 1 - (t - 0.45) / 0.55))
+        content
+            .rotation3DEffect(
+                .degrees(PanelMotion.closeFoldMaxAngle * Double(t)),
+                axis: (x: 1, y: 0, z: 0),
+                anchor: .center,
+                perspective: 0.34
+            )
+            .scaleEffect(1 - (1 - PanelMotion.closeFoldScale) * t)
+            .offset(y: PanelMotion.closeFoldOffsetY * t)
+            .opacity(Double(alpha))
+    }
+}
+
+/// 主环退场槽动效：区分 `⌘Q`（向下沉落缩小）与关末窗非主环模式（沿水平 X 轴向后翻入背面）。
+private struct ExitingSlotEffect: ViewModifier {
+    let isExiting: Bool
+    let kind: PanelController.ExitingRingSlot.ExitKind
+    let progress: CGFloat
+    let entryRise: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if !isExiting {
+            content
+                .offset(y: entryRise)
+        } else if kind == .foldToBack {
+            if MotionPolicy.reduced {
+                content
+                    .opacity(Double(progress))
+            } else {
+                content
+                    .modifier(FoldToBackEffect(progress: progress))
+            }
+        } else {
+            content
+                .scaleEffect(0.68 + 0.32 * progress)
+                .offset(y: (1 - progress) * 10)
+                .opacity(Double(progress))
+                .animation(MotionPolicy.animation(.easeOut(duration: 0.11), reduced: 0.08), value: progress)
+        }
+    }
+}
 
 /// 环里那块容器的"翻"法:绕**水平轴**转 + 一点透视(2026-10-08 定版)。
 ///

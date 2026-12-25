@@ -41,6 +41,30 @@ final class ThumbnailRefresher {
     ///   ⇒ 锁屏/睡眠 = 全面停手(不拍 ✓);解锁/唤醒恢复 ✓
     private var paused = false
     private let lockObserver = ScreenLockObserver.shared
+    private var reapWork: DispatchWorkItem?
+
+    private func setPaused(_ value: Bool) {
+        paused = value
+        if value {
+            periodicSweepWork?.cancel()
+            periodicSweepWork = nil
+            reapWork?.cancel()
+            reapWork = nil
+        }
+    }
+
+    private func scheduleReapAlive() {
+        guard !paused else { return }
+        reapWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.reapWork = nil
+            guard !self.paused else { return }
+            Snapshotter.shared.reapAlive()
+        }
+        reapWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
 
     // MARK: - 轻扫的"自适应"(2026-10-10)
     ///
@@ -111,20 +135,26 @@ final class ThumbnailRefresher {
         // 现在先**比对屏幕清单**(displayID + 尺寸 + 缩放),真的变了才作废。
         // ★★ 锁屏/睡眠 → 全面停手(见 paused 的注释 ✓);解锁/唤醒 → 恢复 ✓
         //   用分布式通知:screenIsLocked 在锁屏**那一拍**就来,比睡眠通知早 ✓
-        lockObserver.onLock = { [weak self] in self?.paused = true }
-        lockObserver.onUnlock = { [weak self] in self?.paused = false }
+        lockObserver.onLock = { [weak self] in self?.setPaused(true) }
+        lockObserver.onUnlock = { [weak self] in self?.setPaused(false) }
         lockObserver.start()
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
             observers.append(NSWorkspace.shared.notificationCenter.addObserver(
                 forName: name, object: nil, queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in self?.paused = true }
+                Task { @MainActor in self?.setPaused(true) }
             })
         }
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.paused = false }
+            Task { @MainActor in self?.setPaused(false) }
+        })
+        // 应用退出后防抖回收已销毁窗口的截图缓存，无需等到下次唤起面板
+        observers.append(center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.scheduleReapAlive() }
         })
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -372,6 +402,7 @@ final class ThumbnailRefresher {
         // 这种事必须天天可见,而不是"开了 trace 才看得到"(2026-09-15:那份日志里它一次都没露面,
         // 我们是靠"突然出现 10 窗重拍"反推出来的 —— 以后不用反推)。
         print("[保温] \(reason) → 缩略图缓存作废(下一局重拍)")
+        lastSweepSignature = []
         Snapshotter.shared.prune(keeping: [])
     }
 }

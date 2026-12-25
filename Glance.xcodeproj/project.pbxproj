@@ -85,6 +85,20 @@
 		AA000000000000000000D115 /* DockController+AlwaysOn.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D116 /* DockController+AlwaysOn.swift */; };
 		AA000000000000000000D117 /* DockController+LayoutAndTray.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D118 /* DockController+LayoutAndTray.swift */; };
 		AA000000000000000000D119 /* DockController+HitTestAndMonitors.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D11A /* DockController+HitTestAndMonitors.swift */; };
+		AA000000000000000000E101 /* NativeGestureTakeover.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E102 /* NativeGestureTakeover.swift */; };
+		AA000000000000000000E103 /* StageModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E104 /* StageModels.swift */; };
+		AA000000000000000000E105 /* StageLayoutStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E106 /* StageLayoutStore.swift */; };
+		AA000000000000000000E107 /* StageLayoutExecutor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E108 /* StageLayoutExecutor.swift */; };
+		AA000000000000000000E109 /* StageOverlayWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E10A /* StageOverlayWindow.swift */; };
+		AA000000000000000000E10B /* StageController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E10C /* StageController.swift */; };
+		AA000000000000000000E10D /* StageMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E10E /* StageMetrics.swift */; };
+		AA000000000000000000E10F /* StageTopBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E110 /* StageTopBarView.swift */; };
+		AA000000000000000000E111 /* StageCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E112 /* StageCanvasView.swift */; };
+		AA000000000000000000E113 /* StageBottomPoolView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E114 /* StageBottomPoolView.swift */; };
+		AA000000000000000000E115 /* StageWorkbenchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E116 /* StageWorkbenchView.swift */; };
+		AA000000000000000000E117 /* StageUndoToastView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E118 /* StageUndoToastView.swift */; };
+		AA000000000000000000E119 /* StageFlyInOverlayWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E11A /* StageFlyInOverlayWindow.swift */; };
+		AA000000000000000000E125 /* StageAppExposeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E126 /* StageAppExposeView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -165,6 +179,20 @@
 		AA000000000000000000D116 /* DockController+AlwaysOn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockController+AlwaysOn.swift"; sourceTree = "<group>"; };
 		AA000000000000000000D118 /* DockController+LayoutAndTray.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockController+LayoutAndTray.swift"; sourceTree = "<group>"; };
 		AA000000000000000000D11A /* DockController+HitTestAndMonitors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockController+HitTestAndMonitors.swift"; sourceTree = "<group>"; };
+		AA000000000000000000E102 /* NativeGestureTakeover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeGestureTakeover.swift; sourceTree = "<group>"; };
+		AA000000000000000000E104 /* StageModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageModels.swift; sourceTree = "<group>"; };
+		AA000000000000000000E106 /* StageLayoutStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageLayoutStore.swift; sourceTree = "<group>"; };
+		AA000000000000000000E108 /* StageLayoutExecutor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageLayoutExecutor.swift; sourceTree = "<group>"; };
+		AA000000000000000000E10A /* StageOverlayWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageOverlayWindow.swift; sourceTree = "<group>"; };
+		AA000000000000000000E10C /* StageController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageController.swift; sourceTree = "<group>"; };
+		AA000000000000000000E10E /* StageMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageMetrics.swift; sourceTree = "<group>"; };
+		AA000000000000000000E110 /* StageTopBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageTopBarView.swift; sourceTree = "<group>"; };
+		AA000000000000000000E112 /* StageCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageCanvasView.swift; sourceTree = "<group>"; };
+		AA000000000000000000E114 /* StageBottomPoolView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageBottomPoolView.swift; sourceTree = "<group>"; };
+		AA000000000000000000E116 /* StageWorkbenchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageWorkbenchView.swift; sourceTree = "<group>"; };
+		AA000000000000000000E118 /* StageUndoToastView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageUndoToastView.swift; sourceTree = "<group>"; };
+		AA000000000000000000E11A /* StageFlyInOverlayWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageFlyInOverlayWindow.swift; sourceTree = "<group>"; };
+		AA000000000000000000E126 /* StageAppExposeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageAppExposeView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -199,6 +227,7 @@
 				5A0000000000000000000037 /* Inventory */,
 				5A0000000000000000000038 /* Panel */,
 				AA000000000000000000D100 /* Dock */,
+				AA000000000000000000E100 /* Stage */,
 				5A0000000000000000000047 /* Focus */,
 				5A0000000000000000000070 /* Settings */,
 				AA0000000000000000000F0D /* Assets.xcassets */,
@@ -237,6 +266,7 @@
 				AA0000000000000000000F11 /* CaptureSessionProbe.swift */,
 				AA000000000000000000D102 /* NativeDockTakeover.swift */,
 				AA000000000000000000D20A /* NativeDockGuard.swift */,
+				AA000000000000000000E102 /* NativeGestureTakeover.swift */,
 				AA000000000000000000D104 /* DockEdgeSensor.swift */,
 			);
 			path = Trigger;
@@ -290,6 +320,26 @@
 				AA000000000000000000D114 /* DockPeekChipView.swift */,
 			);
 			path = Dock;
+			sourceTree = "<group>";
+		};
+		AA000000000000000000E100 /* Stage */ = {
+			isa = PBXGroup;
+			children = (
+				AA000000000000000000E104 /* StageModels.swift */,
+				AA000000000000000000E106 /* StageLayoutStore.swift */,
+				AA000000000000000000E108 /* StageLayoutExecutor.swift */,
+				AA000000000000000000E10A /* StageOverlayWindow.swift */,
+				AA000000000000000000E10C /* StageController.swift */,
+				AA000000000000000000E10E /* StageMetrics.swift */,
+				AA000000000000000000E110 /* StageTopBarView.swift */,
+				AA000000000000000000E112 /* StageCanvasView.swift */,
+				AA000000000000000000E114 /* StageBottomPoolView.swift */,
+				AA000000000000000000E116 /* StageWorkbenchView.swift */,
+				AA000000000000000000E118 /* StageUndoToastView.swift */,
+				AA000000000000000000E11A /* StageFlyInOverlayWindow.swift */,
+				AA000000000000000000E126 /* StageAppExposeView.swift */,
+			);
+			path = Stage;
 			sourceTree = "<group>";
 		};
 		5A0000000000000000000047 /* Focus */ = {
@@ -504,6 +554,20 @@
 				AA000000000000000000D10F /* DockWindowReserveGuard.swift in Sources */,
 				AA000000000000000000D111 /* DockAttentionMonitor.swift in Sources */,
 				AA000000000000000000D113 /* DockPeekChipView.swift in Sources */,
+				AA000000000000000000E101 /* NativeGestureTakeover.swift in Sources */,
+				AA000000000000000000E103 /* StageModels.swift in Sources */,
+				AA000000000000000000E105 /* StageLayoutStore.swift in Sources */,
+				AA000000000000000000E107 /* StageLayoutExecutor.swift in Sources */,
+				AA000000000000000000E109 /* StageOverlayWindow.swift in Sources */,
+				AA000000000000000000E10B /* StageController.swift in Sources */,
+				AA000000000000000000E10D /* StageMetrics.swift in Sources */,
+				AA000000000000000000E10F /* StageTopBarView.swift in Sources */,
+				AA000000000000000000E111 /* StageCanvasView.swift in Sources */,
+				AA000000000000000000E113 /* StageBottomPoolView.swift in Sources */,
+				AA000000000000000000E115 /* StageWorkbenchView.swift in Sources */,
+				AA000000000000000000E117 /* StageUndoToastView.swift in Sources */,
+				AA000000000000000000E119 /* StageFlyInOverlayWindow.swift in Sources */,
+				AA000000000000000000E125 /* StageAppExposeView.swift in Sources */,
 				5A00000000000000000000A7 /* PanelTokens.swift in Sources */,
 				5A0000000000000000000C1 /* ImageCache.swift in Sources */,
 				5A0000000000000000000C5 /* IconTint.swift in Sources */,

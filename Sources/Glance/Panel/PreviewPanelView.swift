@@ -55,6 +55,218 @@ private struct GhostThumb: View {
     }
 }
 
+/// 关窗（⌘W / 红绿灯）独立退场叠层：100% GPU Render-Server `CALayer` 驱动预览卡向底部选中图标吸回（Tuck-in）。
+/// 置于外层 `.transaction { $0.animation = nil }` 之外，绕开 SwiftUI 首帧事务吞噬，
+/// 直接向 Render Server 提交 `CAAnimationGroup`；Reduce Motion 降级为 `0.12s` 纯淡出。
+private struct ClosingCardEchoLayerView: NSViewRepresentable {
+    let echo: PanelController.ClosingCardEcho
+    let baseBottomPad: CGFloat
+
+    func makeNSView(context: Context) -> ClosingCardEchoHostNSView {
+        ClosingCardEchoHostNSView(echo: echo, baseBottomPad: baseBottomPad)
+    }
+
+    func updateNSView(_ nsView: ClosingCardEchoHostNSView, context: Context) {
+        // 每张 echo 按 echo.id 独立实例化、仅启动一次动画，无需在父树重绘时重设或打断
+    }
+}
+
+private final class ClosingCardEchoHostNSView: NSView {
+    private let echo: PanelController.ClosingCardEcho
+    private let baseBottomPad: CGFloat
+    private let rootLayer = CALayer()
+    private let shadowContainer = CALayer()
+    private let cardLayer = CALayer()
+    private var iconLayer: CALayer?
+    private var animationStarted = false
+
+    override var isFlipped: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(echo: PanelController.ClosingCardEcho, baseBottomPad: CGFloat) {
+        self.echo = echo
+        self.baseBottomPad = baseBottomPad
+        super.init(frame: .zero)
+        rootLayer.masksToBounds = false
+        layer = rootLayer
+        wantsLayer = true
+        clipsToBounds = false
+        setupLayers()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func resolveThumbBgCGColor() -> CGColor {
+        var resolved = NSColor(srgbRed: 43 / 255, green: 48 / 255, blue: 55 / 255, alpha: 1).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let ns = NSColor(PanelColors.thumbBg)
+            resolved = ns.usingColorSpace(.sRGB)?.cgColor ?? ns.cgColor
+        }
+        return resolved
+    }
+
+    private func setupLayers() {
+        let w = max(echo.cardSize.width, 1)
+        let h = max(echo.cardSize.height, 1)
+        let r = PanelMetrics.rThumb
+        let cardRect = CGRect(x: 0, y: 0, width: w, height: h)
+
+        shadowContainer.bounds = cardRect
+        shadowContainer.shadowColor = NSColor.black.cgColor
+        shadowContainer.shadowOpacity = 0.24
+        shadowContainer.shadowRadius = 12
+        shadowContainer.shadowOffset = CGSize(width: 0, height: -6)
+        shadowContainer.shadowPath = CGPath(roundedRect: cardRect, cornerWidth: r, cornerHeight: r, transform: nil)
+        shadowContainer.masksToBounds = false
+
+        cardLayer.frame = cardRect
+        cardLayer.cornerRadius = r
+        cardLayer.cornerCurve = .continuous
+        cardLayer.masksToBounds = true
+        cardLayer.backgroundColor = resolveThumbBgCGColor()
+        cardLayer.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        cardLayer.borderWidth = 0.75
+
+        let contentCG: CGImage? = echo.cgImage ?? echo.image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let scale = window?.backingScaleFactor ?? PanelScreen.scale
+        if let cg = contentCG {
+            cardLayer.contents = cg
+            cardLayer.contentsGravity = .resizeAspectFill
+            cardLayer.contentsScale = scale
+        } else {
+            let iconSize = max(h * 0.34, 1)
+            let fallbackIcon = CALayer()
+            fallbackIcon.bounds = CGRect(x: 0, y: 0, width: iconSize, height: iconSize)
+            fallbackIcon.position = CGPoint(x: w / 2, y: h / 2)
+            fallbackIcon.contentsGravity = .resizeAspect
+            fallbackIcon.opacity = 0.45
+            fallbackIcon.contentsScale = scale
+            let nsIcon = IconProvider.art(for: echo.pid, bundleID: echo.bundleID).image
+            fallbackIcon.contents = nsIcon.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? nsIcon
+            cardLayer.addSublayer(fallbackIcon)
+            iconLayer = fallbackIcon
+        }
+
+        shadowContainer.addSublayer(cardLayer)
+        rootLayer.addSublayer(shadowContainer)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cardLayer.backgroundColor = resolveThumbBgCGColor()
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        startAnimationIfNeeded()
+    }
+
+    override func layout() {
+        super.layout()
+        startAnimationIfNeeded()
+    }
+
+    private func startAnimationIfNeeded() {
+        guard !animationStarted, window != nil, bounds.width > 1, bounds.height > 1 else { return }
+        animationStarted = true
+
+        let scale = window?.backingScaleFactor ?? PanelScreen.scale
+        let h = max(echo.cardSize.height, 1)
+        let startCenterX = bounds.width / 2 + echo.centerOffsetX
+        let startCenterY = baseBottomPad + echo.bottomOffsetFromTrayBottom + h / 2
+        let endCenterX = bounds.width / 2 + echo.targetCenterOffsetX
+        let endCenterY = startCenterY - echo.dropDistanceY
+        let startPos = CGPoint(x: startCenterX, y: startCenterY)
+        let endPos = CGPoint(x: endCenterX, y: endCenterY)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cardLayer.backgroundColor = resolveThumbBgCGColor()
+        cardLayer.contentsScale = scale
+        iconLayer?.contentsScale = scale
+        shadowContainer.position = startPos
+        shadowContainer.transform = CATransform3DIdentity
+        shadowContainer.opacity = 1.0
+        shadowContainer.shadowOpacity = 0.24
+        CATransaction.commit()
+
+        if MotionPolicy.reduced {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = Float(1.0)
+            fade.toValue = Float(0.0)
+            fade.duration = PanelMotion.closeTuckReducedDuration
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            fade.fillMode = .forwards
+            fade.isRemovedOnCompletion = false
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            shadowContainer.opacity = 0.0
+            CATransaction.commit()
+            shadowContainer.add(fade, forKey: "glance.closeTuck.reduced")
+            return
+        }
+
+        let duration = PanelMotion.closeTuckDuration
+        let easeOutExpo = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+
+        var endTransform = CATransform3DIdentity
+        endTransform.m34 = -1.0 / 900.0
+        endTransform = CATransform3DRotate(endTransform, -PanelMotion.closeTuckTiltDegrees * .pi / 180.0, 1, 0, 0)
+        endTransform = CATransform3DScale(endTransform, PanelMotion.closeTuckScale, PanelMotion.closeTuckScale, 1)
+
+        let posAnim = CABasicAnimation(keyPath: "position")
+        posAnim.fromValue = NSValue(point: startPos)
+        posAnim.toValue = NSValue(point: endPos)
+        posAnim.duration = duration
+        posAnim.timingFunction = easeOutExpo
+
+        let transformAnim = CABasicAnimation(keyPath: "transform")
+        transformAnim.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+        transformAnim.toValue = NSValue(caTransform3D: endTransform)
+        transformAnim.duration = duration
+        transformAnim.timingFunction = easeOutExpo
+
+        let opacityAnim = CAKeyframeAnimation(keyPath: "opacity")
+        opacityAnim.values = [1.0, 0.96, 0.50, 0.0]
+        opacityAnim.keyTimes = [0.0, 0.36, 0.72, 1.0]
+        opacityAnim.timingFunctions = [
+            CAMediaTimingFunction(name: .linear),
+            CAMediaTimingFunction(name: .easeIn),
+            CAMediaTimingFunction(name: .easeOut),
+        ]
+        opacityAnim.duration = duration
+
+        let shadowAnim = CABasicAnimation(keyPath: "shadowOpacity")
+        shadowAnim.fromValue = Float(0.24)
+        shadowAnim.toValue = Float(0.0)
+        shadowAnim.duration = duration
+        shadowAnim.timingFunction = easeOutExpo
+
+        let group = CAAnimationGroup()
+        group.animations = [posAnim, transformAnim, opacityAnim, shadowAnim]
+        group.duration = duration
+        group.fillMode = .forwards
+        group.isRemovedOnCompletion = false
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shadowContainer.position = endPos
+        shadowContainer.transform = endTransform
+        shadowContainer.opacity = 0.0
+        shadowContainer.shadowOpacity = 0.0
+        CATransaction.commit()
+
+        shadowContainer.add(group, forKey: "glance.closeTuck")
+    }
+}
+
 struct PreviewPanelView: View {
     @ObservedObject var controller: PanelController
     @ObservedObject var snapshotter: Snapshotter
@@ -172,6 +384,23 @@ struct PreviewPanelView: View {
         .padding(.bottom, PanelMetrics.shadowPadPop)
         // 居中摆放,与底部选中图标保持中心对齐(ADR-0014)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        // 关窗吸回（Tuck-in）独立叠层：置于所有 `.transaction { $0.animation = nil }` 之外，
+        // 且不依赖 `contentGrid` / `RailSoloMorphContainer` 的几何与显隐（覆盖 `.rail` 与 `.row` 的 `N→N-1` 及 `1→0`）
+        .overlay(alignment: .bottom) {
+            if !controller.closingCardEchoes.isEmpty {
+                let baseBottomPad = PanelMetrics.shadowPadPop
+                    + PanelMetrics.trayPadBottom
+                    + PanelMetrics.trayBottomBreath
+                ZStack {
+                    ForEach(controller.closingCardEchoes) { echo in
+                        ClosingCardEchoLayerView(echo: echo, baseBottomPad: baseBottomPad)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+            }
+        }
     }
 
     /// 卡片网格。一行摆得下就是一行(与旧版完全一样),摆不下才换行 ——
@@ -202,8 +431,9 @@ struct PreviewPanelView: View {
         guard !gone.isEmpty else { return }
         // 托盘窗先别收:卡片还要在旧位置停 0.12s + 滑 0.22s,窗先收会把它们裁掉 ✗
         controller.holdTrayFrame(seconds: 0.24)
-        // ① 退场影子
-        for (wid, rect) in gone {
+        // ① 退场影子（已由 ClosingCardEcho 承接吸回动效的窗不再重复绘制旧 GhostCard，避免双重残影）
+        let echoedWIDs = Set(controller.closingCardEchoes.map(\.wid))
+        for (wid, rect) in gone where !echoedWIDs.contains(wid) {
             ghosts.append(GhostCard(wid: wid, rect: rect,
                                     image: snapshotter.cache[wid], width: rect.width))
         }
@@ -291,13 +521,14 @@ struct PreviewPanelView: View {
                         && !controller.listSettling
                     let morphAnim: Animation? = canAnimateMorph ? PanelMotion.fluidMorphAnimation : nil
                     let effectiveSnapEpoch = railSnapEpoch &+ controller.entryTick &* 1024
+                    let effectiveMaxContent = controller.effectiveTrayMaxContentSize()
                     let railCanvasW = max(
-                        controller.trayMaxContentSize.width - PanelMetrics.trayPadX * 2,
+                        effectiveMaxContent.width - PanelMetrics.trayPadX * 2,
                         selBox.width + PanelMetrics.thumbGap + PanelMetrics.chipRailWidth,
                         1
                     )
                     let railCanvasH = max(
-                        controller.trayMaxContentSize.height
+                        effectiveMaxContent.height
                             - PanelMetrics.trayPadTop
                             - PanelMetrics.trayPadBottom
                             - PanelMetrics.trayBottomBreath,

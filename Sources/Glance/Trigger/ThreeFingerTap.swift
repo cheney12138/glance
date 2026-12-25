@@ -60,6 +60,55 @@ final class ThreeFingerTap {
     /// 四指的落点:唤起 + 直接切到未启动环。接线在 GlanceApp,与 onFire 并排
     var onFireFour: (() -> Void)?
 
+    // MARK: 自由排窗工作台上滑/下滑手势接线（由 App 层装配，不反向依赖 StageController）
+    var isStageSwipeEnabled: (() -> Bool)?
+    var isStageAppExposeSwipeEnabled: (() -> Bool)?
+    var stageOverlayMode: (() -> StageOverlayMode)?
+    var isStageVisible: (() -> Bool)?
+    var stageSwipeRequiredFingers: (() -> Int)?
+    var onStageSwipeEvent: ((StageSwipeEvent) -> Void)?
+
+    /// 缓存 Stage 上滑/下滑配置，避免 120Hz 后台触控帧反复调用 `CFPreferencesCopyAppValue` / `UserDefaults`。
+    /// 锁顺序严格独立，严禁在持有 `feedLock` 时获取 `stageConfigLock`。
+    private struct StageSwipeConfig {
+        var enabled: Bool = false
+        var appExposeEnabled: Bool = false
+        var requiredFingers: Int = 4
+    }
+    private let stageConfigLock = NSLock()
+    private var cachedStageSwipeConfig = StageSwipeConfig()
+
+    /// 在主线程安全刷新自由排窗工作台上滑/下滑配置缓存（启动、开关变更与唤醒时调用）。
+    func refreshStageSwipeConfig() {
+        feedLock.lock()
+        let enabledCheck = isStageSwipeEnabled
+        let appExposeEnabledCheck = isStageAppExposeSwipeEnabled
+        let fingersCheck = stageSwipeRequiredFingers
+        feedLock.unlock()
+
+        let enabled = enabledCheck?() ?? false
+        let appExposeEnabled = appExposeEnabledCheck?() ?? false
+        let fingers = fingersCheck?() ?? NativeGestureTakeover.effectiveFingerCount()
+
+        stageConfigLock.lock()
+        cachedStageSwipeConfig = StageSwipeConfig(
+            enabled: enabled,
+            appExposeEnabled: appExposeEnabled,
+            requiredFingers: fingers
+        )
+        stageConfigLock.unlock()
+    }
+
+    private func stageSwipeConfigSnapshot() -> (enabled: Bool, appExposeEnabled: Bool, requiredFingers: Int) {
+        stageConfigLock.lock()
+        defer { stageConfigLock.unlock() }
+        return (
+            cachedStageSwipeConfig.enabled,
+            cachedStageSwipeConfig.appExposeEnabled,
+            cachedStageSwipeConfig.requiredFingers
+        )
+    }
+
     // MARK: 拖移证据(2026-09-23 实锤后加,规格文档表二"一票否决"✓)
     //
     // 三指拖移被系统消费时会**合成 leftMouseDown**("按住左键移动" —— 这正是文字能被
@@ -339,7 +388,9 @@ final class ThreeFingerTap {
     ///      触控板手势，且 `eventSourceUnixProcessID == 0`）时才调用，对外接鼠与跨屏键鼠 0 误伤 ✓；
     ///      同时不再依赖 `frameAt > 0`（合盖启动后开盖首次用触控板也能兜底），且与睡醒/屏变/解锁重挂解耦冷却 ✓。
     func reviveIfFramesDead() {
-        guard isDiagnosticActive, enabled || enabledFour else { return }
+        let stageCfg = stageSwipeConfigSnapshot()
+        let stageEnabled = stageCfg.enabled || stageCfg.appExposeEnabled
+        guard isDiagnosticActive, enabled || enabledFour || stageEnabled else { return }
         let now = CFAbsoluteTimeGetCurrent()
         feedLock.lock()
         let frameAt = lastFrameAt
@@ -457,6 +508,13 @@ final class ThreeFingerTap {
     /// 1.0s 未收口,导致在 B 板上干净三指/四指点按也全被拒成「触点太大」,且双设备帧交错会把
     /// 单次点按拆成间隔 15ms 的连续多次判卷 ✗。按硬件 ID 分账后两块板彻底隔离、互不污染 ✓。
     private var presses: [UInt64: Press] = [:]
+    /// 按设备隔离的自由排窗工作台上滑/下滑状态机（key = `String(deviceKey)`）。
+    private var stageSwipeDetectors: [String: StageSwipeDetector] = [:]
+    /// 当前轮已被 Stage 上滑/下滑认领的设备集合，抬手前持续抑制 `TapRound` 判卷，防止误发轻点。
+    private var stageSwipeSuppressedDevices: Set<String> = []
+    /// 跨线程 Stage 上滑/下滑事件的严格 FIFO 队列（仅连续同类跟手进度在队尾原地合并），统一由单一主线程排空闭包消费。
+    private var pendingStageEvents: [StageSwipeEvent] = []
+    private var stageEventDrainScheduled = false
     /// 把 `MTDeviceRef` 指针映射到稳定硬件 `Multitouch ID`,避免 120Hz 热路径每帧跨 C 查 ID
     private var devIDByPtr: [UInt: UInt64] = [:]
     /// 把硬件 `Multitouch ID` 映射到触控板类型（内建 / 外接），同受 `feedLock` 保护
@@ -615,6 +673,7 @@ final class ThreeFingerTap {
         }
         started = true
         feedLock.unlock()
+        refreshStageSwipeConfig()
         if !DebugFlags.multitouchInProcess {
             usingHelperProcess = true
             configureHelperCallbacksIfNeeded()
@@ -655,8 +714,9 @@ final class ThreeFingerTap {
                 self.reviveAttachAt = completedAt
                 self.feedLock.unlock()
             }
+            let stageCfg = self.stageSwipeConfigSnapshot()
             glog("[指点按] 辅助进程挂载 \(total) 个设备(内建 \(builtIn) · 外接 \(external)) · 三指=\(self.enabled ? "开" : "关")"
-                 + " · 四指=\(self.enabledFour ? "开" : "关")")
+                 + " · 四指=\(self.enabledFour ? "开" : "关") · Stage上滑=\(stageCfg.enabled ? "开" : "关") · Exposé下滑=\(stageCfg.appExposeEnabled ? "开" : "关")")
         }
         helperClient.onFallbackToInProcess = { [weak self] reason in
             DispatchQueue.main.async {
@@ -683,6 +743,10 @@ final class ThreeFingerTap {
         }
         started = false
         presses.removeAll()
+        stageSwipeDetectors.removeAll()
+        stageSwipeSuppressedDevices.removeAll()
+        pendingStageEvents.removeAll()
+        stageEventDrainScheduled = false
         devIDByPtr.removeAll()
         devKindByID.removeAll()
         feedLock.unlock()
@@ -935,8 +999,9 @@ final class ThreeFingerTap {
             reviveAttachAt = completedAt
             feedLock.unlock()
         }
+        let stageCfg = stageSwipeConfigSnapshot()
         glog("[指点按] 挂载 \(attached) 个设备(列表 \(count) · 本次新增 \(added))(\(reason)\(light ? " · 轻量路(不拆旧 ✓)" : ""),拆旧 \(detached))· 三指=\(enabled ? "开" : "关")"
-             + " · 四指=\(enabledFour ? "开" : "关")")
+             + " · 四指=\(enabledFour ? "开" : "关") · Stage上滑=\(stageCfg.enabled ? "开" : "关") · Exposé下滑=\(stageCfg.appExposeEnabled ? "开" : "关")")
     }
 
     func noteWake() { lastWakeAt = CFAbsoluteTimeGetCurrent() }
@@ -1188,17 +1253,90 @@ final class ThreeFingerTap {
             feedLock.unlock()
             return
         }
+        let stageOverlayModeCheck = stageOverlayMode
+        let stageVisibleCheck = isStageVisible
+        feedLock.unlock()
+
+        let stageConfig = stageSwipeConfigSnapshot()
+        let overlayMode: StageOverlayMode = stageOverlayModeCheck?() ?? ((stageVisibleCheck?() ?? false) ? .workbench : .none)
+        let stageActive = stageConfig.enabled || stageConfig.appExposeEnabled || overlayMode != .none
+        let stageRequiredFingers = stageActive ? stageConfig.requiredFingers : 0
+
+        let frameTime = CFAbsoluteTimeGetCurrent()
+        let detectorKey = String(devKey)
+        var shouldScheduleStageDrain = false
+
+        feedLock.lock()
+        guard started else {
+            feedLock.unlock()
+            return
+        }
         if !contacts.isEmpty {
             TrackpadProfileStore.recordActive(kind)
             presses[devKey, default: Press()].applyPolicy(for: kind)
         }
-        lastFrameAt = CFAbsoluteTimeGetCurrent()   // 给"久闲后自愈"当判据 ✓
+        lastFrameAt = frameTime   // 给"久闲后自愈"当判据 ✓
         reviveAttachAt = 0
         // 帧又来了 ⇒ 说明投递活着 ⇒ 把"已判死 / 暂缓重启"的旗标放下(下次再死可以再判一次 ✓)
         if mtDeliveryDead { mtDeliveryDead = false }
         if deferredRelaunchNotice { deferredRelaunchNotice = false }
+
+        if stageActive {
+            var detector = stageSwipeDetectors[detectorKey] ?? StageSwipeDetector()
+            let swipeEvent = detector.feed(
+                contacts: contacts,
+                time: frameTime,
+                requiredFingers: stageRequiredFingers,
+                overlayMode: overlayMode,
+                allowSwipeUp: stageConfig.enabled,
+                allowSwipeDown: stageConfig.appExposeEnabled
+            )
+            stageSwipeDetectors[detectorKey] = detector
+
+            if detector.isClaimed || swipeEvent != .none {
+                stageSwipeSuppressedDevices.insert(detectorKey)
+                presses[devKey]?.markFired()
+                presses[devKey]?.endRound()
+            }
+
+            switch swipeEvent {
+            case .none:
+                break
+            case .interactiveProgress:
+                if case .interactiveProgress = pendingStageEvents.last {
+                    pendingStageEvents[pendingStageEvents.count - 1] = swipeEvent
+                } else {
+                    pendingStageEvents.append(swipeEvent)
+                }
+            case .interactiveExposeProgress:
+                if case .interactiveExposeProgress = pendingStageEvents.last {
+                    pendingStageEvents[pendingStageEvents.count - 1] = swipeEvent
+                } else {
+                    pendingStageEvents.append(swipeEvent)
+                }
+            case .commitOpen, .cancelOpen, .commitOpenExpose, .cancelOpenExpose, .commitDismiss:
+                pendingStageEvents.append(swipeEvent)
+            }
+            if !stageEventDrainScheduled && !pendingStageEvents.isEmpty {
+                stageEventDrainScheduled = true
+                shouldScheduleStageDrain = true
+            }
+        } else if !stageSwipeDetectors.isEmpty || !stageSwipeSuppressedDevices.isEmpty || !pendingStageEvents.isEmpty {
+            stageSwipeDetectors.removeAll()
+            stageSwipeSuppressedDevices.removeAll()
+            pendingStageEvents.removeAll()
+            stageEventDrainScheduled = false
+        }
+
+        let isStageSuppressed = stageSwipeSuppressedDevices.contains(detectorKey)
         let touching = presses[devKey, default: Press()].feed(contacts: contacts)
         if touching > 0 {
+            if isStageSuppressed {
+                presses[devKey]?.markFired()
+                feedLock.unlock()
+                dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
+                return
+            }
             // ★★ 2026-11-25 唤起延迟修复(根因与线程纪律见 `CaptureSessionProbe.prewarmAsync` 的头注):
             //   三指轻点从**按下**到**抬手**天然有 50–180ms 的窗口 —— 趁这段时间把截图裁决的证据
             //   在**后台**采好,抬手判卷那一步就稳定命中热缓存 ⇒ 不再在主线程同步查窗口服务器
@@ -1215,6 +1353,13 @@ final class ThreeFingerTap {
             //   "按住"这个意图改由时长窗口 `pressHoldRange` 在抬手时认领 ✓
             //   (LumaRing 的原文只剩一句:`if (!activeCount) { fire = matched && ... }` ✓)
             feedLock.unlock()
+            dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
+            return
+        }
+        if stageSwipeSuppressedDevices.remove(detectorKey) != nil {
+            presses[devKey]?.endRound()
+            feedLock.unlock()
+            dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
             return
         }
         // ★ **抬手帧**(全部手指都离开)⇒ 判卷 —— 照 LumaRing:只有这一帧才可能 fire ✓
@@ -1246,6 +1391,7 @@ final class ThreeFingerTap {
         }
         presses[devKey]?.endRound()          // 再清账(id 跨轮累计 ⇒ 手指数算成 11 ✗)
         feedLock.unlock()
+        dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
         if case .rejected(let reason) = outcome, reason.isEmpty {
             return
         }
@@ -1317,6 +1463,25 @@ final class ThreeFingerTap {
                 NativeDockGuard.shared.notifySystemGesture(reason: "多指滑动")
             case let .rejected(reason):
                 if !reason.isEmpty { glog("[指点按] \(reason)") }
+            }
+        }
+    }
+
+    /// 主线程按严格 FIFO 队列排空 Stage 上滑/下滑事件（仅队尾连续同类进度合并），杜绝跨轮次乱序。
+    private func dispatchStageSwipeOutputs(scheduleDrain: Bool) {
+        guard scheduleDrain else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.feedLock.lock()
+            let batch = self.pendingStageEvents
+            self.pendingStageEvents.removeAll(keepingCapacity: true)
+            self.stageEventDrainScheduled = false
+            let handler = self.onStageSwipeEvent
+            let active = self.started
+            self.feedLock.unlock()
+            guard active, !batch.isEmpty else { return }
+            for ev in batch {
+                handler?(ev)
             }
         }
     }

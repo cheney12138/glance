@@ -155,8 +155,30 @@ extension PanelController {
     /// (避免"走了还是只关窗"的歧义),但实际用起来:关一扇窗、最小化一扇窗之后往往还想接着动
     /// 别的窗 —— 面板一消失,每动一次就要重新 ⌘Tab 开一局。现在动作做完就重枚举刷新,面板不散。
     func destructive(_ op: DestructiveOp) {
-        // 启动区里处决键无对象:appIndex 停在上一个活跃 App,动它 = 误杀,静默吞掉
-        guard !entrySelected, groups.indices.contains(appIndex) else { return }
+        // 第二段：仅支持对后台无窗运行进程执行 ⌘Q 退出；未启动应用与其他处决操作静默忽略
+        if entrySelected {
+            guard op == .quit,
+                  let li = launchIndex,
+                  launchables.indices.contains(li) else { return }
+            let app = launchables[li]
+            guard let pid = app.runningPID,
+                  pid != ProcessInfo.processInfo.processIdentifier else { return }
+            glog("[T12] 第二段退出后台无窗应用: \(app.name)(pid=\(pid))")
+            quitPIDs.insert(pid)
+            launchables.remove(at: li)
+            WindowFocuser.quitApp(pid: pid)
+            if launchables.isEmpty {
+                if !groups.isEmpty {
+                    setSegment(false, travel: .direct, launchIndex: nil)
+                } else {
+                    dismiss(reason: "第二段无窗应用已全部退出")
+                }
+            } else {
+                launchIndex = min(li, launchables.count - 1)
+            }
+            return
+        }
+        guard groups.indices.contains(appIndex) else { return }
         let g = groups[appIndex]
         // **自保**(2026-09-18 用户裁定):Q(退出)与 H(隐藏)对 Glance 本体 = **按了没反应**。
         // 杀了切换器当场陪葬;H 更糟 —— LSUIElement 没有 Dock 图标,藏了就无处可捞。
@@ -185,19 +207,90 @@ extension PanelController {
         case .close:
             guard g.windows.indices.contains(winIndex) else { return }
             let w = g.windows[winIndex]
+            let isLastWindow = g.windows.count <= 1
+            let shouldFoldWindowless = isLastWindow
+                && g.pid != ProcessInfo.processInfo.processIdentifier
+                && Keys.windowlessDisplayMode != .mainRing
             glog("[T12] 关闭窗口: \(g.appName) — \(w.title)")
+            // 动效 A：在乐观摘窗之前立即捕获被关窗口的退场快照（向底部图标吸回）
+            scheduleCloseEcho(for: g, windowIndex: winIndex)
+            if isLastWindow, !closingCardEchoes.isEmpty {
+                // 1→0 时在乐观摘窗前就冻结托盘窗框并锁定可见守卫，
+                // 确保 optimisticRemoval → applyList → updatePreview 首帧不会把托盘 alpha 置 0 闪黑 1 帧
+                holdTrayFrame(seconds: PanelMotion.closeTuckCleanupDelay)
+                holdClosingEchoTrayVisible()
+            }
+            // 动效 B：底部图标原地全彩承接微弹
+            triggerCloseBounce(for: g.pid)
             // 先记账并当帧乐观更新 UI，再把 AX 关闭派到后台 `.userInteractive` 队列，按下 ⌘W 0ms 响应 ✓
             // （若目标 App 弹「是否保存」拒绝关闭，`verifyPurged` 0.9s 后照常复核放回）
             purgedWIDs.insert(w.wid) // 先记后摘:复核之前不许它"诈尸"回来
+            suppressEchoClearDuringInternalListUpdate = true
             optimisticRemoval(op, in: g, resizeWindow: false)
+            suppressEchoClearDuringInternalListUpdate = false
             WindowFocuser.close(window: w)
             verifyPurged(wid: w.wid, name: g.appName, group: g)
             refreshAfterAction()
+            // 动效 C：关掉最后一扇窗且处于「移至第二段 / 完全隐藏」模式时，两拍收槽：
+            //   · 第 1 拍（0.00–0.13s）：先播预览卡吸回图标 + 图标轻压承接
+            //   · 第 2 拍（+0.13s，或仅剩 1 个 App 需直接收起时 +0.18s）：翻入背面收槽 / 插入第二段头部 / 优雅收起
+            if shouldFoldWindowless {
+                let delay = (groups.count <= 1)
+                    ? PanelMotion.closeDismissDelay
+                    : PanelMotion.closeFoldDelay
+                let generation = beginGeneration
+                let pid = g.pid
+                let wid = w.wid
+                cancelPendingCloseFolds(forPID: pid)
+                let foldWork = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.closeFoldWorks.removeValue(forKey: wid)
+                    self.closeFoldPIDByWID.removeValue(forKey: wid)
+                    guard self.beginGeneration == generation,
+                          self.isVisible,
+                          !self.quitPIDs.contains(pid),
+                          Keys.windowlessDisplayMode != .mainRing,
+                          NSRunningApplication(processIdentifier: pid)?.isTerminated == false,
+                          let liveIndex = self.groups.firstIndex(where: { $0.pid == pid }) else { return }
+                    let live = self.groups[liveIndex]
+                    guard live.windows.isEmpty else { return }
+                    let currentMode = Keys.windowlessDisplayMode
+                    if currentMode == .secondSegment {
+                        self.insertWindowlessIntoLaunchables(live)
+                    }
+                    if self.groups.count > 1 {
+                        let wasSelected = (liveIndex == self.appIndex && !self.entrySelected)
+                        let removedMark = self.mark(for: live.pid)
+                        var next = self.groups
+                        next.remove(at: liveIndex)
+                        self.suppressEchoClearDuringInternalListUpdate = true
+                        self.applyList(next, keepPID: nil, keepWin: self.winIndex,
+                                       forceReshoot: false, resizeWindow: false)
+                        self.suppressEchoClearDuringInternalListUpdate = false
+                        if self.expandedCount > 0 && !self.entrySelected {
+                            self.releaseClosingEchoTrayHold(hideIfEmpty: false)
+                        }
+                        self.startExitingRingSlot(for: live, removedIndex: liveIndex,
+                                                  wasSelected: wasSelected, mark: removedMark,
+                                                  kind: .foldToBack)
+                        glog("[T12] 末窗已关闭(\(currentMode == .secondSegment ? "移至第二段头部" : "完全隐藏")): \(live.appName) → 向后翻入背面收槽")
+                    } else if currentMode == .secondSegment, !self.launchables.isEmpty {
+                        self.groups = []
+                        self.setSegment(true, travel: .direct, launchIndex: 0)
+                        glog("[T12] 主环末个 App 关末窗: \(live.appName) → 顺滑翻入第二段")
+                    } else {
+                        self.dismiss(reason: "末窗已关闭")
+                    }
+                }
+                closeFoldWorks[wid] = foldWork
+                closeFoldPIDByWID[wid] = pid
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: foldWork)
+            }
             // ★★ 2026-10-27 / 2026-12-04:
             //   末窗关闭后若进程随之退出，优先由 `NSWorkspace.didTerminateApplicationNotification`
             //   → `handleObservedAppTermination(pid:)` 0ms 即时触发与 ⌘Q 同款的平滑收窄；
             //   `probeQuit` 保留为兜底轮询，防止极端情况下系统通知晚到/漏发 ✓
-            if g.windows.count <= 1, g.pid != ProcessInfo.processInfo.processIdentifier {
+            if isLastWindow, g.pid != ProcessInfo.processInfo.processIdentifier {
                 let generation = beginGeneration
                 let pid = g.pid, name = g.appName
                 func probeQuit(_ attempt: Int) {
@@ -206,6 +299,23 @@ extension PanelController {
                         guard !self.quitPIDs.contains(pid) else { return }
                         let dead = (NSRunningApplication(processIdentifier: pid)?.isTerminated ?? true)
                         if dead {
+                            self.cancelPendingCloseFolds(forPID: pid)
+                            if self.removeWindowlessFromLaunchables(pid: pid) {
+                                self.quitPIDs.insert(pid)
+                                glog("[T12] 末窗关闭后进程已退出(兜底): \(name) → 从第二段清除(第 \(attempt) 次探测, \(attempt * 80)ms)")
+                                if self.entrySelected {
+                                    if self.launchables.isEmpty {
+                                        if !self.groups.isEmpty {
+                                            self.setSegment(false, travel: .direct, launchIndex: nil)
+                                        } else {
+                                            self.dismiss(reason: "第二段无窗应用已全部退出")
+                                        }
+                                    } else if let li = self.launchIndex {
+                                        self.launchIndex = min(li, self.launchables.count - 1)
+                                    }
+                                }
+                                return
+                            }
                             guard let live = self.groups.first(where: { $0.pid == pid }) else { return }
                             glog("[T12] 末窗关闭后进程已退出(⌘W = 退出兜底): \(name) → 按退出收窄(第 \(attempt) 次探测, \(attempt * 80)ms)")
                             self.quitPIDs.insert(pid)
@@ -345,9 +455,20 @@ extension PanelController {
                     let stillThere = raw.contains { $0.windows.contains { $0.wid == wid } }
                     if stillThere {
                         glog("[T12] 关闭被拒(窗还在): \(name) → 放回列表")
+                        self.cancelPendingCloseFolds(wid: wid)
+                        self.clearClosingCardEchoes(wid: wid)
+                        self.removeWindowlessFromLaunchables(pid: group.pid)
+                        self.exitingRingSlots.removeAll { $0.pid == group.pid }
                         var next = self.groups
                         if !next.contains(where: { $0.pid == group.pid }) {
+                            let wasEmptyAndInLaunch = next.isEmpty && self.entrySelected
                             next.insert(group, at: min(max(0, restoreAt), next.count))
+                            if wasEmptyAndInLaunch {
+                                self.entrySelected = false
+                                self.launchIndex = nil
+                                self.ringFlipTarget = false
+                                self.ringWidthBlend = 0
+                            }
                             self.applyList(next, keepPID: group.pid, keepWin: 0)
                         } else {
                             self.applyRefreshed(raw, keepPID: group.pid, keepWin: 0)
@@ -425,7 +546,25 @@ extension PanelController {
     /// 面板可见期间收到系统 `didTerminateApplicationNotification`：
     /// 例如 ⌘W 关掉最后一个窗口触发 App 退出，0ms 立即走与 ⌘Q 同款的平滑收窄，不再干等 80ms 轮询 ✓
     func handleObservedAppTermination(pid: pid_t) {
-        guard isVisible, !quitPIDs.contains(pid) else { return }
+        guard isVisible else { return }
+        cancelPendingCloseFolds(forPID: pid)
+        if removeWindowlessFromLaunchables(pid: pid) {
+            quitPIDs.insert(pid)
+            glog("[T12] 系统退出通知 ⇒ 从第二段清除已退出无窗应用(pid=\(pid))")
+            if entrySelected {
+                if launchables.isEmpty {
+                    if !groups.isEmpty {
+                        setSegment(false, travel: .direct, launchIndex: nil)
+                    } else {
+                        dismiss(reason: "第二段无窗应用已全部退出")
+                    }
+                } else if let li = launchIndex {
+                    launchIndex = min(li, launchables.count - 1)
+                }
+            }
+            return
+        }
+        guard !quitPIDs.contains(pid) else { return }
         guard let live = groups.first(where: { $0.pid == pid }) else { return }
         glog("[T12] 系统退出通知 ⇒ 0ms 平滑收窄: \(live.appName)(pid=\(pid))")
         quitPIDs.insert(pid)
@@ -725,6 +864,8 @@ extension PanelController {
             //   W 之后 0.18s 的重枚举明明带回了它,却没请回环里(用户实报"被杀")
             let kept = g.windows.filter { !purgedWIDs.contains($0.wid) }
             guard !kept.isEmpty || g.windows.isEmpty else { continue }
+            // 非主环无窗模式下，不把新冒出来的非本局无窗 App 塞回主环（已在主环里的 old 关光末窗仍原地暂留）
+            if g.windows.isEmpty && Keys.windowlessDisplayMode != .mainRing { continue }
             // 本局中途新出现的 App 挂到**尾部**:不插队,免得又跳一次
             merged.append(kept.count == g.windows.count ? g
                           : AppGroup(pid: g.pid, appName: g.appName, bundleID: g.bundleID, windows: kept))
@@ -825,7 +966,18 @@ extension PanelController {
     /// `guard entrySelected` 挡下 ⇒ `launchIndex` 留不下来 ⇒ `confirmSelection` 静默 no-op。
     /// 用户实报「那俩 app 也点不了」就是这么来的 —— 点击必须自带它的对象,不靠 hover 的记忆。
     private func launchUnlaunchedApp(_ app: DockAppsProvider.LaunchableApp) {
-        let displayID = contextScreen.flatMap(DisplayOrder.displayID(of:))
+        let targetScreen = contextScreen
+        if let pid = app.runningPID {
+            glog("[T15] 第二段唤起后台无窗 App: \(app.name)(pid=\(pid))")
+            dismiss(reason: "确认(唤起后台无窗 \(app.name))")
+            MruEvidence.shared.bump(pid, bundleID: app.bundleID)
+            if let targetScreen {
+                ScreenRecency.shared.record(pid: pid, bundleID: app.bundleID, on: targetScreen)
+            }
+            WindowFocuser.focusWindowlessApp(pid: pid, contextScreen: targetScreen)
+            return
+        }
+        let displayID = targetScreen.flatMap(DisplayOrder.displayID(of:))
         let bundleID = app.id.hasPrefix("/")
             ? (Bundle(path: app.path)?.bundleIdentifier ?? app.id)
             : app.id

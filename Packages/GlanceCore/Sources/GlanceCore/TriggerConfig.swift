@@ -76,6 +76,45 @@ public struct TriggerConfig: Equatable {
         keyName: "M"
     )
 
+    // MARK: - Stage 1 自由排窗工作台快捷键
+
+    public static let defaultStageToggle = TriggerConfig(
+        keyCode: Int64(StagePolicy.toggleKeyCodeDefault),
+        modifierMask: [.maskControl, .maskAlternate],
+        modifierKeyCodes: [0x3B, 0x3E, 0x3A, 0x3D],
+        modifierSymbol: "⌃⌥",
+        keyName: keyName(of: Int64(StagePolicy.toggleKeyCodeDefault))
+    )
+
+    public static let defaultStageUndoClear = TriggerConfig(
+        keyCode: Int64(StagePolicy.undoClearKeyCodeDefault),
+        modifierMask: [.maskControl, .maskAlternate],
+        modifierKeyCodes: [0x3B, 0x3E, 0x3A, 0x3D],
+        modifierSymbol: "⌃⌥",
+        keyName: keyName(of: Int64(StagePolicy.undoClearKeyCodeDefault))
+    )
+
+    public static func loadStageToggle(from d: UserDefaults = .standard) -> TriggerConfig {
+        load(
+            from: d,
+            keyCodeKey: StagePolicy.toggleKeyCodeKey,
+            modifierKey: StagePolicy.toggleModifierKey,
+            fallback: defaultStageToggle
+        )
+    }
+
+    public static func loadStageUndoClear(from d: UserDefaults = .standard) -> TriggerConfig {
+        load(
+            from: d,
+            keyCodeKey: StagePolicy.undoClearKeyCodeKey,
+            modifierKey: StagePolicy.undoClearModifierKey,
+            fallback: defaultStageUndoClear
+        )
+    }
+
+    /// 数字键 1–9 的 ANSI 键码（按顺序 1..9），供快速应用排窗模板。
+    public static let stageQuickApplyKeyCodes: [Int] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
+
     private static func load(
         from d: UserDefaults,
         keyCodeKey: String,
@@ -96,6 +135,8 @@ public struct TriggerConfig: Equatable {
         "commandControlShift": ([.maskCommand, .maskControl, .maskShift], [0x37, 0x36, 0x3B, 0x3E, 0x38, 0x3C], "⌘⌃⇧"),
         "commandOption": ([.maskCommand, .maskAlternate], [0x37, 0x36, 0x3A, 0x3D], "⌘⌥"),
         "commandControl": ([.maskCommand, .maskControl], [0x37, 0x36, 0x3B, 0x3E], "⌘⌃"),
+        "controlOption": ([.maskControl, .maskAlternate], [0x3B, 0x3E, 0x3A, 0x3D], "⌃⌥"),
+        "ctrl+opt": ([.maskControl, .maskAlternate], [0x3B, 0x3E, 0x3A, 0x3D], "⌃⌥"),
         "controlShift": ([.maskControl, .maskShift], [0x3B, 0x3E, 0x38, 0x3C], "⌃⇧"),
         "optionShift": ([.maskAlternate, .maskShift], [0x3A, 0x3D, 0x38, 0x3C], "⌥⇧"),
     ]

@@ -114,7 +114,14 @@ extension DockController {
         hideTray()
 
         if toLaunch {
-            launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+            let unlaunched = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+            if let displayID = activeDisplayID,
+               let screen = activeScreen ?? Self.screen(for: displayID) {
+                let unfiltered = currentUnfilteredGroups(for: displayID, on: screen)
+                launchables = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched).launchables
+            } else {
+                launchables = unlaunched
+            }
         } else {
             syncRunningSlotsImmediately()
         }
@@ -400,6 +407,16 @@ extension DockController {
     }
 
     func launchApp(_ app: DockAppsProvider.LaunchableApp) {
+        if let pid = app.runningPID {
+            let screen = activeScreen
+            WindowFocuser.focusWindowlessApp(pid: pid, contextScreen: screen)
+            if isShowingPersistentStrip {
+                endAlwaysOnInteraction(exitLaunchSegment: true)
+            } else {
+                dismiss(reason: "唤起后台无窗应用(\(app.name))")
+            }
+            return
+        }
         let bundleID = app.id.hasPrefix("/")
             ? (Bundle(path: app.path)?.bundleIdentifier ?? app.id)
             : app.id

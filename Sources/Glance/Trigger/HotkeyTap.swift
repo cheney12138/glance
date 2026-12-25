@@ -80,6 +80,14 @@ final class HotkeyTapCenter {
     var onMoveWindowToNextScreen: (() -> Void)?
     /// **整组跨屏送窗**（默认 ⌘⌥⇧M 全局，或在面板打开时按 ⌘⇧M / ⌘⌥⇧M 直接搬选中 App 组全部可见窗）。
     var onMoveAppWindowsToNextScreen: (() -> Void)?
+    /// **自由排窗工作台**（Stage 1）开关快捷键。
+    var onStageToggle: (() -> Void)?
+    /// **撤销专注清场**快捷键。
+    var onStageUndoClear: (() -> Void)?
+    /// **快捷套用排窗模板**（参数 `1...9`）。
+    var onStageQuickApply: ((Int) -> Void)?
+    /// 自由排窗工作台（Stage 1）可见期间的全局按键拦截钩子；返回 `true` 表示由工作台吞掉，绝不漏给底层前台 App。
+    var onStageKeyDown: ((_ keyCode: UInt16, _ flags: CGEventFlags) -> Bool)?
 
     private var flagsTap: CFMachPort?
     private var mouseTap: CFMachPort?
@@ -89,16 +97,62 @@ final class HotkeyTapCenter {
     /// 跨屏送窗(ADR-0016)的注册句柄
     private var moveWindowHotKeyRef: EventHotKeyRef?
     private var moveAppWindowsHotKeyRef: EventHotKeyRef?
+    private var stageToggleHotKeyRef: EventHotKeyRef?
+    private var stageUndoClearHotKeyRef: EventHotKeyRef?
+    private var stageQuickApplyHotKeyRefs: [EventHotKeyRef] = []
     private var handlerRef: EventHandlerRef?
     private var appliedTrigger: TriggerConfig?
     private var appliedTakeover = false
     private var appliedMoveWindow: TriggerConfig?
     private var appliedMoveAppWindows: TriggerConfig?
+    private var appliedStageToggle: TriggerConfig?
+    private var appliedStageUndoClear: TriggerConfig?
+    private var appliedStageQuickApplyEnabled = false
     private var defaultsObserver: NSObjectProtocol?
+    private var stageHotkeysObserver: NSObjectProtocol?
 
     /// 自家 Carbon 热键的签名与 id(签名用来挡住别人的热键事件串门)
     private static let hotKeySignature = OSType(0x676C6E63) // 'glnc'
-    private enum HotKeyId: UInt32 { case forward = 1, reverse = 2, moveWindow = 3, moveAppWindows = 4 }
+    private enum HotKeyId: UInt32 {
+        case forward = 1
+        case reverse = 2
+        case moveWindow = 3
+        case moveAppWindows = 4
+        case stageToggle = 10
+        case stageUndoClear = 11
+        case stageQuickApply1 = 21
+        case stageQuickApply2 = 22
+        case stageQuickApply3 = 23
+        case stageQuickApply4 = 24
+        case stageQuickApply5 = 25
+        case stageQuickApply6 = 26
+        case stageQuickApply7 = 27
+        case stageQuickApply8 = 28
+        case stageQuickApply9 = 29
+
+        var stageQuickApplySlot: Int? {
+            switch self {
+            case .stageQuickApply1: return 1
+            case .stageQuickApply2: return 2
+            case .stageQuickApply3: return 3
+            case .stageQuickApply4: return 4
+            case .stageQuickApply5: return 5
+            case .stageQuickApply6: return 6
+            case .stageQuickApply7: return 7
+            case .stageQuickApply8: return 8
+            case .stageQuickApply9: return 9
+            default: return nil
+            }
+        }
+
+        var isStageHotKey: Bool {
+            self == .stageToggle || self == .stageUndoClear || stageQuickApplySlot != nil
+        }
+
+        static func stageQuickApply(slot: Int) -> HotKeyId? {
+            HotKeyId(rawValue: UInt32(20 + slot))
+        }
+    }
 
     /// 1…9:直接跳到**当前 App 的第 N 扇窗**(数字 = 跳,与 ` 的"走"并存,CONTEXT.md「走 / 跳」)。
     /// **主键盘与小键盘都收**:用户原话"有时候不想用小数字键盘选窗口"——
@@ -381,22 +435,63 @@ final class HotkeyTapCenter {
         let moveCfg = TriggerConfig.loadMoveWindow()
         moveWindowHotKeyRef = registerHotKey(moveCfg, extras: [], id: .moveWindow)
         glog("[热键] 送窗键注册 = \(moveCfg.display)")
+        var registeredChords: [(Int64, CGEventFlags)] = [
+            (config.keyCode, config.modifierMask),
+            (config.keyCode, config.modifierMask.union(.maskShift)),
+            (moveCfg.keyCode, moveCfg.modifierMask),
+        ]
+        let hasCollision: (TriggerConfig) -> Bool = { candidate in
+            registeredChords.contains { $0.0 == candidate.keyCode && $0.1 == candidate.modifierMask }
+        }
         let moveAllCfg = TriggerConfig.loadMoveAppWindows()
-        let collidesWithTrigger = moveAllCfg.keyCode == config.keyCode
-            && (moveAllCfg.modifierMask == config.modifierMask
-                || moveAllCfg.modifierMask == config.modifierMask.union(.maskShift))
-        let collidesWithMoveWindow = moveAllCfg.keyCode == moveCfg.keyCode
-            && moveAllCfg.modifierMask == moveCfg.modifierMask
-        if collidesWithTrigger || collidesWithMoveWindow {
+        if hasCollision(moveAllCfg) {
             glog("[热键] 整组送窗键 \(moveAllCfg.display) 与触发/单窗送窗键冲突，跳过 Carbon 注册")
         } else {
             moveAppWindowsHotKeyRef = registerHotKey(moveAllCfg, extras: [], id: .moveAppWindows)
+            registeredChords.append((moveAllCfg.keyCode, moveAllCfg.modifierMask))
             glog("[热键] 整组送窗键注册 = \(moveAllCfg.display)")
+        }
+        // ★ 自由排窗工作台（Stage 1）：复用同一套 Carbon 热键通道，不干扰 navTap
+        let stageToggleCfg = TriggerConfig.loadStageToggle()
+        if hasCollision(stageToggleCfg) {
+            glog("[热键] 自由排窗开关 \(stageToggleCfg.display) 与已注册热键冲突，跳过 Carbon 注册")
+        } else {
+            stageToggleHotKeyRef = registerHotKey(stageToggleCfg, extras: [], id: .stageToggle)
+            registeredChords.append((stageToggleCfg.keyCode, stageToggleCfg.modifierMask))
+            glog("[热键] 自由排窗开关注册 = \(stageToggleCfg.display)")
+        }
+        let stageUndoCfg = TriggerConfig.loadStageUndoClear()
+        if hasCollision(stageUndoCfg) {
+            glog("[热键] 撤销专注清场 \(stageUndoCfg.display) 与已注册热键冲突，跳过 Carbon 注册")
+        } else {
+            stageUndoClearHotKeyRef = registerHotKey(stageUndoCfg, extras: [], id: .stageUndoClear)
+            registeredChords.append((stageUndoCfg.keyCode, stageUndoCfg.modifierMask))
+            glog("[热键] 撤销专注清场注册 = \(stageUndoCfg.display)")
+        }
+        let stageQuickEnabled = StagePolicy.isQuickApplyEnabled()
+        if stageQuickEnabled {
+            for (index, kc) in TriggerConfig.stageQuickApplyKeyCodes.enumerated() {
+                let slot = index + 1
+                guard let id = HotKeyId.stageQuickApply(slot: slot),
+                      let quickCfg = TriggerConfig.make(keyCode: Int64(kc), modifier: "ctrl+opt") else { continue }
+                if hasCollision(quickCfg) {
+                    glog("[热键] 快捷套用槽 \(slot) (\(quickCfg.display)) 与已注册热键冲突，跳过")
+                    continue
+                }
+                if let ref = registerHotKey(quickCfg, extras: [], id: id) {
+                    stageQuickApplyHotKeyRefs.append(ref)
+                    registeredChords.append((quickCfg.keyCode, quickCfg.modifierMask))
+                }
+            }
+            glog("[热键] 快捷套用 ⌃⌥1…9 注册 \(stageQuickApplyHotKeyRefs.count) 槽")
         }
         appliedTrigger = config
         appliedTakeover = TriggerConfig.takeoverEnabled
         appliedMoveWindow = moveCfg
         appliedMoveAppWindows = moveAllCfg
+        appliedStageToggle = stageToggleCfg
+        appliedStageUndoClear = stageUndoCfg
+        appliedStageQuickApplyEnabled = stageQuickEnabled
         let take = NativeHotkeys.plan(for: config, takeover: appliedTakeover).disable.isEmpty ? "否" : "是"
         print("[T13] 触发键注册:\(config.display)(+ ⇧ 反向);接管原生 = \(take)")
         // ★ 2026-09-22 加:这条原来只 print 到 stdout ⇒ trace.log 里**看不到** ✗
@@ -422,10 +517,16 @@ final class HotkeyTapCenter {
         if let reverseHotKeyRef { UnregisterEventHotKey(reverseHotKeyRef) }
         if let moveWindowHotKeyRef { UnregisterEventHotKey(moveWindowHotKeyRef) }
         if let moveAppWindowsHotKeyRef { UnregisterEventHotKey(moveAppWindowsHotKeyRef) }
+        if let stageToggleHotKeyRef { UnregisterEventHotKey(stageToggleHotKeyRef) }
+        if let stageUndoClearHotKeyRef { UnregisterEventHotKey(stageUndoClearHotKeyRef) }
+        for ref in stageQuickApplyHotKeyRefs { UnregisterEventHotKey(ref) }
         hotKeyRef = nil
         reverseHotKeyRef = nil
         moveWindowHotKeyRef = nil
         moveAppWindowsHotKeyRef = nil
+        stageToggleHotKeyRef = nil
+        stageUndoClearHotKeyRef = nil
+        stageQuickApplyHotKeyRefs.removeAll()
     }
 
     private static func carbonModifiers(_ flags: CGEventFlags) -> UInt32 {
@@ -456,7 +557,7 @@ final class HotkeyTapCenter {
     fileprivate func handleHotKey(_ id: UInt32, pressed: Bool) {
         guard let hotKey = HotKeyId(rawValue: id) else { return }
         if !pressed {
-            guard hotKey != .moveWindow && hotKey != .moveAppWindows else { return }
+            guard hotKey != .moveWindow && hotKey != .moveAppWindows && !hotKey.isStageHotKey else { return }
             if HotkeySessionRule.shouldReconcileConfirmWhileNavigating(
                 isNavigating: state == .navigating,
                 modifierCurrentlyHeld: isTriggerModifierCurrentlyHeld(),
@@ -480,6 +581,21 @@ final class HotkeyTapCenter {
         if hotKey == .moveAppWindows {
             glog("[热键] \(TriggerConfig.loadMoveAppWindows().display) → 整组送窗")
             onMoveAppWindowsToNextScreen?()
+            return
+        }
+        if hotKey == .stageToggle {
+            glog("[热键] \(TriggerConfig.loadStageToggle().display) → 自由排窗开关")
+            onStageToggle?()
+            return
+        }
+        if hotKey == .stageUndoClear {
+            glog("[热键] \(TriggerConfig.loadStageUndoClear().display) → 撤销专注清场")
+            onStageUndoClear?()
+            return
+        }
+        if let slot = hotKey.stageQuickApplySlot {
+            glog("[热键] ⌃⌥\(slot) → 快捷套用排窗模板")
+            onStageQuickApply?(slot)
             return
         }
         // ★ 久闲后的第一发触发键:先问一句"多指设备还活着吗"——
@@ -581,7 +697,7 @@ final class HotkeyTapCenter {
         //   事件派发全死。铁律:**运行期不许对系统停掉的 tap 重开** —— enable 只允许两种:
         //   ① makeTap 创建时的初装;② 自己主动关之后的重开(updateSelfDisabledNavTap)。
         //   系统停的(权限出问题签名)一律走 closePermissionGate,不走 tapEnable。
-        let shouldEnable = state == .navigating || Self.graveTakeoverEnabled
+        let shouldEnable = state == .navigating || stageKeyboardActive || Self.graveTakeoverEnabled
         if CGEvent.tapIsEnabled(tap: navTap) != shouldEnable {
             if !shouldEnable {
                 selfDisabledNavTap = true   // 自己关的:下文回显不算警报
@@ -614,6 +730,16 @@ final class HotkeyTapCenter {
     private var selfDisabledNavTap = false
     /// navTap 刚创建(初装 enable 用,见 updateNavTap 的 freshlyCreated 分支)
     private var navTapFreshlyCreated = true
+
+    /// 自由排窗工作台可见期是否接管 `navTap` 全局按键拦截。
+    private var stageKeyboardActive = false
+
+    /// 自由排窗工作台显隐切换时启停 `navTap` 全局按键拦截，确保 `.nonactivatingPanel` 下 `Esc`/快捷键 100% 必中。
+    func setStageKeyboardActive(_ active: Bool) {
+        guard stageKeyboardActive != active else { return }
+        stageKeyboardActive = active
+        updateNavTap()
+    }
 
     private func setState(_ new: State) {
         guard state != new else { return }
@@ -705,6 +831,9 @@ final class HotkeyTapCenter {
         //   把 tap 看见的**每一颗会话期按键**都记下来(带状态与修饰键)⇒ 一眼能分清是
         //   ① 键根本没被看见(navTap 没开/会话已结束)还是 ② 看见了但下游没做事。
         let __kc = event.getIntegerValueField(.keyboardEventKeycode)
+        if stageKeyboardActive, onStageKeyDown?(UInt16(__kc), event.flags) == true {
+            return true
+        }
         // ★ 2026-09-22:面板没开时若 tap 看见 ⌘Tab ⇒ 记一行。配合上面的 `[热键]` 日志可判定:
         //   两行都有 = 真的有人按了 ⌘Tab ✓;只有 `[热键]` 那行 = **Carbon 幽灵事件**(要另查)✗
         if __kc == 48, state != .navigating,
@@ -950,13 +1079,23 @@ final class HotkeyTapCenter {
     /// 触发键/接管开关变化时:重注册 Carbon 热键 + 重算原生热键的开/关。
     /// 走 UserDefaults 变化通知而不是让设置面板反向持有触发层:单一入口,谁写 keys 都生效。
     private func observeTriggerChanges() {
-        guard defaultsObserver == nil else { return }
-        defaultsObserver = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.reloadTriggerIfChanged()
-                self?.updateNavTap()      // ★ ⌘` 接管开关是"现读"的 ⇒ tap 开/关要跟着设置走 ✓
+        if defaultsObserver == nil {
+            defaultsObserver = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reloadTriggerIfChanged()
+                    self?.updateNavTap()      // ★ ⌘` 接管开关是"现读"的 ⇒ tap 开/关要跟着设置走 ✓
+                }
+            }
+        }
+        if stageHotkeysObserver == nil {
+            stageHotkeysObserver = NotificationCenter.default.addObserver(
+                forName: .glanceStageHotkeysDidChange, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.registerTrigger(TriggerConfig.load())
+                }
             }
         }
     }
@@ -966,9 +1105,15 @@ final class HotkeyTapCenter {
         let takeover = TriggerConfig.takeoverEnabled
         let moveCfg = TriggerConfig.loadMoveWindow()
         let moveAllCfg = TriggerConfig.loadMoveAppWindows()
+        let stageToggleCfg = TriggerConfig.loadStageToggle()
+        let stageUndoCfg = TriggerConfig.loadStageUndoClear()
+        let stageQuickEnabled = StagePolicy.isQuickApplyEnabled()
         let triggerChanged = config != appliedTrigger || takeover != appliedTakeover
         let moveChanged = moveCfg != appliedMoveWindow || moveAllCfg != appliedMoveAppWindows
-        guard triggerChanged || moveChanged else { return }
+        let stageChanged = stageToggleCfg != appliedStageToggle
+            || stageUndoCfg != appliedStageUndoClear
+            || stageQuickEnabled != appliedStageQuickApplyEnabled
+        guard triggerChanged || moveChanged || stageChanged else { return }
         registerTrigger(config)
         if triggerChanged {
             NativeHotkeys.apply(trigger: config, takeover: takeover)

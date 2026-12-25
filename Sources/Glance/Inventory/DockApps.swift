@@ -13,18 +13,77 @@ import GlanceCore
 @MainActor
 enum DockAppsProvider {
     struct LaunchableApp: Identifiable {
-        let id: String          // bundleID ?? path(去重键)
+        let id: String          // bundleID ?? path(去重键；后台无窗运行项用 "running-\(pid)")
         let name: String
         let path: String
         let icon: NSImage
         /// 透明边距补偿倍率（与主环 `IconProvider.Art.fill` 同口径，后台算好缓存，零主线程 XPC）
         let fill: CGFloat
+        /// 非 nil 表示这是「后台运行中但 0 扇可见窗」的无窗应用（下沉进第二段头部），而非完全未启动应用
+        let runningPID: pid_t?
+        /// 运行中无窗应用的 bundleID（用于去重与唤起/提醒关联）
+        let bundleID: String?
+
+        var isWindowlessRunning: Bool { runningPID != nil }
+
+        init(
+            id: String,
+            name: String,
+            path: String,
+            icon: NSImage,
+            fill: CGFloat,
+            runningPID: pid_t? = nil,
+            bundleID: String? = nil
+        ) {
+            self.id = id
+            self.name = name
+            self.path = path
+            self.icon = icon
+            self.fill = fill
+            self.runningPID = runningPID
+            self.bundleID = bundleID
+        }
+    }
+
+    /// 将运行中的无窗 `AppGroup` 包装为第二段头部条目（保持满彩与 `runningPID` 标识，复用已缓存图标）
+    static func windowlessLaunchable(from group: AppGroup) -> LaunchableApp {
+        let art = IconProvider.art(for: group.pid, bundleID: group.bundleID)
+        let path = NSRunningApplication(processIdentifier: group.pid)?.bundleURL?.path ?? ""
+        return LaunchableApp(
+            id: "running-\(group.pid)",
+            name: group.appName,
+            path: path,
+            icon: art.image,
+            fill: art.fill,
+            runningPID: group.pid,
+            bundleID: group.bundleID
+        )
+    }
+
+    /// 组装第二段完整名单：后台无窗应用置顶在前（严格保序），后接去重后的未启动应用。
+    static func mergedSecondSegment(
+        windowlessGroups: [AppGroup],
+        unlaunched: [LaunchableApp]
+    ) -> [LaunchableApp] {
+        guard !windowlessGroups.isEmpty else { return unlaunched }
+        let runningItems = windowlessGroups.map(windowlessLaunchable(from:))
+        var excluded = Set<String>()
+        for item in runningItems {
+            if let bid = item.bundleID, !bid.isEmpty { excluded.insert(bid) }
+            if !item.path.isEmpty { excluded.insert(item.path) }
+        }
+        let filteredUnlaunched = unlaunched.filter {
+            !excluded.contains($0.id) && !excluded.contains($0.path)
+        }
+        return runningItems + filteredUnlaunched
     }
 
     /// 图标缓存(NSWorkspace.icon(forFile:) 逐次调用不便宜;App 卸载重装极少变,进程级够用)
     /// ⚠️ 自 2026-10-09 起它会在**后台线程**被读写(候选名单的重活挪去了后台 ✓)
     ///   ⇒ 加锁;代价可忽略(每局几次字典访问 ✓)
     nonisolated(unsafe) private static var iconCache: [String: IconProvider.Art] = [:]
+    nonisolated(unsafe) private static var iconOrder: [String] = []
+    nonisolated private static let maxIconCacheEntries = 64
     private static let iconLock = NSLock()
     /// 取图标与边距补偿(命中就回;未命中就后台加载并算 fillRatio 存入 ✓ 锁只圈字典、不圈加载 ✓)
     /// - Returns: `art` 与 `isNew`(**这一条是不是首次加载**)。
@@ -36,15 +95,51 @@ enum DockAppsProvider {
            let own = IconProvider.ownAppArtIfMatched(pid: nil, bundleID: Bundle.main.bundleIdentifier) {
             return (own, false)
         }
-        iconLock.lock(); let hit = iconCache[path]; iconLock.unlock()
+        iconLock.lock()
+        let hit = iconCache[path]
+        if hit != nil, let idx = iconOrder.firstIndex(of: path), idx != iconOrder.count - 1 {
+            iconOrder.remove(at: idx)
+            iconOrder.append(path)
+        }
+        iconLock.unlock()
         if let hit { return (hit, false) }
         let raw = NSWorkspace.shared.icon(forFile: path)
         let crisp = IconProvider.crispImage(from: raw)
         // `smallImage` = 64×64px（32pt @2x）后台固化位图，兼顾 15pt 柔和清晰度与主线程零 IconServices XPC ✓
         let small = IconProvider.crispImage(from: raw, pixels: 64)
         let art = IconProvider.Art(image: crisp, smallImage: small, fill: IconProvider.fillRatio(of: crisp))
-        iconLock.lock(); iconCache[path] = art; iconLock.unlock()
+        iconLock.lock()
+        if iconCache[path] == nil {
+            iconOrder.append(path)
+        }
+        iconCache[path] = art
+        while iconOrder.count > maxIconCacheEntries {
+            let old = iconOrder.removeFirst()
+            iconCache.removeValue(forKey: old)
+        }
+        iconLock.unlock()
         return (art, true)
+    }
+
+    /// 内存压力 / 休眠瘦身：裁剪未在当前候选名单里的图标缓存（`.critical` 全清 `iconCache`，保留已就绪的 `candidateCache` 确保唤起 0ms）。
+    nonisolated static func trimIconCache(keepingActiveCandidates: Bool) {
+        let keepPaths: Set<String>
+        if keepingActiveCandidates {
+            cacheLock.lock()
+            keepPaths = Set((candidateCache ?? []).map(\.path))
+            cacheLock.unlock()
+        } else {
+            keepPaths = []
+        }
+        iconLock.lock()
+        if keepPaths.isEmpty {
+            iconCache.removeAll()
+            iconOrder.removeAll()
+        } else {
+            iconCache = iconCache.filter { keepPaths.contains($0.key) }
+            iconOrder.removeAll { !keepPaths.contains($0) }
+        }
+        iconLock.unlock()
     }
 
     /// 首次加载这条 App 的图标时,把真图标预填进 bundleID 二级缓存(非首次跳过 —— `isNew` ✓)。
@@ -323,7 +418,7 @@ enum DockAppsProvider {
     nonisolated static func refreshRunningSetInBackground() {
         Task.detached(priority: .utility) {
             let s = computeRunningSet()
-            await MainActor.run { storeRunningSet(s) }
+            storeRunningSet(s)
         }
     }
 

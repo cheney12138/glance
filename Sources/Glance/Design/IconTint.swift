@@ -13,7 +13,51 @@ enum IconTint {
     nonisolated private static let lock = NSLock()
     /// 值也是可选的：`nil` = 这枚图标基本是灰的（终端 / Finder 那类）⇒ **记住这个结论**，不重复算 ✓
     nonisolated(unsafe) private static var cache: [String: NSColor?] = [:]
+    nonisolated(unsafe) private static var order: [String] = []
+    nonisolated private static let maxEntries = 192
     nonisolated private static let side = 32
+
+    nonisolated private static func touchLocked(_ key: String) {
+        if let idx = order.firstIndex(of: key) {
+            if idx != order.count - 1 {
+                order.remove(at: idx)
+                order.append(key)
+            }
+        } else {
+            order.append(key)
+        }
+    }
+
+    nonisolated private static func insertLocked(_ value: NSColor?, for key: String) {
+        guard cache.index(forKey: key) == nil else {
+            touchLocked(key)
+            return
+        }
+        cache[key] = value
+        order.append(key)
+        while order.count > maxEntries {
+            let old = order.removeFirst()
+            cache.removeValue(forKey: old)
+        }
+    }
+
+    /// 清理已退出 PID 的兜底色键（`"pid:\(pid)"`）
+    nonisolated static func removePID(_ pid: pid_t) {
+        let k = "pid:\(pid)"
+        lock.lock()
+        if cache.removeValue(forKey: k) != nil, let idx = order.firstIndex(of: k) {
+            order.remove(at: idx)
+        }
+        lock.unlock()
+    }
+
+    /// 内存压力 `.critical` 时清空色板缓存（下次按需以 32×32 低成本重建）
+    nonisolated static func reset() {
+        lock.lock()
+        cache.removeAll()
+        order.removeAll()
+        lock.unlock()
+    }
 
     nonisolated static func key(bundleID: String?, pid: pid_t? = nil) -> String {
         if let bid = bundleID, !bid.isEmpty { return "bundle:\(bid)" }
@@ -37,9 +81,7 @@ enum IconTint {
         guard !hasCached(key: key) else { return }
         let c = compute(image)
         lock.lock()
-        if cache.index(forKey: key) == nil {
-            cache[key] = c
-        }
+        insertLocked(c, for: key)
         lock.unlock()
     }
 
@@ -50,14 +92,13 @@ enum IconTint {
     nonisolated static func color(for image: NSImage, key: String) -> NSColor? {
         lock.lock()
         let hit = cache[key]
+        if hit != nil { touchLocked(key) }
         lock.unlock()
         if let hit { return hit }      // 含"上次算出来就是 nil" ✓
         let t0 = CFAbsoluteTimeGetCurrent()
         let c = compute(image)
         lock.lock()
-        if cache.index(forKey: key) == nil {
-            cache[key] = c
-        }
+        insertLocked(c, for: key)
         lock.unlock()
         // 它**唯一的真实代价**就是这第一次(32×32 位图 + 1024 个采样 ⇒ 每枚图标一次/进程 ✓)
         // ⇒ 把数字打出来,别把它留成"感觉上很贵" ✗(一次查询 = 查表 ⇒ 每帧的成本可忽略 ✓)

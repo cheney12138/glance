@@ -47,6 +47,74 @@ enum IconProvider {
     ///   ⚠️ **只存真图标,永不存 placeholder**(白纸一旦进二级缓存,所有入口就都顶着它了 ✗)
     ///   ⚠️ 只在主线程读写(与 `cache` 同一线程纪律 ✓)
     private static var bundleCache: [String: Art] = [:]
+    private static var bundleOrder: [String] = []
+    private static let maxBundleCacheEntries = 96
+
+    private static func touchBundle(_ bid: String) {
+        if let idx = bundleOrder.firstIndex(of: bid) {
+            if idx != bundleOrder.count - 1 {
+                bundleOrder.remove(at: idx)
+                bundleOrder.append(bid)
+            }
+        } else {
+            bundleOrder.append(bid)
+        }
+    }
+
+    private static func storeBundleArt(_ art: Art, for bid: String, overwrite: Bool) {
+        guard !bid.isEmpty else { return }
+        if !overwrite, bundleCache[bid] != nil {
+            touchBundle(bid)
+            return
+        }
+        bundleCache[bid] = art
+        touchBundle(bid)
+        while bundleOrder.count > maxBundleCacheEntries {
+            let old = bundleOrder.removeFirst()
+            bundleCache.removeValue(forKey: old)
+        }
+    }
+
+    /// 清理已退出 PID 的图标缓存与兜底色键（主线程调用）
+    private static func reapPID(_ pid: pid_t) {
+        cache.removeValue(forKey: pid)
+        inflight.remove(pid)
+        IconTint.removePID(pid)
+    }
+
+    /// 扫描并回收所有已退出 PID 的主缓存条目（主线程调用，用于休眠/内存压力瘦身）
+    static func reapTerminatedPIDs() {
+        let livePIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
+        let deadPIDs = cache.keys.filter { !livePIDs.contains($0) }
+        for pid in deadPIDs {
+            reapPID(pid)
+        }
+    }
+
+    /// 系统内存压力瘦身（主线程调用）：
+    /// - `.warning`：清理已退出 PID，并将二级 `bundleCache` 收敛到在跑应用 + 最近热项；
+    /// - `.critical`：保留在跑应用的 `cache` 条目，全清二级 `bundleCache`。
+    static func trimCaches(critical: Bool) {
+        let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+        let livePIDs = Set(running.map(\.processIdentifier))
+        let liveBundles = Set(running.compactMap(\.bundleIdentifier))
+        let deadPIDs = cache.keys.filter { !livePIDs.contains($0) }
+        for pid in deadPIDs {
+            reapPID(pid)
+        }
+        if critical {
+            bundleCache.removeAll()
+            bundleOrder.removeAll()
+        } else {
+            bundleCache = bundleCache.filter { liveBundles.contains($0.key) }
+            bundleOrder.removeAll { !liveBundles.contains($0) }
+            let cap = max(32, liveBundles.count)
+            while bundleOrder.count > cap {
+                let old = bundleOrder.removeFirst()
+                bundleCache.removeValue(forKey: old)
+            }
+        }
+    }
 
     /// 正在后台解析的 pid(去重:同一帧里多个格子/多次询问只发一次后台任务)
     private static var inflight: Set<pid_t> = []
@@ -143,6 +211,7 @@ enum IconProvider {
             if e.bundleID == nil || e.bundleID == bundleID { return e.art }
         }
         if let hit = bundleCache[bundleID] {
+            touchBundle(bundleID)
             if let pid {
                 cache[pid] = Entry(art: hit, bundleID: bundleID)
             }
@@ -189,7 +258,7 @@ enum IconProvider {
                 if let resolvedPID {
                     store(pid: resolvedPID, bundleID: bundleID, art: art)
                 } else if !bundleID.isEmpty {
-                    bundleCache[bundleID] = art
+                    storeBundleArt(art, for: bundleID, overwrite: true)
                 }
                 completion(art)
             }
@@ -259,6 +328,7 @@ enum IconProvider {
     ///   复核成本很低:每个 pid **只发一次**(`inflight` 去重),图标没变时原地覆盖、零视觉变化 ✓
     private static func fillFromBundleCache(pid: pid_t, bundleID: String) -> Art? {
         guard let hit = bundleCache[bundleID] else { return nil }
+        touchBundle(bundleID)
         cache[pid] = Entry(art: hit, bundleID: bundleID)
         resolveInBackground(pid: pid, bundleID: bundleID) { $0?.icon }
         return hit
@@ -267,7 +337,7 @@ enum IconProvider {
     /// 落账(**只许主线程调**):pid 主缓存 + bundleID 二级缓存 + 广播一次 ✓
     private static func store(pid: pid_t, bundleID: String?, art: Art) {
         cache[pid] = Entry(art: art, bundleID: bundleID)
-        if let bid = bundleID, !bid.isEmpty { bundleCache[bid] = art }
+        if let bid = bundleID, !bid.isEmpty { storeBundleArt(art, for: bid, overwrite: true) }
         NotificationCenter.default.post(name: iconCacheDidFill, object: pid)
     }
 
@@ -279,7 +349,7 @@ enum IconProvider {
         IconTint.prewarm(image: crisp, key: IconTint.key(bundleID: bundleID, pid: pid))
         DispatchQueue.main.async {
             // 二级缓存先落(它跟 pid 无关,谁先到都算数 ✓;已有真图标就不覆盖)
-            if let bid = bundleID, !bid.isEmpty, bundleCache[bid] == nil { bundleCache[bid] = a }
+            if let bid = bundleID, !bid.isEmpty { storeBundleArt(a, for: bid, overwrite: false) }
             if let e = cache[pid], bundleID == nil || e.bundleID == nil || bundleID == e.bundleID { return }
             cache[pid] = Entry(art: a, bundleID: bundleID)
         }
@@ -294,10 +364,10 @@ enum IconProvider {
         guard !bundleID.isEmpty else { return }
         let art = Art(image: image, smallImage: smallImage, fill: fill)
         if Thread.isMainThread {
-            if bundleCache[bundleID] == nil { bundleCache[bundleID] = art }
+            storeBundleArt(art, for: bundleID, overwrite: false)
         } else {
             DispatchQueue.main.async {
-                if bundleCache[bundleID] == nil { bundleCache[bundleID] = art }
+                storeBundleArt(art, for: bundleID, overwrite: false)
             }
         }
     }
@@ -307,11 +377,13 @@ enum IconProvider {
     /// 之后新开的 App 谁也管不到 ⇒ 首次被画到必然 miss ⇒ 先白纸,等后台解析落账才换真 logo ✗
     /// ⇒ 挂 `didLaunchApplication` 通知:新 App 一落地就在后台把它那枚图标解析好,
     ///   等用户唤起面板/程序坞时它**已经在账上**了(0ms 出真 logo ✓)。
+    ///   同时监听 `didTerminateApplication`，即时回收已退出 PID 的图标与色板兜底缓存。
     /// 幂等:只注册一次 ✓
     static func startObservingLaunches() {
         guard !observingLaunches else { return }
         observingLaunches = true
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(
             forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
         ) { note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
@@ -324,6 +396,13 @@ enum IconProvider {
             // ⚠️ 刚拉起的一瞬 `icon` 可能还是 nil ⇒ 不落缓存(见 `resolveInBackground`),
             //   下一帧 `art(for:)` 看到 inflight 清空会自己重试 ✓
             resolveInBackground(pid: pid, bundleID: bid) { _ in app.icon }
+        }
+        nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            else { return }
+            reapPID(app.processIdentifier)
         }
     }
 

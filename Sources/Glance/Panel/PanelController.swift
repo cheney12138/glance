@@ -106,11 +106,33 @@ final class PanelController: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isVisible else { return }
-                self.launchables = DockAppsProvider.launchables(excluding: DockAppsProvider.runningSet())
+                let baseUnlaunched = DockAppsProvider.launchables(excluding: DockAppsProvider.runningSet())
+                let runningWindowless = self.launchables.filter(\.isWindowlessRunning)
+                if runningWindowless.isEmpty {
+                    self.launchables = baseUnlaunched
+                } else {
+                    var excluded = Set<String>()
+                    for item in runningWindowless {
+                        if let bid = item.bundleID, !bid.isEmpty { excluded.insert(bid) }
+                        if !item.path.isEmpty { excluded.insert(item.path) }
+                    }
+                    self.launchables = runningWindowless + baseUnlaunched.filter {
+                        !excluded.contains($0.id) && !excluded.contains($0.path)
+                    }
+                }
             }
         }
         NotificationCenter.default.addObserver(
             forName: DockAppsProvider.ringBlacklistDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.markStaleCacheDirty()
+                self.refreshStaleListSoon()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .glanceWindowlessModeDidChange, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -128,19 +150,49 @@ final class PanelController: ObservableObject {
             }
         }
     }
-    /// ⌘Q / 整组移出时的纯视觉退场槽：用参数 `progress: 1 → 0` 与玻璃壳同源锁相收拢，
+    /// 退场槽：用参数 `progress: 1 → 0` 与玻璃壳同源锁相收拢，
     /// 彻底取代 SwiftUI `.transition(.removal)` 的第 0 帧硬撤占位与双曲线打架。
+    /// - `.quit`：⌘Q / 整组送屏（向下沉落 + 缩小淡出）
+    /// - `.foldToBack`：非主环无窗模式下关末窗（沿水平 X 轴向后翻入背面收槽）
     struct ExitingRingSlot: Identifiable {
+        enum ExitKind {
+            case quit
+            case foldToBack
+        }
+
         let id: UUID
         let pid: pid_t
         let bundleID: String?
         let windowCount: Int
         let mark: PanelMark?
         let wasSelected: Bool
+        let kind: ExitKind
         /// 插入到当前 `groups` 的哪个下标之前（`0...groups.count`）
         var insertIndex: Int
         /// 1.0（刚触发退场，占满 1 格 `pitch`）→ 0.0（完全收拢消失）
         var progress: CGFloat
+    }
+
+    /// 关窗（⌘W / 红绿灯）时预览卡向底部图标吸回（Tuck-in）的独立退场快照。
+    struct ClosingCardEcho: Identifiable {
+        let id: UUID
+        let wid: CGWindowID
+        let pid: pid_t
+        let bundleID: String?
+        let title: String
+        let image: NSImage?
+        let cgImage: CGImage?
+        /// 视觉渲染尺寸（已包含选中放大倍率 `1.05`）
+        let cardSize: CGSize
+        /// 卡片中心相对托盘内容水平中线的偏移（pt）
+        let centerOffsetX: CGFloat
+        /// 目标选中图标相对 `previewPanel` 水平中轴的偏移（pt）
+        let targetCenterOffsetX: CGFloat
+        /// 卡片底边相对托盘内容区底边（不含底部 padding 与 `trayBottomBreath`）的抬升距离（pt）
+        let bottomOffsetFromTrayBottom: CGFloat
+        /// 卡片中心到目标图标落点的向下总位移（pt）
+        let dropDistanceY: CGFloat
+        let isRail: Bool
     }
 
     enum MainRingEntry: Identifiable {
@@ -157,9 +209,19 @@ final class PanelController: ObservableObject {
 
     @Published var groups: [AppGroup] = []
     @Published var exitingRingSlots: [ExitingRingSlot] = []
+    @Published var closingCardEchoes: [ClosingCardEcho] = []
+    /// 关窗承接微弹（仅命中的 `pid` 递增，其余格子传 0 以保持 `IconCell: Equatable` 局部刷新）
+    @Published var closeBounceSeqByPID: [pid_t: Int] = [:]
+    var suppressEchoClearDuringInternalListUpdate = false
     private var exitingRingGeneration: Int = 0
     private var exitingRingStartWork: DispatchWorkItem?
     private var exitingRingFinishWork: DispatchWorkItem?
+    private var closeEchoCleanupWorks: [UUID: DispatchWorkItem] = [:]
+    private var closeBounceWorks: [pid_t: DispatchWorkItem] = [:]
+    var closeFoldWorks: [CGWindowID: DispatchWorkItem] = [:]
+    var closeFoldPIDByWID: [CGWindowID: pid_t] = [:]
+    var foldedWindowlessPIDs: Set<pid_t> = []
+    private var closingEchoHoldingTrayVisible = false
 
     var totalExitingSlotProgress: CGFloat {
         exitingRingSlots.reduce(0) { $0 + min(max($1.progress, 0), 1) }
@@ -197,6 +259,236 @@ final class PanelController: ObservableObject {
         if !exitingRingSlots.isEmpty {
             exitingRingSlots.removeAll()
         }
+        cancelPendingCloseFolds()
+    }
+
+    func cancelPendingCloseFolds(forPID pid: pid_t? = nil, wid: CGWindowID? = nil) {
+        if let wid {
+            closeFoldWorks.removeValue(forKey: wid)?.cancel()
+            closeFoldPIDByWID.removeValue(forKey: wid)
+            return
+        }
+        if let pid {
+            let matching = closeFoldPIDByWID.filter { $0.value == pid }.map(\.key)
+            for w in matching {
+                closeFoldWorks.removeValue(forKey: w)?.cancel()
+                closeFoldPIDByWID.removeValue(forKey: w)
+            }
+            return
+        }
+        for work in closeFoldWorks.values { work.cancel() }
+        closeFoldWorks.removeAll()
+        closeFoldPIDByWID.removeAll()
+    }
+
+    func holdClosingEchoTrayVisible() {
+        guard !closingCardEchoes.isEmpty, let previewPanel else { return }
+        closingEchoHoldingTrayVisible = true
+        trayChrome?.suppressHideForEcho = true
+        trayChrome?.setContentHidden(false)
+        previewPanel.ignoresMouseEvents = true
+        previewPanel.alphaValue = 1
+    }
+
+    func releaseClosingEchoTrayHold(hideIfEmpty: Bool = true) {
+        trayChrome?.suppressHideForEcho = false
+        guard closingEchoHoldingTrayVisible else { return }
+        closingEchoHoldingTrayVisible = false
+        guard let previewPanel else { return }
+        if hideIfEmpty && (expandedCount == 0 || entrySelected || !isVisible) {
+            trayChrome?.setContentHidden(true)
+        } else {
+            previewPanel.ignoresMouseEvents = false
+        }
+    }
+
+    func clearClosingCardEchoes(wid: CGWindowID? = nil) {
+        if let wid {
+            let removedIDs = closingCardEchoes.filter { $0.wid == wid }.map(\.id)
+            guard !removedIDs.isEmpty else { return }
+            for id in removedIDs {
+                closeEchoCleanupWorks.removeValue(forKey: id)?.cancel()
+            }
+            closingCardEchoes.removeAll { $0.wid == wid }
+            if closingCardEchoes.isEmpty {
+                releaseClosingEchoTrayHold()
+            }
+            return
+        }
+        for work in closeEchoCleanupWorks.values { work.cancel() }
+        closeEchoCleanupWorks.removeAll()
+        if !closingCardEchoes.isEmpty {
+            closingCardEchoes.removeAll()
+        }
+        releaseClosingEchoTrayHold()
+    }
+
+    func clearCloseMotionState() {
+        clearClosingCardEchoes()
+        cancelPendingCloseFolds()
+        for work in closeBounceWorks.values { work.cancel() }
+        closeBounceWorks.removeAll()
+        if !closeBounceSeqByPID.isEmpty {
+            closeBounceSeqByPID.removeAll()
+        }
+        foldedWindowlessPIDs.removeAll()
+    }
+
+    func triggerCloseBounce(for pid: pid_t) {
+        closeBounceWorks.removeValue(forKey: pid)?.cancel()
+        let generation = beginGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.beginGeneration == generation, self.isVisible else { return }
+            self.closeBounceWorks.removeValue(forKey: pid)
+            self.closeBounceSeqByPID[pid, default: 0] &+= 1
+        }
+        closeBounceWorks[pid] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.closeBounceDelay, execute: work)
+    }
+
+    func scheduleCloseEcho(for group: AppGroup, windowIndex: Int) {
+        guard group.windows.indices.contains(windowIndex),
+              let previewPanel,
+              !(trayChrome?.isContentHidden ?? true),
+              previewPanel.alphaValue > 0.01 else { return }
+        let w = group.windows[windowIndex]
+        let isRail = (WindowLayout.current == .rail)
+        let visualScale: CGFloat = 1.05
+        let cardSize: CGSize
+        let centerOffsetX: CGFloat
+        let bottomOffsetFromTrayBottom: CGFloat
+
+        if isRail {
+            let selBox = PanelMetrics.thumbSize(real: w.bounds.size, aspect: w.aspect)
+            let multi = group.windows.count > 1
+            let railHeight = multi
+                ? (group.windows.map { PanelMetrics.thumbSize(real: $0.bounds.size, aspect: $0.aspect).height }.max() ?? selBox.height)
+                : selBox.height
+            let chipBlockH = PanelMetrics.chipGap + PanelMetrics.chipH
+            centerOffsetX = multi ? -(PanelMetrics.chipRailWidth + PanelMetrics.thumbGap) / 2 : 0
+            bottomOffsetFromTrayBottom = multi ? max(0, (railHeight - selBox.height) / 2) : chipBlockH
+            cardSize = CGSize(width: selBox.width * visualScale, height: selBox.height * visualScale)
+        } else {
+            let sizes = Self.cardSizes(group.windows)
+            let widths = sizes.map(\.width)
+            let (rows, cols) = trayLayout(widths: widths)
+            let rowsSafe = max(rows, 1)
+            let colsSafe = max(cols, 1)
+            let rowHeightsArr = Self.rowHeights(sizes, rows: rowsSafe, cols: colsSafe)
+            let totalGridH = rowHeightsArr.reduce(0, +) + CGFloat(max(rowsSafe - 1, 0)) * PanelMetrics.trayRowGap
+            let chipSegment = PanelMetrics.thumbH - PanelMetrics.shotH
+            let r = windowIndex / colsSafe
+            let start = r * colsSafe
+            let end = min(start + colsSafe, sizes.count)
+            let rowWidths = Array(widths[start..<end])
+            let rowW = rowWidths.reduce(0, +) + CGFloat(max(rowWidths.count - 1, 0)) * PanelMetrics.thumbGap
+            var localX: CGFloat = 0
+            for j in start..<windowIndex {
+                localX += widths[j] + PanelMetrics.thumbGap
+            }
+            let baseBox = sizes[windowIndex]
+            centerOffsetX = -rowW / 2 + localX + baseBox.width / 2
+            let rowTop = rowHeightsArr[0..<r].reduce(0, +) + CGFloat(r) * PanelMetrics.trayRowGap
+            let cardBottomYInGrid = rowTop + (rowHeightsArr[r] - (baseBox.height + chipSegment)) / 2 + baseBox.height
+            bottomOffsetFromTrayBottom = totalGridH - cardBottomYInGrid
+            cardSize = CGSize(width: baseBox.width * visualScale, height: baseBox.height * visualScale)
+        }
+
+        let targetBox = PanelMetrics.thumbSize(real: w.bounds.size, aspect: w.aspect)
+        let liveCG = (!w.isMinimized && LivePreviewPool.enabled)
+            ? LivePreviewPool.shared.box(for: w.wid).image
+            : nil
+        let shotNS = w.isMinimized ? nil : Snapshotter.shared.cache[w.wid]
+        let preparedCG: CGImage? = liveCG ?? shotNS.flatMap {
+            CardImageCache.shared.image(wid: w.wid, source: $0, target: targetBox)?.cg
+        }
+        let targetCenterOffsetX: CGFloat
+        if !windowsOnly, let panel = self.panel, let sheenCenter = sheenCenterInContent() {
+            let iconScreenX = panel.frame.minX + PanelMetrics.shadowPadStrip + sheenCenter.x
+            let rawTargetX = iconScreenX - previewPanel.frame.midX
+            let halfSpan = max(0, previewPanel.frame.width / 2 - 48)
+            targetCenterOffsetX = min(max(rawTargetX, -halfSpan), halfSpan)
+        } else {
+            targetCenterOffsetX = centerOffsetX
+        }
+
+        let dropDistanceY: CGFloat
+        if windowsOnly {
+            dropDistanceY = 72
+        } else {
+            let baseBottomPad = PanelMetrics.shadowPadPop
+                + PanelMetrics.trayPadBottom
+                + PanelMetrics.trayBottomBreath
+            let gapToRingTop = bottomOffsetFromTrayBottom
+                + PanelMetrics.trayBottomBreath
+                + PanelMetrics.trayRingGap
+            let rawDropY = gapToRingTop + cardSize.height * 0.5 + PanelMotion.closeTuckExtraDropY
+            let maxSafeDropY = max(0, baseBottomPad + bottomOffsetFromTrayBottom + cardSize.height * 0.5 - 28)
+            dropDistanceY = min(rawDropY, maxSafeDropY)
+        }
+
+        let echo = ClosingCardEcho(
+            id: UUID(),
+            wid: w.wid,
+            pid: group.pid,
+            bundleID: group.bundleID,
+            title: w.title,
+            image: shotNS,
+            cgImage: preparedCG,
+            cardSize: cardSize,
+            centerOffsetX: centerOffsetX,
+            targetCenterOffsetX: targetCenterOffsetX,
+            bottomOffsetFromTrayBottom: bottomOffsetFromTrayBottom,
+            dropDistanceY: dropDistanceY,
+            isRail: isRail
+        )
+        clearClosingCardEchoes(wid: w.wid)
+        closingCardEchoes.append(echo)
+        let generation = beginGeneration
+        let echoID = echo.id
+        let cleanup = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.closeEchoCleanupWorks.removeValue(forKey: echoID)
+            guard self.beginGeneration == generation else { return }
+            self.closingCardEchoes.removeAll { $0.id == echoID }
+            if self.closingCardEchoes.isEmpty {
+                self.releaseClosingEchoTrayHold()
+            }
+        }
+        closeEchoCleanupWorks[echoID] = cleanup
+        DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.closeTuckCleanupDelay, execute: cleanup)
+    }
+
+    func insertWindowlessIntoLaunchables(_ group: AppGroup) {
+        let item = DockAppsProvider.windowlessLaunchable(from: group)
+        var next = launchables.filter { existing in
+            if existing.runningPID == group.pid { return false }
+            if let bid = group.bundleID, !bid.isEmpty {
+                if existing.bundleID == bid || existing.id == bid { return false }
+            }
+            if !item.path.isEmpty && existing.path == item.path { return false }
+            return true
+        }
+        next.insert(item, at: 0)
+        launchables = next
+        foldedWindowlessPIDs.insert(group.pid)
+    }
+
+    @discardableResult
+    func removeWindowlessFromLaunchables(pid: pid_t) -> Bool {
+        foldedWindowlessPIDs.remove(pid)
+        guard let idx = launchables.firstIndex(where: { $0.runningPID == pid }) else { return false }
+        launchables.remove(at: idx)
+        if let li = launchIndex {
+            if launchables.isEmpty {
+                launchIndex = nil
+            } else if idx < li {
+                launchIndex = li - 1
+            } else if li >= launchables.count {
+                launchIndex = launchables.count - 1
+            }
+        }
+        return true
     }
 
     func pruneExitingRingSlots(presentIn fresh: [AppGroup]) {
@@ -211,7 +503,13 @@ final class PanelController: ObservableObject {
         }
     }
 
-    func startExitingRingSlot(for removed: AppGroup, removedIndex: Int, wasSelected: Bool, mark: PanelMark?) {
+    func startExitingRingSlot(
+        for removed: AppGroup,
+        removedIndex: Int,
+        wasSelected: Bool,
+        mark: PanelMark?,
+        kind: ExitingRingSlot.ExitKind = .quit
+    ) {
         guard !groups.isEmpty, isVisible else {
             clearExitingRingSlots()
             return
@@ -229,6 +527,7 @@ final class PanelController: ObservableObject {
                 windowCount: removed.windows.count,
                 mark: mark,
                 wasSelected: wasSelected,
+                kind: kind,
                 insertIndex: clampedInsert,
                 progress: 1.0
             )
@@ -240,11 +539,21 @@ final class PanelController: ObservableObject {
         exitingRingFinishWork?.cancel()
         exitingRingFinishWork = nil
 
+        let startAnim: Animation?
+        let finishDelay: Double
+        switch kind {
+        case .quit:
+            startAnim = MotionPolicy.animation(.spring(response: 0.24, dampingFraction: 0.94), reduced: 0.14)
+            finishDelay = 0.36
+        case .foldToBack:
+            startAnim = MotionPolicy.animation(PanelMotion.closeFoldSlotSpring, reduced: PanelMotion.closeFoldReducedDuration)
+            finishDelay = PanelMotion.closeFoldFinishDelay
+        }
+
         let startWork = DispatchWorkItem { [weak self] in
             guard let self, gen == self.exitingRingGeneration, self.isVisible else { return }
             self.exitingRingStartWork = nil
-            let anim = MotionPolicy.animation(.spring(response: 0.24, dampingFraction: 0.94), reduced: 0.14)
-            withAnimation(anim) {
+            withAnimation(startAnim) {
                 for i in self.exitingRingSlots.indices {
                     self.exitingRingSlots[i].progress = 0
                 }
@@ -262,7 +571,7 @@ final class PanelController: ObservableObject {
             }
         }
         exitingRingFinishWork = finishWork
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: finishWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + finishDelay, execute: finishWork)
     }
     /// **图标版本号**(2026-11-25 根因 C):后台图标落账时 +1,作为 token 传给 `IconCell`。
     /// 存在的理由只有一条:纯值参数子视图不会因为"图标磁层变了"而重绘(见上面观察者里的病例)✓
@@ -277,6 +586,9 @@ final class PanelController: ObservableObject {
             //   卡片要在这短暂窗口里**完全不做选中动画** —— 否则换组那一拍整行重排会被动画化,
             //   视觉上就是"新组的卡片从左边浮出来"(用户稳定复现:Sublime 第二窗 → IDEA/DataGrip)✗
             if appIndex != oldValue {
+                if !suppressEchoClearDuringInternalListUpdate {
+                    clearClosingCardEchoes()
+                }
                 contentSwapUntil = CFAbsoluteTimeGetCurrent() + Self.contentSwapSeconds
                 // ★★ 2026-10-20 病例(用户:「直接跳过去就闪,一个一个切就正常」):
                 //   自拍量到整块托盘**掉暗一帧**:187.16 → 133.83 → 187.16,
@@ -886,6 +1198,7 @@ final class PanelController: ObservableObject {
         hiddenPIDs.removeAll() // 新一局:以系统现在的真实状态为准,清掉上一局的隐藏记忆
         quitPIDs.removeAll()   // 同上:上一局处决过的 App,新一局以系统真实状态为准
         clearExitingRingSlots()
+        clearCloseMotionState()
         observeHidingChanges()  // 装一次即可(全局通知 ✓)—— 让"藏着"的角标当场跟上 ✓
         purgedWIDs.removeAll() // 同上:上一局被关/被最小化的窗
         optimisticMinimizedWIDs.removeAll() // 上一局原地挪尾的最小化守卫
@@ -1085,17 +1398,22 @@ final class PanelController: ObservableObject {
               canUseStaleList(on: screen) else {
             return false
         }
-        let fullGroups = WindowEnumerator.orderByMRU(cached, on: screen)
-        guard !fullGroups.isEmpty else { return false }
-        groups = fullGroups
-        reconcileMinimizedMarks(fullGroups)
+        let ordered = WindowEnumerator.orderByMRU(cached, on: screen)
+        let partition = WindowlessDisplayPolicy.partition(
+            hasWindows: ordered.map { !$0.windows.isEmpty },
+            mode: Keys.windowlessDisplayMode
+        )
+        let primaryGroups = partition.primaryIndices.map { ordered[$0] }
+        guard !primaryGroups.isEmpty else { return false }
+        groups = primaryGroups
+        reconcileMinimizedMarks(ordered)
         listReady = true
         sessionAppliedStale = true
         let advanceOnOpen = UserDefaults.standard.object(forKey: Keys.switchAdvanceOnOpen) as? Bool ?? KeyDefaults.advanceOnOpen
-        let currentIdx = WindowEnumerator.recentlyActivePID(of: Set(fullGroups.map(\.pid)))
-            .flatMap { pid in fullGroups.firstIndex { $0.pid == pid } } ?? 0
+        let currentIdx = WindowEnumerator.recentlyActivePID(of: Set(primaryGroups.map(\.pid)))
+            .flatMap { pid in primaryGroups.firstIndex { $0.pid == pid } } ?? 0
         appIndex = advanceOnOpen
-            ? LandingRule.landingIndex(count: fullGroups.count, from: currentIdx, reverse: sessionBeginReverse)
+            ? LandingRule.landingIndex(count: primaryGroups.count, from: currentIdx, reverse: sessionBeginReverse)
             : 0
         winIndex = 0
         return true
@@ -1221,11 +1539,12 @@ final class PanelController: ObservableObject {
         // ★ 落点排序要认**这块屏**(2026-09-22 病例:全局 MRU 会把另一块屏的"最近用过"
         //   带过来 ⇒ 落点跳到错误的 App ✗)。`contextScreen` 就是本局的屏(ADR-0001 ✓)
         let fullGroups = WindowEnumerator.orderByMRU(raw, on: screen ?? NSScreen.main ?? NSScreen.screens[0])
-        groups = fullGroups
+        var windowlessForSecond: [AppGroup] = []
         // ★★ 2026-11-25:顺手把"还没命中图标"的新 App 派给后台预热(兜住没产生 `didLaunch` 通知的
         //   那些进程)+ bundleID 二级缓存命中时 0ms 回填 ⇒ 本局第一帧就有真 logo ✓
         IconProvider.prewarmMissing(for: raw.map { (pid: $0.pid, bundleID: $0.bundleID) })
         if windowsOnly {
+            groups = fullGroups
             // ★ 2026-10-27:口径改成"**这块屏**台前的第一个 App"(与面板同一个源):
             //   `groups` 已经是 `orderByMRU(raw, on: screen)` 的结果 ⇒ 第一组就是它 ✓
             //   (上一版用全局 `recentlyActivePID`,焦点在别的屏时会选错人 ✗)
@@ -1243,6 +1562,13 @@ final class PanelController: ObservableObject {
                     glog("[窗口局] 只留台前 App: \(first.appName) · \(first.windows.count) 扇窗")
                 }
             }
+        } else {
+            let partition = WindowlessDisplayPolicy.partition(
+                hasWindows: fullGroups.map { !$0.windows.isEmpty },
+                mode: Keys.windowlessDisplayMode
+            )
+            groups = partition.primaryIndices.map { fullGroups[$0] }
+            windowlessForSecond = partition.secondaryIndices.map { fullGroups[$0] }
         }
         SessionMarks.step("顺序")     // 🔬 细账(2026-10-09):拆"落点"这一段
         // 记下这份最新完整名单（先于单窗口早退落账，确保后续 ⌘Tab/⌘` 读到最新多屏快照）✓
@@ -1276,6 +1602,7 @@ final class PanelController: ObservableObject {
         // 新一局回到"主环第一格"的语义:上一局若停在启动区,这一局不带过去(主环才是本产品的主世界)
         entrySelected = false
         launchIndex = nil
+        ringFlipTarget = false
         SessionMarks.step("状态三笔")   // 🔬 细账(2026-10-09):@Published 赋值本身要不要钱
         // ★ 2026-10-19:原来这里外面套着 `if Keys.panelShowLaunchables`(设置里那个
         //   「展示 Dock 常驻应用」开关)。用户实报「这是个废配置,也不起作用」—— 拨了没有可感知变化,
@@ -1290,7 +1617,10 @@ final class PanelController: ObservableObject {
             //   细账点名它 15–22ms ✗ ⇒ 见 `DockAppsProvider.runningCache` 的病例 ✓
             let running = DockAppsProvider.runningSet()
             SessionMarks.step("在跑集合")   // 🔬 细账
-            launchables = DockAppsProvider.launchables(excluding: running)
+            let baseUnlaunched = DockAppsProvider.launchables(excluding: running)
+            launchables = windowsOnly
+                ? baseUnlaunched
+                : DockAppsProvider.mergedSecondSegment(windowlessGroups: windowlessForSecond, unlaunched: baseUnlaunched)
             SessionMarks.step("名单")       // 🔬 细账
             // ★ 首帧带宽隔离:Dock plist + LaunchServices 后台重算推迟到首帧微渐入完成后统一触发，不抢首帧 ✓
             if isTraceEnabled, !launchables.isEmpty {
@@ -1335,14 +1665,18 @@ final class PanelController: ObservableObject {
         //   落点落到自己身上,用户按一下什么都没换 ✗)。顺序里的当前 App 用窗口表判 ✓
         // ⚠️ 2026-10-19:用**最近被激活**的 App(激活序列),不是窗口堆叠序 ——
         //   后者会被常驻浮窗带歪 ⇒ 落点落到自己身上(按 ⌘Tab 等于没切换)✗(病例见 `recentlyActivePID`)
-        let currentIdx = WindowEnumerator.recentlyActivePID(of: Set(groups.map(\.pid)))
-            .flatMap { pid in groups.firstIndex { $0.pid == pid } } ?? 0
-        appIndex = advanceOnOpen
-            ? LandingRule.landingIndex(count: groups.count, from: currentIdx, reverse: reverse)
-            : 0
-        if isTraceEnabled {
-            glog("[落点] 当前=第 \(currentIdx + 1) 格(\(groups.indices.contains(currentIdx) ? groups[currentIdx].appName : "?"))"
-                 + " · 顺序 " + groups.prefix(4).map(\.appName).joined(separator: " > "))
+        if groups.isEmpty {
+            appIndex = 0
+        } else {
+            let currentIdx = WindowEnumerator.recentlyActivePID(of: Set(groups.map(\.pid)))
+                .flatMap { pid in groups.firstIndex { $0.pid == pid } } ?? 0
+            appIndex = advanceOnOpen
+                ? LandingRule.landingIndex(count: groups.count, from: currentIdx, reverse: reverse)
+                : 0
+            if isTraceEnabled {
+                glog("[落点] 当前=第 \(currentIdx + 1) 格(\(groups.indices.contains(currentIdx) ? groups[currentIdx].appName : "?"))"
+                     + " · 顺序 " + groups.prefix(4).map(\.appName).joined(separator: " > "))
+            }
         }
         // 落点这行**每次都打**:开关 × 正反向 × 环序有四种走法,只看"高亮在第几格"分不清是哪一种 ——
         // 下次再说"开关没生效",看这一行就够(第一格是不是当前 App、落点是不是上一个 App 一目了然)
@@ -1386,10 +1720,26 @@ final class PanelController: ObservableObject {
         if !stale {
             trace(String(format: "[T8] 按键→枚举就位 %.0fms(后台枚举,不卡按键)", ms))
         }
-        guard !groups.isEmpty else {
-            print("[T6] 本屏无窗,面板不出现(语境屏 = \(screen?.localizedName ?? "?"))")
-            endActivity() // 同上:早退要还
-            return
+        if groups.isEmpty {
+            let autoEnter = WindowlessDisplayPolicy.shouldAutoEnterSecondSegment(
+                primaryCount: groups.count,
+                secondaryCount: launchables.count,
+                hasWindowlessInSecondSegment: launchables.contains(where: \.isWindowlessRunning),
+                pendingLaunchRing: pendingLaunchRing
+            )
+            if autoEnter {
+                entrySelected = true
+                launchIndex = 0
+                pendingLaunchRing = false
+                ringFlipTarget = true
+                ringWidthBlend = 1
+                invalidateThreeFingerDoubleTapSession()
+                trace("[无窗兜底] 本屏 0 窗 ⇒ 自动直落第二段(共 \(launchables.count) 个)")
+            } else {
+                print("[T6] 本屏无窗,面板不出现(语境屏 = \(screen?.localizedName ?? "?"))")
+                endActivity() // 同上:早退要还
+                return
+            }
         }
         // 面板出现那行并入 `showPanel` 的"唤起结算"(那里才有"按键→上屏"的读数)
         recomputeSessionFit(on: screen)
@@ -1819,7 +2169,8 @@ final class PanelController: ObservableObject {
         let syncView = windowsOnly ? previewPanel?.contentView : panel.contentView
         firstFrameRevealGate.schedule(on: syncView) { [weak self, weak panel] in
             guard let self, let panel, panel === self.panel,
-                  self.isVisible, self.beginGeneration == showGen, !self.groups.isEmpty else { return }
+                  self.isVisible, self.beginGeneration == showGen,
+                  (!self.groups.isEmpty || (self.entrySelected && !self.launchables.isEmpty)) else { return }
             // 首帧已显影:托盘从此可以自由上屏(见 `PanelTrayWindow.updatePreview` 的 `holdPreReveal`)
             self.awaitingFirstReveal = false
             // 注：`selectionArmed` 延后到 +45ms `schedulePostRevealHeavyWork`（35ms 渐入落定后的空闲期）提前发布上膛，
@@ -2161,8 +2512,10 @@ final class PanelController: ObservableObject {
         // (不作废 ⇒ 它会在下一局开始后突然把环换掉 ✗;角度不归零 ⇒ 下次唤起是歪的 ✗)
         ringFlipToken += 1
         ringFlipAngle = 0
+        ringFlipTarget = false
         ringWidthBlend = 0
         clearExitingRingSlots()
+        clearCloseMotionState()
         removeOutsideClickMonitor()
         removeEscapeMonitor()
         entrySelected = false
@@ -2733,7 +3086,13 @@ final class PanelController: ObservableObject {
     /// Dock 常驻且未在跑的 App(每局 begin 时取一次,按 Dock 顺序)
     @Published var launchables: [DockAppsProvider.LaunchableApp] = []
     /// 入口槽被选中(托盘切到启动行)
-    @Published var entrySelected = false
+    @Published var entrySelected = false {
+        didSet {
+            if entrySelected != oldValue {
+                clearClosingCardEchoes()
+            }
+        }
+    }
     /// 启动行内的选中下标(nil = 入口槽选中但还没进到行内某格)
     @Published var launchIndex: Int?
     /// T91:"换环到未启动"的意图(四指轻点专用)。
@@ -2785,7 +3144,13 @@ final class PanelController: ObservableObject {
     @Published var ringFlipAngle: Double = 0
     /// 换环的**目标**环(连按时的意图)。与 `entrySelected` 分开存:
     /// "内容什么时候换"只看目标 ⇒ 翻牌中途改主意也不会半路换错 ✓
-    @Published var ringFlipTarget = false
+    @Published var ringFlipTarget = false {
+        didSet {
+            if ringFlipTarget != oldValue {
+                clearClosingCardEchoes()
+            }
+        }
+    }
     /// **入场渐入的进度**(0 = 还没出现,1 = 落定)。
     ///
     /// ★ 2026-10-08:用户提「Spotlight 唤起有个 Q 弹的动效」⇒ 按 Apple 录屏**逐帧量**出来的参数实现:
@@ -2987,8 +3352,18 @@ final class ChromeWindow {
     func beginSession() { sessionEnded = false }
 
 
+    /// 关窗吸回（ClosingCardEcho）期间暂时阻止 `setContentHidden(true)` 把托盘置成 `alpha=0`；
+    /// 期间仍强制 `ignoresMouseEvents = true`，保证点击穿透与 `previewContentRect() == nil`。
+    var suppressHideForEcho = false
+
     /// 内容显隐:只改图层属性(微秒级 ✓)
     func setContentHidden(_ on: Bool) {
+        if on && suppressHideForEcho {
+            hidden = false
+            panel.alphaValue = 1
+            panel.ignoresMouseEvents = true
+            return
+        }
         guard on != hidden else { return }
         hidden = on
         // 只打"转场"那一行(调用点每帧都来,但这里被 `on != hidden` 挡着 ⇒ 一条消息只响一次 ✓)
@@ -3004,6 +3379,7 @@ final class ChromeWindow {
 
     /// 整局收场:真的腾出窗口 + 清账(与 place 严格配对)
     func teardown() {
+        suppressHideForEcho = false
         sessionEnded = true          // ★ 收场 ⇒ 迟到的 place() 不许再上屏(见 place 的病例 ✓)
         placed = false
         hidden = false

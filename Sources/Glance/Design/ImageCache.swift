@@ -19,25 +19,131 @@ import QuartzCore
 ///   · **参数在主线程算好**:需要屏幕 scale 之类的东西,由调用方在**主线程**取好再闭包捕获 ✓
 ///     (后台线程去读那些全局量就是数据竞争 ✗)
 ///   · **清零**:换屏/改分辨率时整本作废 —— 图是按当时那块屏的 scale 缩过的 ✗ 不能跨屏复用
-final class ImageCache<Key: Hashable, Value> {
+/// 供系统内存压力 / 休眠钩子统一瘦身所有 `ImageCache` 实例（避免耦合上层私有单例，零循环引用 ✓）
+protocol ImageCacheTrimmable: AnyObject {
+    func trim(keepingFraction: Double)
+    func reset()
+}
+
+enum ImageCacheRegistry {
+    private final class WeakBox {
+        weak var value: (any ImageCacheTrimmable)?
+        init(_ value: any ImageCacheTrimmable) { self.value = value }
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var boxes: [WeakBox] = []
+
+    static func register(_ cache: any ImageCacheTrimmable) {
+        lock.lock()
+        boxes.removeAll { $0.value == nil }
+        boxes.append(WeakBox(cache))
+        lock.unlock()
+    }
+
+    /// 按比例保留最近访问的条目（例如 `0.5` = 保留较热的一半，淘汰较冷的一半）
+    static func trimAll(keepingFraction: Double) {
+        lock.lock()
+        boxes.removeAll { $0.value == nil }
+        let targets = boxes.compactMap(\.value)
+        lock.unlock()
+        for target in targets {
+            target.trim(keepingFraction: keepingFraction)
+        }
+    }
+
+    /// 全量清空所有已注册图片缓存（用于 `.critical` 系统内存压力）
+    static func resetAll() {
+        lock.lock()
+        boxes.removeAll { $0.value == nil }
+        let targets = boxes.compactMap(\.value)
+        lock.unlock()
+        for target in targets {
+            target.reset()
+        }
+    }
+}
+
+final class ImageCache<Key: Hashable, Value>: ImageCacheTrimmable {
 
     private let lock = NSLock()
     private var store: [Key: Value] = [:]
+    private var costs: [Key: Int] = [:]
+    private var totalCost: Int = 0
+    /// 访问顺序表（头部最冷、尾部最热），驱动 LRU 淘汰
     private var order: [Key] = []
     private let maxEntries: Int?
+    private let maxTotalCost: Int?
+    private let costProvider: ((Value) -> Int)?
+    /// 世代号：`reset()` 时自增，阻止重置前已派发的旧后台任务在完成后写回过期缩放尺寸的图
+    private var generation: Int = 0
     /// 正在算的钥匙(单飞账)。**只允许在本文件里登记/释放** ✓
     private var inFlight: Set<Key> = []
     private let queue: DispatchQueue
 
-    init(label: String, qos: DispatchQoS = .utility, maxEntries: Int? = nil) {
+    init(
+        label: String,
+        qos: DispatchQoS = .utility,
+        maxEntries: Int? = nil,
+        maxTotalCost: Int? = nil,
+        cost: ((Value) -> Int)? = nil
+    ) {
         self.maxEntries = maxEntries
+        self.maxTotalCost = maxTotalCost
+        self.costProvider = cost
         queue = DispatchQueue(label: label, qos: qos)
+        ImageCacheRegistry.register(self)
     }
 
-    /// 只查,不算
+    private func touchLocked(_ key: Key) {
+        guard maxEntries != nil || maxTotalCost != nil else { return }
+        if let idx = order.firstIndex(of: key) {
+            if idx != order.count - 1 {
+                order.remove(at: idx)
+                order.append(key)
+            }
+        } else {
+            order.append(key)
+        }
+    }
+
+    private func setValueLocked(_ value: Value, for key: Key) {
+        if let oldCost = costs.removeValue(forKey: key) {
+            totalCost -= oldCost
+        }
+        store[key] = value
+        if let costProvider {
+            let c = max(0, costProvider(value))
+            costs[key] = c
+            totalCost += c
+        }
+        touchLocked(key)
+        evictIfNeededLocked()
+    }
+
+    private func evictIfNeededLocked() {
+        if let cap = maxEntries {
+            while order.count > cap {
+                let old = order.removeFirst()
+                store.removeValue(forKey: old)
+                if let c = costs.removeValue(forKey: old) { totalCost -= c }
+            }
+        }
+        if let budget = maxTotalCost {
+            while totalCost > budget, !order.isEmpty {
+                let old = order.removeFirst()
+                store.removeValue(forKey: old)
+                if let c = costs.removeValue(forKey: old) { totalCost -= c }
+            }
+        }
+    }
+
+    /// 只查,不算（命中时刷新 LRU 热度）
     func cached(_ key: Key) -> Value? {
         lock.lock(); defer { lock.unlock() }
-        return store[key]
+        guard let v = store[key] else { return nil }
+        touchLocked(key)
+        return v
     }
 
     /// 取图;没有就**顺手在后台算一张**,本次返回 nil。
@@ -47,8 +153,13 @@ final class ImageCache<Key: Hashable, Value> {
     @discardableResult
     func image(for key: Key, make: @escaping () -> Value?) -> Value? {
         lock.lock()
-        if let v = store[key] { lock.unlock(); return v }
+        if let v = store[key] {
+            touchLocked(key)
+            lock.unlock()
+            return v
+        }
         let busy = inFlight.contains(key)
+        let gen = generation
         if !busy { inFlight.insert(key) }
         lock.unlock()
         guard !busy else { return nil }                 // 已经在算 ⇒ 这拍先不给 ✓
@@ -56,17 +167,12 @@ final class ImageCache<Key: Hashable, Value> {
             guard let self else { return }
             let out = make()                            // 全部变换都在后台 ✓
             self.lock.lock()
-            if let out {
-                if self.store[key] == nil { self.order.append(key) }
-                self.store[key] = out                   // 失败就不存(下次还能再试 ✓)
-                if let cap = self.maxEntries {
-                    while self.order.count > cap {
-                        let old = self.order.removeFirst()
-                        self.store.removeValue(forKey: old)
-                    }
+            if gen == self.generation {
+                if let out {
+                    self.setValueLocked(out, for: key)  // 失败就不存(下次还能再试 ✓)
                 }
+                self.inFlight.remove(key)               // ★ 成功/失败**都**释放 ⇒ 不会永久卡住 ✓
             }
-            self.inFlight.remove(key)                   // ★ 成功/失败**都**释放 ⇒ 不会永久卡住 ✓
             self.lock.unlock()
         }
         return nil
@@ -75,14 +181,7 @@ final class ImageCache<Key: Hashable, Value> {
     /// 直接写入已就绪成品（如源图像素尺寸与 sRGB 色彩空间已与目标一致，零重绘直接入账 ✓）
     func store(_ value: Value, for key: Key) {
         lock.lock()
-        if store[key] == nil { order.append(key) }
-        store[key] = value
-        if let cap = maxEntries {
-            while order.count > cap {
-                let old = order.removeFirst()
-                store.removeValue(forKey: old)
-            }
-        }
+        setValueLocked(value, for: key)
         inFlight.remove(key)
         lock.unlock()
     }
@@ -92,10 +191,35 @@ final class ImageCache<Key: Hashable, Value> {
         for k in keys { image(for: k, make: { make(k) }) }
     }
 
+    /// 按比例保留最近访问的条目（用于系统内存压力 `.warning` / 休眠瘦身）
+    func trim(keepingFraction: Double) {
+        let clamped = min(max(keepingFraction, 0), 1)
+        lock.lock()
+        defer { lock.unlock() }
+        if clamped <= 0 {
+            generation &+= 1
+            store.removeAll()
+            costs.removeAll()
+            totalCost = 0
+            order.removeAll()
+            inFlight.removeAll()
+            return
+        }
+        let keep = Int((Double(order.count) * clamped).rounded(.up))
+        while order.count > keep {
+            let old = order.removeFirst()
+            store.removeValue(forKey: old)
+            if let c = costs.removeValue(forKey: old) { totalCost -= c }
+        }
+    }
+
     /// 换屏/显示配置变化 ⇒ 整本作废
     func reset() {
         lock.lock()
+        generation &+= 1
         store.removeAll()
+        costs.removeAll()
+        totalCost = 0
         order.removeAll()
         inFlight.removeAll()
         lock.unlock()

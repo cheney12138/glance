@@ -17,6 +17,9 @@ import GlanceCore
 final class NativeDockGuard {
     static let shared = NativeDockGuard()
 
+    /// 命中调度中心快捷键（`⌃↑` / `⌃↓` / `F3` / `⌥F3`）时在主线程回调，供上层即时收起自由排窗工作台。
+    var onMissionControlShortcut: (() -> Void)?
+
     private init() {}
 
     // MARK: - 跨线程共享几何与控制状态（由 edgeLock 保护）
@@ -419,6 +422,9 @@ final class NativeDockGuard {
             shift: shift
         ) {
             notifySystemGesture(reason: "调度中心快捷键")
+            Task { @MainActor [weak self] in
+                self?.onMissionControlShortcut?()
+            }
         }
     }
 

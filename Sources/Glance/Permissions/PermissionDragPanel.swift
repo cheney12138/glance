@@ -112,32 +112,42 @@ final class PermissionDragPanel {
     private func placeBeside(settingsBounds cg: CGRect) {
         guard let panel, let screen = NSScreen.screens.first(where: { $0.frame.intersects(cg) })
                 ?? NSScreen.main else { return }
-        let panelSize = panel.frame.size
+        let insets = DragPanelContent.shadowInsets
+        let cardW = panel.frame.size.width - insets.left - insets.right
+        let cardH = panel.frame.size.height - insets.top - insets.bottom
         let screenHeight = screen.frame.height
         // CG 坐标(AppKit 屏幕坐标系:原点主屏左上,y 向下)转 AppKit 全局坐标
         let appKitX = cg.origin.x
         let appKitBottomY = screenHeight - (cg.origin.y + cg.height)
-        // 贴右下角内侧:右边距 12,下边距 16
-        var x = appKitX + cg.width - panelSize.width - 12
-        var y = appKitBottomY + 16
-        // 夹进这块屏的可视区(避开 Dock/菜单栏)
+        // 按可见卡片本身贴右下角内侧(右边距 12,下边距 16)，再扣除透明阴影出血区
+        var cardX = appKitX + cg.width - cardW - 12
+        var cardY = appKitBottomY + 16
         let vis = screen.visibleFrame
-        x = min(max(x, vis.minX + 12), vis.maxX - panelSize.width - 12)
-        y = min(max(y, vis.minY + 12), vis.maxY - panelSize.height - 12)
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        cardX = min(max(cardX, vis.minX + 12), vis.maxX - cardW - 12)
+        cardY = min(max(cardY, vis.minY + 12), vis.maxY - cardH - 12)
+        panel.setFrameOrigin(NSPoint(x: (cardX - insets.left).rounded(), y: (cardY - insets.bottom).rounded()))
     }
 
     /// 真正建窗(第一次见到设置窗口时)
     private func presentPanel() {
-        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 116),
-                        styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
+        let insets = DragPanelContent.shadowInsets
+        let p = PermissionShadowFreePanel(
+            contentRect: NSRect(
+                x: 0,
+                y: 0,
+                width: 300 + insets.left + insets.right,
+                height: 116 + insets.top + insets.bottom
+            ),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
         p.isOpaque = false
         p.backgroundColor = .clear
         p.level = .floating
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.hidesOnDeactivate = false      // 浮层不随 Glance 失活消失(它是设置的贴身助手)
-        p.hasShadow = true
+        p.hasShadow = false              // 阴影由 SwiftUI 贴 12pt 连续圆角绘制，消除无边框窗口四角方影
         // ⚠️ 不能开 isMovableByWindowBackground(2026-11-05 病例):它会在 mouse-down 阶段
         //   把整窗拖走,SwiftUI 的 .onDrag 根本接不到手势 —— 用户实测「拖图标整个窗口都在跑」。
         p.contentView = NSHostingView(rootView: DragPanelContent(onClose: { [weak self] in self?.hide() }))
@@ -145,8 +155,16 @@ final class PermissionDragPanel {
     }
 }
 
+private final class PermissionShadowFreePanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
 /// 浮层内容:提示 + 可拖的 App 图标 + 关闭。样式走设置纸面语言(SettingsTheme)。
 private struct DragPanelContent: View {
+    static let shadowInsets = NSEdgeInsets(top: 16, left: 20, bottom: 24, right: 20)
+
     var onClose: () -> Void
 
     var body: some View {
@@ -183,7 +201,15 @@ private struct DragPanelContent: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(SettingsTheme.hairline, lineWidth: 1)
                 )
+                .shadow(color: .black.opacity(0.08), radius: 2, x: 0, y: 1)
+                .shadow(color: .black.opacity(0.16), radius: 10, x: 0, y: 4)
         )
+        .padding(EdgeInsets(
+            top: Self.shadowInsets.top,
+            leading: Self.shadowInsets.left,
+            bottom: Self.shadowInsets.bottom,
+            trailing: Self.shadowInsets.right
+        ))
     }
 }
 /// 可拖的 App 图标行:拖拽负载 = bundle 的文件 URL,**Finder 同款写字板**(2026-11-09 v3)。

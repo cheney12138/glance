@@ -94,6 +94,15 @@ private func lastScreen(ofBundle bundleID: String?) -> String? {
     return lastScreenByBundle?[bundleID]
 }
 
+/// 单趟极速可见窗口快照：同时携带高层覆盖窗基线与 App Exposé 缩窗信号，
+/// 避免 Stage 打开瞬间重复调用 `CGWindowListCopyWindowInfo`。
+struct FastVisibleSnapshot {
+    let groups: [AppGroup]
+    let highLayerWIDs: Set<CGWindowID>
+    let shrunkGhostCount: Int
+    let alivePIDs: Set<pid_t>
+}
+
 @MainActor
 enum WindowEnumerator {
     /// `nonisolated`:它被 `ownsByContextScreen`(nonisolated ✓)读 ⇒ 必须显式声明,
@@ -103,6 +112,109 @@ enum WindowEnumerator {
     static func enumerate(owning screen: NSScreen?, includeMinimized: Bool = Keys.includeMinimized) -> [AppGroup] {
         guard let screen else { return [] }
         return orderByMRU(rawGroups(on: screen, includeMinimized: includeMinimized), on: screen)
+    }
+
+    /// 极速枚举当前语境屏可见普通窗口（纯 CGWindowList + NSWorkspace，零跨进程 AX IPC，耗时 < 3ms）：
+    /// 专供 Stage 四指上滑首帧零阻塞开窗；完整最小化窗口与 AX 精确准入由调用方在后台异步增量补齐。
+    static func fastVisibleGroups(owning screen: NSScreen?) -> [AppGroup] {
+        fastVisibleSnapshot(owning: screen).groups
+    }
+
+    /// 单趟扫描在屏窗口，同步产出本屏可见窗口组、他进程高层常驻窗集合与 App Exposé 缩窗计数。
+    static func fastVisibleSnapshot(owning screen: NSScreen?) -> FastVisibleSnapshot {
+        guard let screen else {
+            return FastVisibleSnapshot(groups: [], highLayerWIDs: [], shrunkGhostCount: 0, alivePIDs: [])
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        guard let infos = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return FastVisibleSnapshot(groups: [], highLayerWIDs: [], shrunkGhostCount: 0, alivePIDs: [])
+        }
+
+        let screensSnapshot = NSScreen.screens
+        let primaryHeight = primaryScreenHeight(in: screensSnapshot)
+        let screenQuartzFrames = screensSnapshot.map { ($0, quartzFrame(of: $0, primaryHeight: primaryHeight)) }
+        let runningApps = NSWorkspace.shared.runningApplications
+        let appByPID = Dictionary(runningApps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
+        let hiddenLowercased = Set(DockAppsProvider.ringBlacklist.map { $0.lowercased() })
+
+        var byPID: [pid_t: AppGroup] = [:]
+        var pidOrder: [pid_t] = []
+        var highLayerWIDs = Set<CGWindowID>()
+        var shrunkGhostCount = 0
+
+        for info in infos {
+            guard let wid = info[kCGWindowNumber as String] as? CGWindowID,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  pid != ownPID,
+                  let layer = info[kCGWindowLayer as String] as? Int
+            else { continue }
+
+            if layer >= 20 {
+                highLayerWIDs.insert(wid)
+                continue
+            }
+
+            guard layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width > 1, bounds.height > 1
+            else { continue }
+
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            if alpha <= 0.05 { continue }
+
+            let app = appByPID[pid]
+            if bounds.width < 50 || bounds.height < 50 {
+                // App Exposé 退出动画期系统会把其他 .regular 应用窗口暂缩到极小尺寸（如 27×6 / 46×10）。
+                if app?.activationPolicy == .regular {
+                    shrunkGhostCount += 1
+                }
+                continue
+            }
+
+            let owner = info[kCGWindowOwnerName as String] as? String ?? "(未知应用)"
+            let bundleID = app?.bundleIdentifier ?? ""
+            if app?.activationPolicy == .prohibited
+                || Self.promptHostBundleIDs.contains(bundleID)
+                || Self.promptHostNames.contains(owner)
+                || (app.map { AutomatedAppFilter.isAutomatedApp($0) } ?? false) {
+                continue
+            }
+
+            if !bundleID.isEmpty, hiddenLowercased.contains(bundleID.lowercased()) {
+                continue
+            }
+
+            let area = bounds.width * bounds.height
+            guard area > 0 else { continue }
+            var bestScreen: NSScreen?
+            var bestRatio: CGFloat = 0
+            for (candidateScreen, candidateFrame) in screenQuartzFrames {
+                let rect = bounds.intersection(candidateFrame)
+                guard !rect.isNull else { continue }
+                let ratio = (rect.width * rect.height) / area
+                if ratio > bestRatio { (bestScreen, bestRatio) = (candidateScreen, ratio) }
+            }
+            guard bestScreen == screen && bestRatio >= ownershipThreshold else { continue }
+
+            let title = (info[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "(无标题)"
+            let record = WindowRecord(wid: wid, pid: pid, ownerName: owner, title: title, bounds: bounds)
+            if byPID[pid] == nil {
+                pidOrder.append(pid)
+                byPID[pid] = AppGroup(pid: pid, appName: owner, bundleID: app?.bundleIdentifier, windows: [record])
+            } else {
+                byPID[pid]!.windows.append(record)
+            }
+        }
+
+        return FastVisibleSnapshot(
+            groups: orderByMRU(pidOrder.compactMap { byPID[$0] }, on: screen),
+            highLayerWIDs: highLayerWIDs,
+            shrunkGhostCount: shrunkGhostCount,
+            alivePIDs: Set(appByPID.keys)
+        )
     }
 
     /// 枚举里**与主线程无关**的那一半:CGWindowList 与 NSWorkspace 都是线程安全的读操作。
@@ -200,10 +312,12 @@ enum WindowEnumerator {
                 let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
                 if alpha <= 0.05 { continue }
                 let app = appByPID[pid]
+                // 仅 .regular 应用存在可最小化到程序坞的主窗口；
+                // 病例：Vigil(pid=28840, policy=.accessory) 挂着关闭态 SwiftUI 设置窗，放进 minimizedPIDs 会导致每次 Stage 打开撞上 150–224ms AX 超时。
+                guard app?.activationPolicy == .regular else { continue }
                 let bundleID = app?.bundleIdentifier ?? ""
                 let owner = info[kCGWindowOwnerName as String] as? String ?? "(未知应用)"
-                if app?.activationPolicy == .prohibited
-                    || Self.promptHostBundleIDs.contains(bundleID)
+                if Self.promptHostBundleIDs.contains(bundleID)
                     || Self.promptHostNames.contains(owner)
                     || (app.map { AutomatedAppFilter.isAutomatedApp($0) } ?? false) {
                     continue

@@ -266,6 +266,8 @@ final class DockController: ObservableObject {
 
     /// 按屏预热/续鲜缓存：干净的缓存可 0ms 直出；超时仅作 55ms 极端卡顿兜底，禁止先吐旧名单再现场重排。
     var freshGroupsByDisplay: [CGDirectDisplayID: CachedGroups] = [:]
+    /// 最近一次未过滤的运行名单（按屏记）：供翻进第二段、白/黑名单变动及设置页实时切换无窗模式时 0ms 零丢项重分流。
+    var lastOrderedGroupsByDisplay: [CGDirectDisplayID: [AppGroup]] = [:]
     private var lastPrewarmStartedAt: [CGDirectDisplayID: CFAbsoluteTime] = [:]
     private var prewarmInFlightDisplays: Set<CGDirectDisplayID> = []
     /// 在途 prewarm 是从哪个 `cacheEpoch` 起跑的、什么时候起跑的。
@@ -685,6 +687,7 @@ final class DockController: ObservableObject {
                     updatedAt: CFAbsoluteTimeGetCurrent(),
                     isFresh: epochAtStart == self.cacheEpoch
                 )
+                self.lastOrderedGroupsByDisplay[displayID] = cleaned
 
                 guard self.peekSlotResolveGeneration == gen else { return }
                 self.peekSlotFallbackWork?.cancel()
@@ -794,6 +797,101 @@ final class DockController: ObservableObject {
         return WindowEnumerator.orderByMRU(withLaunching, on: screen)
     }
 
+    func isLaunchingPlaceholderGroup(_ group: AppGroup, launchingSet: Set<String>) -> Bool {
+        if group.pid < 0 { return true }
+        guard let bid = group.bundleID?.lowercased() else { return false }
+        return launchingSet.contains(bid)
+    }
+
+    /// 统一的无窗应用分流出口（主条带 ↔ 第二段头部 ↔ 完全隐藏）：
+    /// 启动中占位 / 尚未出首窗的启动中应用固定 `sessionPinned = true`，绝不被误隐藏。
+    func applyWindowlessPartition(
+        ordered: [AppGroup],
+        unlaunched: [DockAppsProvider.LaunchableApp]
+    ) -> (groups: [AppGroup], launchables: [DockAppsProvider.LaunchableApp]) {
+        let launchingSet = Set(launchingBundleIDsInOrder().map { $0.lowercased() })
+        let hasWindows = ordered.map { !$0.windows.isEmpty }
+        let sessionPinned = ordered.map { isLaunchingPlaceholderGroup($0, launchingSet: launchingSet) }
+        let partition = WindowlessDisplayPolicy.partition(
+            hasWindows: hasWindows,
+            sessionPinned: sessionPinned,
+            mode: Keys.windowlessDisplayMode,
+            applyToTarget: Keys.dockShouldFilterWindowless
+        )
+        let primaryGroups = partition.primaryIndices.map { ordered[$0] }
+        let secondaryGroups = partition.secondaryIndices.map { ordered[$0] }
+        let mergedLaunchables = DockAppsProvider.mergedSecondSegment(
+            windowlessGroups: secondaryGroups,
+            unlaunched: unlaunched
+        )
+        return (primaryGroups, mergedLaunchables)
+    }
+
+    func currentUnfilteredGroups(
+        for displayID: CGDirectDisplayID,
+        on screen: NSScreen,
+        commitAlwaysOnOrder: Bool = false
+    ) -> [AppGroup] {
+        let base = filterAliveGroups(
+            lastOrderedGroupsByDisplay[displayID] ?? freshGroupsByDisplay[displayID]?.groups ?? []
+        )
+        let unfiltered = orderedGroupsWithLaunching(
+            base: base,
+            on: screen,
+            displayID: displayID,
+            commitAlwaysOnOrder: commitAlwaysOnOrder
+        )
+        lastOrderedGroupsByDisplay[displayID] = unfiltered
+        return unfiltered
+    }
+
+    func applyWindowlessModeChangeImmediately() {
+        let unlaunched = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+        if isShowingPersistentStrip,
+           let displayID = alwaysOnDisplayID ?? activeDisplayID,
+           let screen = activeScreen ?? Self.screen(for: displayID) {
+            pendingAlwaysOnGroups = nil
+            pendingAlwaysOnLaunchables = nil
+            let unfiltered = currentUnfilteredGroups(for: displayID, on: screen)
+            let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
+            let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
+            let hoveredBundleNow: String? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil }
+            transitionVisibleStripGroups(to: partitioned.groups, launchables: partitioned.launchables)
+            if let idx = hoveredLaunchIndex, !launchables.indices.contains(idx) {
+                hoveredLaunchIndex = nil
+            }
+            reconcileHoverAfterGroupsChange(
+                previousHoveredPID: hoveredPIDNow,
+                previousHoveredBundleID: hoveredBundleNow,
+                on: screen
+            )
+            refreshAlwaysOnGroupsSoon(includeCandidates: false)
+            return
+        }
+        if isVisible && !isExitingStrip,
+           let displayID = activeDisplayID,
+           let screen = activeScreen ?? Self.screen(for: displayID) {
+            let unfiltered = currentUnfilteredGroups(for: displayID, on: screen)
+            let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
+            let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
+            let hoveredBundleNow: String? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil }
+            transitionVisibleStripGroups(to: partitioned.groups, launchables: partitioned.launchables)
+            if let idx = hoveredLaunchIndex, !launchables.indices.contains(idx) {
+                hoveredLaunchIndex = nil
+            }
+            reconcileHoverAfterGroupsChange(
+                previousHoveredPID: hoveredPIDNow,
+                previousHoveredBundleID: hoveredBundleNow,
+                on: screen
+            )
+            refreshVisibleAutoHideGroupsSoon(includeCandidates: false)
+            return
+        }
+        if attentionMonitoringEnabled {
+            syncEdgeBeacon()
+        }
+    }
+
     func slotIconRect(forBundleID bundleID: String, on screen: NSScreen, position: DockPosition) -> CGRect? {
         let targetGroups: [AppGroup]
         let hasToggle: Bool
@@ -804,8 +902,11 @@ final class DockController: ObservableObject {
             let did = Self.displayID(of: screen)
             let cached = did.flatMap { freshGroupsByDisplay[$0]?.groups } ?? []
             let alive = filterAliveGroups(cached)
-            targetGroups = orderedGroupsWithLaunching(base: alive, on: screen, displayID: did)
-            hasToggle = !DockAppsProvider.launchables(excluding: effectiveRunningSet()).isEmpty
+            let unfiltered = orderedGroupsWithLaunching(base: alive, on: screen, displayID: did)
+            let unlaunched = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+            let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
+            targetGroups = partitioned.groups
+            hasToggle = !partitioned.launchables.isEmpty
         }
 
         let lower = bundleID.lowercased()
@@ -1011,13 +1112,19 @@ final class DockController: ObservableObject {
         on screen: NSScreen
     ) {
         guard isVisible, !isShowingPersistentStrip, !isExitingStrip else { return }
-        let resolvedGroups = appendingLaunchingPlaceholders(to: ordered)
+        let unfiltered = appendingLaunchingPlaceholders(to: ordered)
+        if let displayID = activeDisplayID {
+            lastOrderedGroupsByDisplay[displayID] = unfiltered
+        }
+        let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: newLaunchables)
+        let resolvedGroups = partitioned.groups
+        let resolvedLaunchables = partitioned.launchables
 
         let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
         let hoveredBundleNow: String? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil }
 
         guard hasRevealedInSession, !groups.isEmpty else {
-            transitionVisibleStripGroups(to: resolvedGroups, launchables: newLaunchables)
+            transitionVisibleStripGroups(to: resolvedGroups, launchables: resolvedLaunchables)
             reconcileHoverAfterGroupsChange(
                 previousHoveredPID: hoveredPIDNow,
                 previousHoveredBundleID: hoveredBundleNow,
@@ -1083,13 +1190,13 @@ final class DockController: ObservableObject {
         }
 
         let pidListChanged = updated.map(\.pid) != groups.map(\.pid)
-        let launchablesChanged = newLaunchables.map(\.id) != launchables.map(\.id)
+        let launchablesChanged = resolvedLaunchables.map(\.id) != launchables.map(\.id)
         guard pidListChanged || upgradedPlaceholder || windowsChanged || launchablesChanged else {
             return
         }
 
         if pidListChanged || upgradedPlaceholder {
-            transitionVisibleStripGroups(to: updated, launchables: newLaunchables)
+            transitionVisibleStripGroups(to: updated, launchables: resolvedLaunchables)
             reconcileActiveHandoffIfNeeded(on: screen)
             reconcileHoverAfterGroupsChange(
                 previousHoveredPID: hoveredPIDNow,
@@ -1101,7 +1208,7 @@ final class DockController: ObservableObject {
 
         let oldHasToggle = showsTailToggleButton
         groups = updated
-        launchables = newLaunchables
+        launchables = resolvedLaunchables
         if windowsChanged {
             refreshRunningSlotGroups()
         }
@@ -1157,7 +1264,14 @@ final class DockController: ObservableObject {
     private func syncVisibleAutoHideLaunchingGroups() {
         guard isVisible, !isShowingPersistentStrip else { return }
         let oldHasToggle = showsTailToggleButton
-        let newLaunchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+        let unlaunched = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+        let newLaunchables: [DockAppsProvider.LaunchableApp]
+        if let displayID = activeDisplayID, let screen = activeScreen ?? Self.screen(for: displayID) {
+            let unfiltered = currentUnfilteredGroups(for: displayID, on: screen)
+            newLaunchables = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched).launchables
+        } else {
+            newLaunchables = unlaunched
+        }
         guard !showingLaunchSegment, !segmentFlipTarget, segmentFlipAngle == 0 else {
             launchables = newLaunchables
             if showingLaunchSegment,
@@ -1359,6 +1473,7 @@ final class DockController: ObservableObject {
                         updatedAt: CFAbsoluteTimeGetCurrent(),
                         isFresh: true
                     )
+                    self.lastOrderedGroupsByDisplay[displayID] = cleaned
                 }
                 // ★★ 2026-11-27:贴边唤起的 `open` 正在等名单（兜底还没吐）⇒ 直接把预热结果交接过去，
                 //   省掉一趟重复枚举 + 90ms 兜底的卡顿 ✓
@@ -1451,7 +1566,8 @@ final class DockController: ObservableObject {
         LivePreviewPool.shared.setAccepting(true, owner: .dock, gateDelay: 0)
         screenScale = screen.backingScaleFactor
 
-        launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+        let unlaunched = DockAppsProvider.launchables(excluding: effectiveRunningSet())
+        launchables = unlaunched
 
         installMonitors()
         startHoverPolling()
@@ -1465,12 +1581,16 @@ final class DockController: ObservableObject {
             let alive = filterAliveGroups(cached.groups)
             // 干净的缓存就算这次全员被洗掉（例如刚全部退出）也直出，别把用户押在枚举上 ✓
             if !alive.isEmpty || cached.isFresh {
-                groups = orderedGroupsWithLaunching(
+                let unfiltered = orderedGroupsWithLaunching(
                     base: alive,
                     on: screen,
                     displayID: displayID,
                     commitAlwaysOnOrder: true
                 )
+                lastOrderedGroupsByDisplay[displayID] = unfiltered
+                let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
+                groups = partitioned.groups
+                launchables = partitioned.launchables
                 layoutAndShowStrip(on: screen)
                 performPeekHandoffIfNeeded(on: screen)
                 pollHover()
@@ -1536,12 +1656,17 @@ final class DockController: ObservableObject {
             }
             // ★★ 2026-11-27:兜底也是「上屏」的路径，一样要洗掉已退出的进程（通知还在队列里）✗
             let aliveFallback = self.filterAliveGroups(self.freshGroupsByDisplay[displayID]?.groups ?? [])
-            self.groups = self.orderedGroupsWithLaunching(
+            let unfiltered = self.orderedGroupsWithLaunching(
                 base: aliveFallback,
                 on: currentScreen,
                 displayID: displayID,
                 commitAlwaysOnOrder: true
             )
+            self.lastOrderedGroupsByDisplay[displayID] = unfiltered
+            let unlaunchedNow = DockAppsProvider.launchables(excluding: self.effectiveRunningSet())
+            let partitioned = self.applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunchedNow)
+            self.groups = partitioned.groups
+            self.launchables = partitioned.launchables
             self.layoutAndShowStrip(on: currentScreen)
             self.performPeekHandoffIfNeeded(on: currentScreen)
             self.pollHover()
@@ -1624,17 +1749,22 @@ final class DockController: ObservableObject {
         openFallbackWork = nil
 
         let cleaned = filterAliveGroups(ordered, prunedSince: startedAt)
-        let resolvedGroups = orderedGroupsWithLaunching(
+        let unfiltered = orderedGroupsWithLaunching(
             base: cleaned,
             on: currentScreen,
             displayID: displayID,
             commitAlwaysOnOrder: true
         )
+        lastOrderedGroupsByDisplay[displayID] = unfiltered
+        let unlaunched = DockAppsProvider.launchables(excluding: effectiveRunningSet(base: running))
+        let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
+        let resolvedGroups = partitioned.groups
+        let resolvedLaunchables = partitioned.launchables
 
         // a) 首屏还没上屏 ⇒ 直接按本轮枚举落名单（这是唯一允许「整块换」的时刻）✓
         guard hasRevealedInSession else {
             groups = resolvedGroups
-            launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet(base: running))
+            launchables = resolvedLaunchables
             layoutAndShowStrip(on: currentScreen)
             performPeekHandoffIfNeeded(on: currentScreen)
             pollHover()
@@ -1644,7 +1774,7 @@ final class DockController: ObservableObject {
         // b) 已上屏但当前是空名单（兜底吐了个空）⇒ 整块补上，同样不许空屏
         guard !groups.isEmpty || resolvedGroups.isEmpty else {
             groups = resolvedGroups
-            launchables = DockAppsProvider.launchables(excluding: effectiveRunningSet(base: running))
+            launchables = resolvedLaunchables
             layoutAndShowStrip(on: currentScreen)
             performPeekHandoffIfNeeded(on: currentScreen)
             pollHover()
@@ -1696,14 +1826,14 @@ final class DockController: ObservableObject {
             addedAny = true
         }
 
-        guard !removedPIDs.isEmpty || addedAny || upgradedPlaceholder || windowsChanged else { return }
+        let launchablesChanged = resolvedLaunchables.map(\.id) != launchables.map(\.id)
+        guard !removedPIDs.isEmpty || addedAny || upgradedPlaceholder || windowsChanged || launchablesChanged else { return }
 
         let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
         let hoveredBundleNow: String? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil }
-        let newLaunchables = DockAppsProvider.launchables(excluding: effectiveRunningSet(base: running))
 
         if !removedPIDs.isEmpty || addedAny {
-            transitionVisibleStripGroups(to: updated, launchables: newLaunchables)
+            transitionVisibleStripGroups(to: updated, launchables: resolvedLaunchables)
             reconcileActiveHandoffIfNeeded(on: currentScreen)
             reconcileHoverAfterGroupsChange(
                 previousHoveredPID: hoveredPIDNow,
@@ -1712,7 +1842,7 @@ final class DockController: ObservableObject {
             )
         } else if upgradedPlaceholder {
             groups = updated
-            launchables = newLaunchables
+            launchables = resolvedLaunchables
             syncRunningSlotsImmediately()
             reconcileActiveHandoffIfNeeded(on: currentScreen)
             reconcileHoverAfterGroupsChange(
@@ -1723,10 +1853,12 @@ final class DockController: ObservableObject {
         } else {
             let oldHasToggle = showsTailToggleButton
             groups = updated
-            launchables = newLaunchables
+            launchables = resolvedLaunchables
             // PID 集合没变、只有窗口数变了 ⇒ 只换槽里的 group，**不碰窗框**（一个像素都不挪）✓
-            refreshRunningSlotGroups()
-            if oldHasToggle != showsTailToggleButton {
+            if windowsChanged {
+                refreshRunningSlotGroups()
+            }
+            if oldHasToggle != showsTailToggleButton || (showingLaunchSegment && launchablesChanged) {
                 layoutAndShowStrip(on: currentScreen)
                 reconcileActiveHandoffIfNeeded(on: currentScreen)
             }
@@ -1882,15 +2014,27 @@ final class DockController: ObservableObject {
     /// 病例（2026-11-27）：老三段只调了 `prunePIDFromCache`（剪后台缓存），
     /// 屏幕上正在显示的 `groups` 一个字没动 ⇒ 已退出的 App 直到下一次真实枚举才消失 ✗
     private func prunePIDFromVisibleAutoHideGroups(_ pid: pid_t) {
-        guard !isAlwaysOnActive, isVisible, !isExitingStrip,
-              groups.contains(where: { $0.pid == pid }) else { return }
+        guard !isAlwaysOnActive, isVisible, !isExitingStrip else { return }
+        let inGroups = groups.contains(where: { $0.pid == pid })
+        let inLaunchables = launchables.contains(where: { $0.runningPID == pid })
+        guard inGroups || inLaunchables else { return }
+
+        let oldHasToggle = showsTailToggleButton
+        let newLaunchables = launchables.filter { $0.runningPID != pid }
+        if !inGroups {
+            launchables = newLaunchables
+            if (showingLaunchSegment || oldHasToggle != showsTailToggleButton),
+               let screen = activeScreen ?? activeDisplayID.flatMap(Self.screen(for:)) {
+                layoutAndShowStrip(on: screen)
+            }
+            return
+        }
 
         // hover 身份按 **PID** 记：删项后下标会错位，按下标重映射必然点错 App ✗
         let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
         let hoveredBundleNow: String? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil }
         var remaining = groups
         remaining.removeAll { $0.pid == pid }
-        let newLaunchables = DockAppsProvider.launchables(excluding: effectiveRunningSet())
         transitionVisibleStripGroups(to: remaining, launchables: newLaunchables)
         reconcileHoverAfterGroupsChange(
             previousHoveredPID: hoveredPIDNow,
@@ -1906,6 +2050,9 @@ final class DockController: ObservableObject {
         recentlyPrunedPIDs = recentlyPrunedPIDs.filter { now - $0.value <= 2.0 }
         for displayID in freshGroupsByDisplay.keys {
             freshGroupsByDisplay[displayID]?.groups.removeAll { $0.pid == pid }
+        }
+        for displayID in lastOrderedGroupsByDisplay.keys {
+            lastOrderedGroupsByDisplay[displayID]?.removeAll { $0.pid == pid }
         }
     }
 
@@ -1977,11 +2124,13 @@ final class DockController: ObservableObject {
                 for (displayID, originalScreen, raw) in rawByDisplay {
                     let currentScreen = Self.screen(for: displayID) ?? originalScreen
                     let ordered = WindowEnumerator.orderByMRU(raw, on: currentScreen)
+                    let alive = self.filterAliveGroups(ordered)
                     self.freshGroupsByDisplay[displayID] = CachedGroups(
-                        groups: self.filterAliveGroups(ordered),
+                        groups: alive,
                         updatedAt: updatedAt,
                         isFresh: true
                     )
+                    self.lastOrderedGroupsByDisplay[displayID] = alive
                 }
             }
         }
@@ -2106,6 +2255,7 @@ final class DockController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.freshGroupsByDisplay.removeAll()
+                self.lastOrderedGroupsByDisplay.removeAll()
                 self.lastPrewarmStartedAt.removeAll()
                 self.prewarmInFlightDisplays.removeAll()
                 self.prewarmEpochByDisplay.removeAll()
@@ -2154,7 +2304,14 @@ final class DockController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let oldHasToggle = self.showsTailToggleButton
-                self.launchables = DockAppsProvider.launchables(excluding: self.effectiveRunningSet())
+                let unlaunched = DockAppsProvider.launchables(excluding: self.effectiveRunningSet())
+                if let displayID = self.activeDisplayID ?? self.alwaysOnDisplayID,
+                   let screen = self.activeScreen ?? Self.screen(for: displayID) {
+                    let unfiltered = self.currentUnfilteredGroups(for: displayID, on: screen)
+                    self.launchables = self.applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched).launchables
+                } else {
+                    self.launchables = unlaunched
+                }
                 guard self.isVisible,
                       self.segmentFlipAngle == 0,
                       self.segmentFlipMidWork == nil,
@@ -2167,6 +2324,17 @@ final class DockController: ObservableObject {
             }
         }
         observers.append(candidatesToken)
+
+        let windowlessModeToken = NotificationCenter.default.addObserver(
+            forName: .glanceWindowlessModeDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.applyWindowlessModeChangeImmediately()
+            }
+        }
+        observers.append(windowlessModeToken)
 
         let ringBlacklistToken = NotificationCenter.default.addObserver(
             forName: DockAppsProvider.ringBlacklistDidChange,

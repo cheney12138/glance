@@ -208,6 +208,10 @@ enum Keys {
     static let ringAutoQuitZombies = "ring.autoQuitZombies"
     /// `ring.autoQuitZombieBundles`:可选追加的 0 窗自动退出 bundleID 列表
     static let ringAutoQuitZombieBundles = "ring.autoQuitZombieBundles"
+    /// `ring.windowlessMode`:无窗应用展示方式（显示在主环 / 移至第二段 / 完全隐藏；键名源自 `GlanceCore.WindowlessDisplayPolicy.modeKey`）
+    static let ringWindowlessMode = WindowlessDisplayPolicy.modeKey
+    /// `dock.syncWindowlessMode`:开启非主环无窗模式时，替代程序坞是否同步隐藏无窗应用并归入 2×2 头部
+    static let dockSyncWindowlessMode = WindowlessDisplayPolicy.dockSyncKey
     /// `switch.autoReturnFocus`:前台应用关光/隐藏最后可见窗口后，自动将焦点归还给上一个有窗应用
     static let switchAutoReturnFocus = "switch.autoReturnFocus"
 
@@ -253,6 +257,33 @@ enum Keys {
     static let dockAttentionEnabled = "dock.attentionEnabled"
     /// `dock.nativeSnapshot` —— 接管前备份的原生 `com.apple.dock` 偏好快照（JSON，不暴露在设置页）
     static let dockSavedSnapshot = "dock.nativeSnapshot"
+
+    // MARK: stage —— 上滑自由排窗工作台（Stage 1）
+
+    /// `stage.takeoverMissionControlSwipe` —— 接管系统调度中心上滑手势
+    static let stageTakeoverMissionControlSwipe = StagePolicy.takeoverKey
+    /// `stage.takeoverAppExposeSwipe` —— 接管系统应用 Exposé 下滑手势
+    static let stageTakeoverAppExposeSwipe = StagePolicy.takeoverAppExposeKey
+    /// `stage.swipeFingers` —— 上滑唤起自由排窗的指型偏好（auto / three / four）
+    static let stageSwipeFingers = StagePolicy.swipeFingersKey
+    /// `stage.gapPreset` —— 窗口间距档位（pt）
+    static let stageGapPreset = StagePolicy.gapPresetKey
+    /// `stage.focusClearDefault` —— 应用排布时默认最小化未入格窗口
+    static let stageFocusClearDefault = StagePolicy.focusClearDefaultKey
+    /// `stage.toggleKeyCode` —— 自由排窗工作台开关热键键码
+    static let stageToggleKeyCode = StagePolicy.toggleKeyCodeKey
+    /// `stage.toggleModifier` —— 自由排窗工作台开关热键修饰键
+    static let stageToggleModifier = StagePolicy.toggleModifierKey
+    /// `stage.undoClearKeyCode` —— 撤销专注清场热键键码
+    static let stageUndoClearKeyCode = StagePolicy.undoClearKeyCodeKey
+    /// `stage.undoClearModifier` —— 撤销专注清场热键修饰键
+    static let stageUndoClearModifier = StagePolicy.undoClearModifierKey
+    /// `stage.quickApplyEnabled` —— 是否启用 ⌃⌥1…9 快捷套用排窗模板
+    static let stageQuickApplyEnabled = StagePolicy.quickApplyEnabledKey
+    /// `stage.outerEdgeTipSeen` —— 是否已看过画布外框增通栏的首次轻引导提示
+    static let stageOuterEdgeTipSeen = StagePolicy.outerEdgeTipSeenKey
+    /// `stage.nativeGestureSnapshot` —— 接管前备份的系统上滑手势偏好快照
+    static let stageSavedGestureSnapshot = StagePolicy.savedGestureSnapshotKey
 }
 
 /// **出厂默认值的唯一来源**(2026-09-22 立)。
@@ -295,6 +326,19 @@ extension Keys {
 
     static var autoReturnFocus: Bool {
         UserDefaults.standard.object(forKey: switchAutoReturnFocus) as? Bool ?? KeyDefaults.autoReturnFocus
+    }
+
+    static var windowlessDisplayMode: WindowlessDisplayMode {
+        WindowlessDisplayPolicy.mode()
+    }
+
+    static var dockSyncWindowlessModeValue: Bool {
+        WindowlessDisplayPolicy.dockSync()
+    }
+
+    /// 替代程序坞是否应对无窗应用应用当前非主环模式（仅当模式非 `.mainRing` 且开启「同步收纳」时生效）
+    static var dockShouldFilterWindowless: Bool {
+        windowlessDisplayMode != .mainRing && dockSyncWindowlessModeValue
     }
 
     static let defaultZombieViewerBundleIDs: Set<String> = [
@@ -396,6 +440,12 @@ extension Notification.Name {
     static let glancePanelDidSummon = Notification.Name("com.cheney12138.glance.panelDidSummon")
     /// 用户再次启动同路径 Glance 实例时，通过分布式通知唤起已运行实例的设置窗。
     static let glanceReopenSettings = Notification.Name("com.cheney12138.glance.reopenSettings")
+    /// 设置页修改「无窗应用展示方式」或「程序坞同步收纳」后发出，通知面板与程序坞即时刷新缓存与视图。
+    static let glanceWindowlessModeDidChange = Notification.Name("com.cheney12138.glance.windowlessModeDidChange")
+    /// 设置页修改「接管调度中心上滑手势」或指型偏好后发出，通知 App 层即时同步系统偏好与手势监听。
+    static let glanceStageGestureTakeoverDidChange = Notification.Name("glance.stageGestureTakeoverDidChange")
+    /// 设置页修改 Stage 热键或 ⌃⌥1…9 快捷套用开关后发出，通知触发层即时重注册 Carbon 热键。
+    static let glanceStageHotkeysDidChange = Notification.Name("glance.stageHotkeysDidChange")
 }
 
 /// 组内窗口的呈现方式(键名见 `Keys.panelWindowLayout`)
@@ -450,6 +500,10 @@ enum KeyDefaults {
     static let includeMinimized = false
     /// 关光全部窗口并切走后自动安静退出僵尸查看器（默认开：预览 / QuickTime / 文本编辑）
     static let autoQuitZombies = true
+    /// 无窗应用展示方式默认值（显示在主环，老用户升级零破坏）
+    static let windowlessDisplayMode = WindowlessDisplayPolicy.modeDefault.rawValue
+    /// 开启无窗应用非主环模式时，替代程序坞默认同步收纳进 2×2 头部
+    static let dockSyncWindowlessMode = WindowlessDisplayPolicy.dockSyncDefault
     /// 前台应用关闭/隐藏最后可见窗口后自动将焦点归还给上一个有窗应用（解决微信等 0 窗霸焦问题）
     static let autoReturnFocus = true
     /// 双击 ⌥ 把指针(和键盘焦点)送到另一块屏。**开**:多屏用户的高频痛点 ✓(双击误触概率低)
@@ -503,4 +557,18 @@ enum KeyDefaults {
     static let dockCenterTray = true
     /// 程序坞应用提醒微动效默认开启（替代原生无限弹跳）
     static let dockAttentionEnabled = true
+
+    // MARK: stage —— 上滑自由排窗工作台（Stage 1）
+
+    static let stageTakeoverMissionControlSwipe = StagePolicy.takeoverDefault
+    static let stageTakeoverAppExposeSwipe = StagePolicy.takeoverAppExposeDefault
+    static let stageSwipeFingers = StagePolicy.swipeFingersDefault
+    static let stageGapPreset = StagePolicy.gapPresetDefault
+    static let stageFocusClearDefault = StagePolicy.focusClearDefault
+    static let stageToggleKeyCode = StagePolicy.toggleKeyCodeDefault
+    static let stageToggleModifier = StagePolicy.toggleModifierDefault
+    static let stageUndoClearKeyCode = StagePolicy.undoClearKeyCodeDefault
+    static let stageUndoClearModifier = StagePolicy.undoClearModifierDefault
+    static let stageQuickApplyEnabled = StagePolicy.quickApplyEnabledDefault
+    static let stageOuterEdgeTipSeen = StagePolicy.outerEdgeTipSeenDefault
 }

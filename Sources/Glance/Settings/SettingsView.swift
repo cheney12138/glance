@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 /// 2. `Form` 换成**平铺信息表**:组 → 行(标题 + 说明 + 尾部控件),不再"每组一张卡片"套娃;
 /// 3. 开关自绘成 demo 的 34×20 小号(demo 的"光束点亮"意象 = 关闭玻璃灰 / 打开强调蓝)。
 ///
-/// 内容边界不变(Q8 冻结:通用 / 快捷键 / 关于,三节打住)。
+/// 内容结构：7 个按产品域正交的一级页（通用 / 切换器 / 程序坞 / 自由排窗 / 手势与触感 / 快捷键 / 关于）。
 /// 文案纪律(2026-09-15 用户口径:「描述太冗余,一点都不高级简洁;有的也不准确;不好解释的就别写。保持克制」):
 ///   1. **一行说不清就不写** —— 标题 + 控件已经说清的,不再复述(只有 RowValue 的行尤其不该有说明);
 ///   2. **不出现内部名词**:pid、重枚举、动态色、发丝、一行代码…… 用户不读这些;
@@ -58,13 +58,20 @@ struct SettingsView: View {
 
     enum Page: String, CaseIterable, Identifiable {
         case general = "通用"
+        case switcher = "切换器"
+        case dock = "程序坞"
+        case stage = "自由排窗"
+        case input = "手势与触感"
         case shortcut = "快捷键"
         case about = "关于"
         var id: String { rawValue }
-        /// demo 的三枚线性图标;SF Symbols 取语义最近的一对一
         var icon: String {
             switch self {
             case .general: return "gearshape"
+            case .switcher: return "macwindow"
+            case .dock: return "dock.rectangle"
+            case .stage: return "rectangle.3.group"
+            case .input: return "hand.point.up.left"
             case .shortcut: return "keyboard"
             case .about: return "info.circle"
             }
@@ -73,8 +80,12 @@ struct SettingsView: View {
         /// 方便点击,不用用户在每个目录里找」)。顺序即页内顺序;锚点 id = "\(rawValue):\(组名)"。
         var groups: [String] {
             switch self {
-            case .general: return ["外观", "实时预览", "应用与面板", "程序坞", "手势操控", "触感", "未启动环", "动效"]
-            case .shortcut: return ["触发", "导航", "窗口操作"]
+            case .general: return ["基础", "外观", "动效"]
+            case .switcher: return ["窗口与行为", "实时预览", "未启动环"]
+            case .dock: return ["外观与布局", "交互与提示"]
+            case .stage: return ["手势呼出", "排布与快捷"]
+            case .input: return ["触控手势", "触感反馈"]
+            case .shortcut: return ["触发", "自由排窗台", "导航", "窗口操作"]
             case .about: return ["权限", "诊断", "帮助"]
             }
         }
@@ -104,11 +115,15 @@ struct SettingsView: View {
     /// 滚动回写高亮时的门卫：记录被 spy 写入的目标值，在异步 `onChange` 到达时精准消费，不反过来触发 `proxy.scrollTo`
     private final class SpyNavBox { var suppressedSelection: String? }
     @State private var spyNavBox = SpyNavBox()
+    /// 跨页直跳目标锚点（如「自由排窗」页的「前往快捷键」按钮）：切页瞬间优先消费，避免被回顶逻辑覆盖
+    @State private var pendingJumpAnchor: String?
     /// 打开的未启动环名单编辑器(nil = 关着)。白/黑共用一个编辑器视图
     @State private var launchEditor: LaunchListEditor.Kind?
     @AppStorage(Keys.panelPinOnRelease) private var pinPanel = KeyDefaults.pinOnRelease
     @AppStorage(Keys.appShowInMenuBar) private var showInMenuBar = KeyDefaults.showInMenuBar
     @AppStorage(Keys.switchIncludeMinimized) private var includeMinimized = KeyDefaults.includeMinimized
+    @AppStorage(Keys.ringWindowlessMode) private var windowlessMode = KeyDefaults.windowlessDisplayMode
+    @AppStorage(Keys.dockSyncWindowlessMode) private var dockSyncWindowless = KeyDefaults.dockSyncWindowlessMode
     @AppStorage(Keys.ringAutoQuitZombies) private var autoQuitZombies = KeyDefaults.autoQuitZombies
     @AppStorage(Keys.switchAutoReturnFocus) private var autoReturnFocus = KeyDefaults.autoReturnFocus
     /// 默认 true = 本 App 自己放行完整动效(macOS 没有 per-app 的 reduce-motion 豁免 API)
@@ -167,6 +182,38 @@ struct SettingsView: View {
     @AppStorage(Keys.dockPreviewScale) private var dockPreviewScale: Double = KeyDefaults.dockPreviewScale
     @AppStorage(Keys.dockCenterTray) private var dockCenterTray = KeyDefaults.dockCenterTray
     @AppStorage(Keys.dockAttentionEnabled) private var dockAttentionEnabled = KeyDefaults.dockAttentionEnabled
+    @AppStorage(Keys.stageTakeoverMissionControlSwipe) private var stageTakeoverMissionControlSwipe = KeyDefaults.stageTakeoverMissionControlSwipe
+    @State private var stageTakeoverAppExposeSwipe: Bool = StagePolicy.isAppExposeTakeoverEnabled()
+    @AppStorage(Keys.stageSwipeFingers) private var stageSwipeFingers = KeyDefaults.stageSwipeFingers
+    @AppStorage(Keys.stageGapPreset) private var stageGapPreset = KeyDefaults.stageGapPreset
+    @AppStorage(Keys.stageQuickApplyEnabled) private var stageQuickApplyEnabled = KeyDefaults.stageQuickApplyEnabled
+    @State private var isThreeFingerDragEnabled = Self.readTrackpadThreeFingerDragEnabled()
+
+    private var currentWindowlessMode: WindowlessDisplayMode {
+        WindowlessDisplayMode(rawValue: windowlessMode) ?? .mainRing
+    }
+
+    private var windowlessModeDescription: String {
+        switch currentWindowlessMode {
+        case .mainRing:
+            return "正在运行但无可见窗口的应用显示在主环尾部。"
+        case .secondSegment:
+            return "主环仅保留有窗应用；无窗应用置顶收纳至第二段（按 ↓、四指轻点或 Tab 走到底找回）。"
+        case .hidden:
+            return "切换环中隐藏无窗应用，可通过程序坞或聚焦搜索唤回。"
+        }
+    }
+
+    private var dockSyncDescription: String {
+        switch currentWindowlessMode {
+        case .secondSegment:
+            return "程序坞主条带同步隐藏无窗应用，并归入尾部 2×2 入口头部；关闭则仅隐藏切换环。"
+        case .hidden:
+            return "程序坞主条带同步隐藏无窗应用；关闭则保留在程序坞中便于随时点回。"
+        case .mainRing:
+            return ""
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -205,9 +252,13 @@ struct SettingsView: View {
             systemReduced = MotionPolicy.systemReduced
             liveTier = Double(LivePreviewPool.tierFps)
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind
+            isThreeFingerDragEnabled = Self.readTrackpadThreeFingerDragEnabled()
+            stageTakeoverAppExposeSwipe = StagePolicy.isAppExposeTakeoverEnabled()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind
+            isThreeFingerDragEnabled = Self.readTrackpadThreeFingerDragEnabled()
+            stageTakeoverAppExposeSwipe = StagePolicy.isAppExposeTakeoverEnabled()
         }
         .onReceive(NotificationCenter.default.publisher(for: TrackpadProfileStore.activeKindDidChangeNotification)) { _ in
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind
@@ -241,6 +292,10 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: SettingsMetrics.groupGap) {
                         switch page {
                         case .general: generalPane
+                        case .switcher: switcherPane
+                        case .dock: dockPane
+                        case .stage: stagePane
+                        case .input: inputPane
                         case .shortcut: ShortcutPane()
                         case .about: aboutPane
                         }
@@ -305,14 +360,16 @@ struct SettingsView: View {
                         pageContentOffsetY = 0
                     }
                 }
-                let top = newPage.topAnchor
-                let initialHighlight = newPage == .about ? top : newPage.anchor(newPage.groups[0])
+                let targetAnchor = pendingJumpAnchor
+                pendingJumpAnchor = nil
+                let scrollTarget = targetAnchor ?? newPage.topAnchor
+                let initialHighlight = targetAnchor ?? (newPage == .about ? newPage.topAnchor : newPage.anchor(newPage.groups[0]))
                 spyNavBox.suppressedSelection = initialHighlight
                 navSelection = initialHighlight
                 func pushScroll() {
                     suppressNavSpyUntil = CFAbsoluteTimeGetCurrent() + 0.4
                     withAnimation(MotionPolicy.animation(SettingsMotion.puck)) {
-                        proxy.scrollTo(top, anchor: .top)
+                        proxy.scrollTo(scrollTarget, anchor: .top)
                     }
                 }
                 DispatchQueue.main.async(execute: pushScroll)                       // 新页提交之后
@@ -385,6 +442,17 @@ struct SettingsView: View {
 
     private var generalPane: some View {
         Group {
+            SettingsGroup(label: "基础", icon: "slider.horizontal.3", anchor: Page.general.anchor("基础")) {
+                SettingsRow(title: "登录时启动", desc: "关闭后需手动启动。") {
+                    BeamSwitch(isOn: $store.launchAtLogin)
+                }
+                SettingsRow(title: "显示在菜单栏",
+                            desc: "隐藏后可从聚焦搜索或「应用程序」再次打开 Glance，或在面板唤起时按 ? 进入设置。",
+                            hairline: false) {
+                    BeamSwitch(isOn: $showInMenuBar)
+                }
+            }
+
             SettingsGroup(label: "外观", icon: "paintbrush.pointed", anchor: Page.general.anchor("外观")) {
                 SettingsRow(title: "颜色外观", desc: "面板与设置窗口同步生效。") {
                     BeamSegmented(options: [
@@ -420,10 +488,75 @@ struct SettingsView: View {
             }
             .onChange(of: appearance) { _, _ in AppearancePreference.apply() }
 
+            SettingsGroup(label: "动效", icon: "sparkles", anchor: Page.general.anchor("动效")) {
+                SettingsRow(title: "系统减弱动态效果") {
+                    RowValue(systemReduced ? "已开启" : "未开启")
+                        .contentTransition(.opacity)
+                        .animation(MotionPolicy.animation(SettingsMotion.status), value: systemReduced)
+                }
+                SettingsRow(title: "强制完整动效", desc: "关闭后遵循系统设置。") {
+                    BeamSwitch(isOn: $alwaysAnimate)
+                }
+                SettingsRow(title: "唤起渐入", desc: "面板出现时从淡到实。", hairline: false) {
+                    BeamSwitch(isOn: $summonPop)
+                }
+            }
+        }
+    }
+
+    // MARK: - 切换器
+
+    private var switcherPane: some View {
+        Group {
+            SettingsGroup(label: "窗口与行为", icon: "macwindow", anchor: Page.switcher.anchor("窗口与行为")) {
+                SettingsRow(title: "黑名单",
+                            desc: "在运行的 App 只要在这里,即使有窗也不进切换器。") {
+                    listCountButton(.ringBlacklist)
+                }
+                SettingsRow(title: "显示最小化窗口",
+                            desc: "在本屏切换列表尾部保留已最小化窗口（灰显），选中后单窗还原。") {
+                    BeamSwitch(isOn: $includeMinimized)
+                }
+                SettingsRow(title: "无窗应用",
+                            desc: windowlessModeDescription,
+                            hairline: currentWindowlessMode == .mainRing) {
+                    BeamSegmented(
+                        options: WindowlessDisplayMode.allCases.map { .init(id: $0.rawValue, label: $0.label) },
+                        value: $windowlessMode
+                    )
+                }
+                if currentWindowlessMode != .mainRing {
+                    SettingsSubRow(title: "替代程序坞同步收纳",
+                                   desc: dockSyncDescription) {
+                        BeamSwitch(isOn: $dockSyncWindowless)
+                    }
+                }
+                SettingsRow(title: "自动退出无窗僵尸应用",
+                            desc: "如「预览」「QuickTime」「文本编辑」关光所有窗口并切走后，自动安静退出。") {
+                    BeamSwitch(isOn: $autoQuitZombies)
+                }
+                SettingsRow(title: "关闭最后窗口后自动归还焦点",
+                            desc: "如微信等应用关光可见窗口后，自动把焦点交回上一个应用。") {
+                    BeamSwitch(isOn: $autoReturnFocus)
+                }
+                SettingsRow(title: "保持面板打开",
+                            desc: "关闭后松开按键即确认,面板随之关闭。",
+                            hairline: false) {
+                    BeamSwitch(isOn: $pinPanel)
+                }
+            }
+            .animation(MotionPolicy.animation(SettingsMotion.status), value: currentWindowlessMode)
+            .onChange(of: windowlessMode) { _, _ in
+                NotificationCenter.default.post(name: .glanceWindowlessModeDidChange, object: nil)
+            }
+            .onChange(of: dockSyncWindowless) { _, _ in
+                NotificationCenter.default.post(name: .glanceWindowlessModeDidChange, object: nil)
+            }
+
             // ★ 2026-09-22 用户实报「你刚才加的帧率控制,为什么会在外观这一级」✗
-            //   —— 实时预览是**行为/性能**档位,不是外观 ⇒ 从"外观"搬出来独立成组 ✓
+            //   —— 实时预览是**行为/性能**档位,不是外观 ⇒ 独立成组 ✓
             //   键名不换(`live.previewTier`,String 型现存值 "0"/"10" 原样继承 ✓)
-            SettingsGroup(label: "实时预览", icon: "rectangle.stack", anchor: Page.general.anchor("实时预览")) {
+            SettingsGroup(label: "实时预览", icon: "rectangle.stack", anchor: Page.switcher.anchor("实时预览")) {
                 // ★ 2026-09-22 用户要求:「现在 live 是开着的吗, 做成设置, 给几个档位,
                 //   用bar控制, 0 代表关闭, 最大 30fps」。
                 //   键名不换(`live.previewTier`,String 型现存值 "0"/"10" 原样继承 ✓)
@@ -437,7 +570,8 @@ struct SettingsView: View {
                 }
                 TrayLayoutToy(useChipRail: useChipRail, fps: Int(liveTier))
                 SettingsRow(title: "实时预览",
-                            desc: "面板里显示窗口的实时画面。0 = 关闭,改完下一次路过即生效。") {
+                            desc: "面板里显示窗口的实时画面。0 = 关闭,改完下一次路过即生效。",
+                            hairline: false) {
                     HStack(spacing: 8) {
                         // 范围与步长都从**梯子**推出来(不在两处各写一遍 0…30 step 5 ✗)
                         Slider(value: tierBinding,
@@ -457,40 +591,37 @@ struct SettingsView: View {
                 }
             }
 
-            // 原"启动与行为":去掉两条属于"未启动环"的行之后,这组只剩"应用/面板的生命周期" ✓
-            // ⇒ 改名为「应用与面板」(名字里不再兜着别的东西)
-            SettingsGroup(label: "应用与面板", icon: "macwindow", anchor: Page.general.anchor("应用与面板")) {
-                SettingsRow(title: "登录时启动", desc: "关闭后需手动启动。") {
-                    BeamSwitch(isOn: $store.launchAtLogin)
+            // 原"未启动环名单"只装白/黑名单 ⇒ 而"哪些 App 会进环""Tab 能不能跨段"被拆在别的组 ✗
+            // ⇒ 合成一组「未启动环」:**关于这个环的一切都在这儿** ✓
+            SettingsGroup(label: "未启动环", icon: "app.dashed", anchor: Page.switcher.anchor("未启动环")) {
+                // ⚠️ 2026-10-19 撤掉「展示 Dock 常驻应用」这一行(用户:「这是个废配置了,删掉吧,也不起作用」):
+                //   键 `panel.showLaunchables` 全仓**没有任何读取点** —— 只有这一行自己在绑 ⇒ 拨了也不影响行为 ✗
+                //   (留着比删掉更坏:用户会以为自己关掉了未启动区,实际什么都没变 ✓)
+                SettingsRow(title: "Tab 走到底进入未启动区",
+                            // 2026-09-22 补：原小字只写了“怎么进”，没写“怎么回” ⇒ 用户关掉开关后以为
+                            // “未启动段进不去 / 出不来”（实为 Tab 不再跨段，进出口改由 ↓/↑ 承担）。
+                            // 面向用户的文案纪律：**一个开关把哪条路改掉了，就要把新的进出口写出来**。
+                            desc: "关闭后改用 ↓ 进入未启动区、↑ 返回（四指轻点可直接进入）。") {
+                    BeamSwitch(isOn: $tabEntersLaunchSection)
                 }
-                SettingsRow(title: "显示在菜单栏",
-                            desc: "隐藏后可从聚焦搜索或「应用程序」再次打开 Glance，或在面板唤起时按 ? 进入设置。") {
-                    BeamSwitch(isOn: $showInMenuBar)
+                SettingsRow(title: "白名单",
+                            desc: "不在 Dock 常驻的 App 也会进未启动环。") {
+                    listCountButton(.whitelist)
                 }
                 SettingsRow(title: "黑名单",
-                            desc: "在运行的 App 只要在这里,即使有窗也不进切换器。") {
-                    listCountButton(.ringBlacklist)
-                }
-                SettingsRow(title: "显示最小化窗口",
-                            desc: "在本屏切换列表尾部保留已最小化窗口（灰显），选中后单窗还原。") {
-                    BeamSwitch(isOn: $includeMinimized)
-                }
-                SettingsRow(title: "自动退出无窗僵尸应用",
-                            desc: "如「预览」「QuickTime」「文本编辑」关光所有窗口并切走后，自动安静退出。") {
-                    BeamSwitch(isOn: $autoQuitZombies)
-                }
-                SettingsRow(title: "关闭最后窗口后自动归还焦点",
-                            desc: "如微信等应用关光可见窗口后，自动把焦点交回上一个应用。") {
-                    BeamSwitch(isOn: $autoReturnFocus)
-                }
-                SettingsRow(title: "保持面板打开",
-                            desc: "关闭后松开按键即确认,面板随之关闭。",
+                            desc: "即使 Dock 常驻也不进未启动环。",
                             hairline: false) {
-                    BeamSwitch(isOn: $pinPanel)
+                    listCountButton(.blacklist)
                 }
             }
+        }
+    }
 
-            SettingsGroup(label: "程序坞", icon: "dock.rectangle", anchor: Page.general.anchor("程序坞")) {
+    // MARK: - 程序坞
+
+    private var dockPane: some View {
+        Group {
+            SettingsGroup(label: "外观与布局", icon: "dock.rectangle", anchor: Page.dock.anchor("外观与布局")) {
                 SettingsRow(title: "替代系统程序坞",
                             desc: "隐藏系统程序坞，鼠标贴边时在当前屏唤起 Glance 面板。按 ⌥⌘D 可临时呼出系统程序坞。") {
                     BeamSwitch(isOn: $dockEnabled)
@@ -525,7 +656,9 @@ struct SettingsView: View {
                             .animation(MotionPolicy.animation(SettingsMotion.status), value: Int(dockIconSize))
                     }
                 }
-                SettingsRow(title: "预览窗口尺寸", desc: "独立调整悬停预览卡片与实时画面大小。") {
+                SettingsRow(title: "预览窗口尺寸",
+                            desc: "独立调整悬停预览卡片与实时画面大小。",
+                            hairline: false) {
                     HStack(spacing: 8) {
                         Slider(value: dockPreviewScaleBinding, in: 80...150)
                             .controlSize(.small)
@@ -540,6 +673,14 @@ struct SettingsView: View {
                             .animation(MotionPolicy.animation(SettingsMotion.status), value: Int(dockPreviewScale))
                     }
                 }
+            }
+            .onChange(of: dockEnabled) { _, _ in onDockConfigChanged?() }
+            .onChange(of: dockPosition) { _, _ in onDockConfigChanged?() }
+            .onChange(of: dockDisplayMode) { _, _ in onDockConfigChanged?() }
+            .onChange(of: dockIconSize) { _, _ in onDockConfigChanged?() }
+            .onChange(of: dockPreviewScale) { _, _ in onDockConfigChanged?() }
+
+            SettingsGroup(label: "交互与提示", icon: "cursorarrow.click", anchor: Page.dock.anchor("交互与提示")) {
                 // 常驻模式下这个值仍在用（托盘/预览的浮出、以及全屏避让后的召回），
                 // 只是量级上不再主导观感 ⇒ 降透明度提示“次要”，**不禁用**（用户随时可以改）
                 SettingsRow(title: "贴边触发延迟", desc: "自动隐藏或全屏避让时生效。") {
@@ -578,21 +719,104 @@ struct SettingsView: View {
                     }
                 }
             }
-            .onChange(of: dockEnabled) { _, _ in onDockConfigChanged?() }
-            .onChange(of: dockPosition) { _, _ in onDockConfigChanged?() }
-            .onChange(of: dockDisplayMode) { _, _ in onDockConfigChanged?() }
-            .onChange(of: dockIconSize) { _, _ in onDockConfigChanged?() }
-            .onChange(of: dockPreviewScale) { _, _ in onDockConfigChanged?() }
+            .onChange(of: dockDwellMs) { _, _ in onDockConfigChanged?() }
             .onChange(of: dockCenterTray) { _, _ in onDockConfigChanged?() }
             .onChange(of: dockAttentionEnabled) { _, _ in onDockConfigChanged?() }
-            .onChange(of: dockDwellMs) { _, _ in onDockConfigChanged?() }
+        }
+    }
 
+    // MARK: - 自由排窗
+
+    private var stagePane: some View {
+        Group {
+            SettingsGroup(label: "手势呼出", icon: "hand.draw", anchor: Page.stage.anchor("手势呼出")) {
+                SettingsRow(title: "接管调度中心上滑手势",
+                            desc: "用触控板上滑呼出当前语境屏的自由排窗工作台（副屏不动、绝不弹出原生程序坞）；退出自动恢复系统手势，原生调度中心永久保留 ⌥F3。") {
+                    BeamSwitch(isOn: $stageTakeoverMissionControlSwipe)
+                }
+                SettingsRow(title: "接管应用 Exposé 下滑手势",
+                            desc: "用触控板下滑呼出当前应用的增强聚焦窗格（一键并排、⌘W 关窗、⌘⇧M 移屏），工作台打开时下滑则直接收起不误触原生聚焦。",
+                            hairline: false) {
+                    BeamSwitch(isOn: stageTakeoverAppExposeBinding)
+                }
+                if stageTakeoverMissionControlSwipe || stageTakeoverAppExposeSwipe {
+                    if isThreeFingerDragEnabled {
+                        SettingsSubRow(title: "已自动适配为四指手势",
+                                       desc: "检测到系统开启了三指拖移，自动锁定四指上下滑，绝不干扰拖窗与选字。",
+                                       hairline: false) {
+                            Text("四指上下滑")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(SettingsTheme.ink2)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(SettingsTheme.keyBg))
+                        }
+                    } else {
+                        SettingsSubRow(title: "手势指型",
+                                       desc: "选择用三指或四指上下滑呼出工作台或应用聚焦。",
+                                       hairline: false) {
+                            BeamSegmented(
+                                options: [
+                                    .init(id: StageSwipeFingers.auto.rawValue, label: "自动(3指)"),
+                                    .init(id: StageSwipeFingers.three.rawValue, label: "三指"),
+                                    .init(id: StageSwipeFingers.four.rawValue, label: "四指"),
+                                ],
+                                value: $stageSwipeFingers
+                            )
+                        }
+                    }
+                }
+            }
+            .onChange(of: stageTakeoverMissionControlSwipe) { _, newValue in
+                isThreeFingerDragEnabled = Self.readTrackpadThreeFingerDragEnabled()
+                if UserDefaults.standard.object(forKey: Keys.stageTakeoverAppExposeSwipe) == nil {
+                    stageTakeoverAppExposeSwipe = newValue
+                }
+                NotificationCenter.default.post(name: .glanceStageGestureTakeoverDidChange, object: nil)
+            }
+            .onChange(of: stageSwipeFingers) { _, _ in
+                NotificationCenter.default.post(name: .glanceStageGestureTakeoverDidChange, object: nil)
+            }
+
+            SettingsGroup(label: "排布与快捷", icon: "rectangle.3.group", anchor: Page.stage.anchor("排布与快捷")) {
+                SettingsRow(title: "排布窗口缝隙",
+                            desc: "应用工作台布局到桌面时，相邻窗口之间的留白间距。") {
+                    BeamSegmented(
+                        options: StageGapPreset.allCases.map { .init(id: String($0.rawValue), label: $0.label) },
+                        value: stageGapPresetBinding
+                    )
+                }
+                SettingsRow(title: "⌃⌥ 1…9 快捷套用版式",
+                            desc: "不打开工作台，直接按 ⌃⌥ + 数字键按当前屏 MRU 一键套用已保存版式。") {
+                    BeamSwitch(isOn: $stageQuickApplyEnabled)
+                }
+                SettingsRow(title: "相关快捷键",
+                            desc: "呼出工作台、撤销「收起其他窗口」等快捷键可在「快捷键」页统一录制。",
+                            hairline: false) {
+                    capsuleActionButton("前往快捷键") {
+                        pendingJumpAnchor = Page.shortcut.anchor("自由排窗台")
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) { page = .shortcut }
+                    }
+                }
+            }
+            .onChange(of: stageQuickApplyEnabled) { _, _ in
+                NotificationCenter.default.post(name: .glanceStageHotkeysDidChange, object: nil)
+            }
+        }
+    }
+
+    // MARK: - 手势与触感
+
+    private var inputPane: some View {
+        Group {
             // **手势操控**(2026-09-19,用户:「这次也做成开关吧」):两枚真开关直读既有
             // defaults 键 —— 此前这两个功能只能 `defaults write` 开,没有 UI(病例:另一台
             // 机器装完 0.3.2 三指四指"根本唤不起来",真凶是 UserDefaults 每机独立、新机
             // 全默认关)。键名不换:已装机用户的现网值原样继承;UserDefaults 直读 = 改了
             // 立即生效,不重启(手势层每次事件都现读)
-            SettingsGroup(label: "手势操控", icon: "hand.point.up.left", anchor: Page.general.anchor("手势操控")) {
+            SettingsGroup(label: "触控手势", icon: "hand.point.up.left", anchor: Page.input.anchor("触控手势")) {
                 SettingsRow(title: "三指点按唤起面板",
                             desc: Self.threeFingerTapDesc) {
                     BeamSwitch(isOn: $threeFingerTapPanel)
@@ -622,7 +846,7 @@ struct SettingsView: View {
             //   交给视觉脉冲 —— 2026-09-20 用户自己裁定的 ✓);缺的是"触发点"与"设置里这一行" ✗
             //   两个面(环上的 App / 托盘里的窗口)共用**一个**开关:对人是同一件事
             //   ("指针挪到别的东西上了")⇒ 拆成两条只会让人多读一行 ✓(要拆随时说 ✓)
-            SettingsGroup(label: "触感", icon: "waveform", anchor: Page.general.anchor("触感")) {
+            SettingsGroup(label: "触感反馈", icon: "waveform", anchor: Page.input.anchor("触感反馈")) {
                 SettingsRow(title: "悬停触感",
                             desc: "指针移到切换器、程序坞的 App 或预览窗口上时，触控板触发震动。") {
                     BeamSwitch(isOn: $hapticEnabled)
@@ -678,46 +902,6 @@ struct SettingsView: View {
             .onChange(of: hapticStrengthExternal) { _, _ in
                 if hapticEnabled {
                     DispatchQueue.main.async { Haptics.fire(.hoverAppRow, deviceKind: .external, trace: "切换外接触感强度试震") }
-                }
-            }
-
-            // 原"未启动环名单"只装白/黑名单 ⇒ 而"哪些 App 会进环""Tab 能不能跨段"被拆在别的组 ✗
-            // ⇒ 合成一组「未启动环」:**关于这个环的一切都在这儿** ✓
-            
-            SettingsGroup(label: "未启动环", icon: "app.dashed", anchor: Page.general.anchor("未启动环")) {
-                // ⚠️ 2026-10-19 撤掉「展示 Dock 常驻应用」这一行(用户:「这是个废配置了,删掉吧,也不起作用」):
-                //   键 `panel.showLaunchables` 全仓**没有任何读取点** —— 只有这一行自己在绑 ⇒ 拨了也不影响行为 ✗
-                //   (留着比删掉更坏:用户会以为自己关掉了未启动区,实际什么都没变 ✓)
-                SettingsRow(title: "Tab 进入未启动区",
-                            // 2026-09-22 补：原小字只写了“怎么进”，没写“怎么回” ⇒ 用户关掉开关后以为
-                            // “未启动段进不去 / 出不来”（实为 Tab 不再跨段，进出口改由 ↓/↑ 承担）。
-                            // 面向用户的文案纪律：**一个开关把哪条路改掉了，就要把新的进出口写出来**。
-                            desc: "关闭后改用 ↓ 进入未启动区、↑ 返回（四指轻点可直接进入）。") {
-                    BeamSwitch(isOn: $tabEntersLaunchSection)
-                }
-                SettingsRow(title: "白名单",
-                            desc: "不在 Dock 常驻的 App 也会进未启动环。") {
-                    listCountButton(.whitelist)
-                }
-                SettingsRow(title: "黑名单",
-                            desc: "即使 Dock 常驻也不进未启动环。",
-                            hairline: false) {
-                    listCountButton(.blacklist)
-                }
-            }
-
-
-            SettingsGroup(label: "动效", icon: "sparkles", anchor: Page.general.anchor("动效")) {
-                SettingsRow(title: "系统减弱动态效果") {
-                    RowValue(systemReduced ? "已开启" : "未开启")
-                        .contentTransition(.opacity)
-                        .animation(MotionPolicy.animation(SettingsMotion.status), value: systemReduced)
-                }
-                SettingsRow(title: "强制完整动效", desc: "关闭后遵循系统设置。") {
-                    BeamSwitch(isOn: $alwaysAnimate)
-                }
-                SettingsRow(title: "唤起渐入", desc: "面板出现时从淡到实。", hairline: false) {
-                    BeamSwitch(isOn: $summonPop)
                 }
             }
         }
@@ -827,6 +1011,46 @@ struct SettingsView: View {
                 if let ms = Int(raw) { dockDwellMs = ms }
             }
         )
+    }
+
+    private var stageGapPresetBinding: Binding<String> {
+        Binding(
+            get: { String(stageGapPreset) },
+            set: { raw in
+                if let value = Int(raw) { stageGapPreset = value }
+            }
+        )
+    }
+
+    private var stageTakeoverAppExposeBinding: Binding<Bool> {
+        Binding(
+            get: { stageTakeoverAppExposeSwipe },
+            set: { val in
+                stageTakeoverAppExposeSwipe = val
+                UserDefaults.standard.set(val, forKey: Keys.stageTakeoverAppExposeSwipe)
+                isThreeFingerDragEnabled = Self.readTrackpadThreeFingerDragEnabled()
+                NotificationCenter.default.post(name: .glanceStageGestureTakeoverDidChange, object: nil)
+            }
+        )
+    }
+
+    /// 纯只读检测内建与蓝牙触控板是否开启了系统「三指拖移」，绝不引入输入接管层类型。
+    private static func readTrackpadThreeFingerDragEnabled() -> Bool {
+        let domains = [
+            "com.apple.AppleMultitouchTrackpad",
+            "com.apple.driver.AppleBluetoothMultitouch.trackpad",
+        ]
+        for domain in domains {
+            guard let raw = CFPreferencesCopyAppValue("TrackpadThreeFingerDrag" as CFString, domain as CFString) else {
+                continue
+            }
+            if let boolVal = raw as? Bool {
+                if boolVal { return true }
+            } else if let numVal = raw as? NSNumber {
+                if numVal.intValue == 1 { return true }
+            }
+        }
+        return false
     }
 
     /// 名单行尾部的操作入口:描边胶囊「N 个 ›」—— 之前的裸数字读不出"能点",
@@ -1241,6 +1465,12 @@ struct ShortcutPane: View {
     @State private var moveMonitor: Any?
     @State private var recordingMoveAll = false
     @State private var moveAllMonitor: Any?
+    @State private var stageToggleConfig = TriggerConfig.loadStageToggle()
+    @State private var stageUndoClearConfig = TriggerConfig.loadStageUndoClear()
+    @State private var recordingStageToggle = false
+    @State private var stageToggleMonitor: Any?
+    @State private var recordingStageUndoClear = false
+    @State private var stageUndoClearMonitor: Any?
     /// 唤起落点:true(默认,macOS 原生)= 直接切一次(上一个 App);false = 只定位到当前 App
     @AppStorage(Keys.switchAdvanceOnOpen) private var advanceOnOpen = KeyDefaults.advanceOnOpen
     /// 颜色外观:auto / light / dark(见 AppearancePreference)
@@ -1376,6 +1606,69 @@ struct ShortcutPane: View {
                     .help(recording ? "按 Esc 取消录制" : "点一下开始录制新的触发键")
                 }
             }
+            SettingsGroup(label: "自由排窗台", icon: "rectangle.3.group", anchor: SettingsView.Page.shortcut.anchor("自由排窗台")) {
+                SettingsRow(title: "打开 / 关闭工作台",
+                            desc: "在当前语境屏呼出或收起自由排窗工作台。点击右侧可重新录制。") {
+                    HStack(spacing: 8) {
+                        if stageToggleConfig != TriggerConfig.defaultStageToggle {
+                            Button("重置") {
+                                stopRecordingStageToggle()
+                                UserDefaults.standard.removeObject(forKey: Keys.stageToggleKeyCode)
+                                UserDefaults.standard.removeObject(forKey: Keys.stageToggleModifier)
+                                stageToggleConfig = TriggerConfig.loadStageToggle()
+                                NotificationCenter.default.post(name: .glanceStageHotkeysDidChange, object: nil)
+                            }
+                            .buttonStyle(.plain)
+                            .font(SettingsFont.rowDesc)
+                            .foregroundStyle(SettingsTheme.ink2)
+                            .focusEffectDisabled(!SettingsTheme.showsFocusRing)
+                            .help("恢复默认 \(chip(TriggerConfig.defaultStageToggle))")
+                        }
+                        Button {
+                            recordingStageToggle ? stopRecordingStageToggle() : startRecordingStageToggle()
+                        } label: {
+                            KeyChip(text: recordingStageToggle ? "按下新组合…" : chip(stageToggleConfig),
+                                    editable: true, highlighted: recordingStageToggle)
+                        }
+                        .buttonStyle(SettingsButtonStyle(cornerRadius: 6))
+                        .focusEffectDisabled(!SettingsTheme.showsFocusRing)
+                        .help(recordingStageToggle ? "按 Esc 取消录制" : "点一下开始录制新的快捷键")
+                    }
+                }
+                SettingsRow(title: "撤销「收起其他窗口」",
+                            desc: "一键还原排窗时自动最小化的其他窗口；无撤销记录时，还原当前屏最小化窗口。点击右侧可重新录制。") {
+                    HStack(spacing: 8) {
+                        if stageUndoClearConfig != TriggerConfig.defaultStageUndoClear {
+                            Button("重置") {
+                                stopRecordingStageUndoClear()
+                                UserDefaults.standard.removeObject(forKey: Keys.stageUndoClearKeyCode)
+                                UserDefaults.standard.removeObject(forKey: Keys.stageUndoClearModifier)
+                                stageUndoClearConfig = TriggerConfig.loadStageUndoClear()
+                                NotificationCenter.default.post(name: .glanceStageHotkeysDidChange, object: nil)
+                            }
+                            .buttonStyle(.plain)
+                            .font(SettingsFont.rowDesc)
+                            .foregroundStyle(SettingsTheme.ink2)
+                            .focusEffectDisabled(!SettingsTheme.showsFocusRing)
+                            .help("恢复默认 \(chip(TriggerConfig.defaultStageUndoClear))")
+                        }
+                        Button {
+                            recordingStageUndoClear ? stopRecordingStageUndoClear() : startRecordingStageUndoClear()
+                        } label: {
+                            KeyChip(text: recordingStageUndoClear ? "按下新组合…" : chip(stageUndoClearConfig),
+                                    editable: true, highlighted: recordingStageUndoClear)
+                        }
+                        .buttonStyle(SettingsButtonStyle(cornerRadius: 6))
+                        .focusEffectDisabled(!SettingsTheme.showsFocusRing)
+                        .help(recordingStageUndoClear ? "按 Esc 取消录制" : "点一下开始录制新的快捷键")
+                    }
+                }
+                SettingsRow(title: "原生调度中心（逃生口）",
+                            desc: "永不拦截，随时直达 macOS 原生多桌面管理。",
+                            hairline: false) {
+                    KeyCapCluster(spec: "⌥F3 / ⌃↑")
+                }
+            }
             SettingsGroup(label: "导航", icon: "arrow.left.arrow.right", anchor: SettingsView.Page.shortcut.anchor("导航")) {
                 SettingsRow(title: "数字键直达 App", key: "1 – 9",
                             desc: "按数字直接跳到环上第 N 个 App(启动环里选第 N 个未启动 App);⇧+数字选当前 App 的第 N 扇窗。") {
@@ -1406,7 +1699,7 @@ struct ShortcutPane: View {
                 }
             }
         }
-        .onDisappear { stopRecording(); stopRecordingMove(); stopRecordingMoveAll() }
+        .onDisappear { stopAllRecordings() }
     }
 
     /// 触发键胶囊文案:demo 的键位块是"修饰键 + 空格 + 键名",`TriggerConfig.display` 是紧贴写法
@@ -1513,10 +1806,52 @@ struct ShortcutPane: View {
         recordingMoveAll = false
     }
 
+    private func startRecordingStageToggle() {
+        stopAllRecordings()
+        recordingStageToggle = true
+        stageToggleMonitor = installMoveKeyRecorder(
+            keyCodeKey: Keys.stageToggleKeyCode,
+            modifierKey: Keys.stageToggleModifier,
+            onCommit: {
+                stageToggleConfig = TriggerConfig.loadStageToggle()
+                NotificationCenter.default.post(name: .glanceStageHotkeysDidChange, object: nil)
+            },
+            stop: stopRecordingStageToggle
+        )
+    }
+
+    private func stopRecordingStageToggle() {
+        if let stageToggleMonitor { NSEvent.removeMonitor(stageToggleMonitor) }
+        stageToggleMonitor = nil
+        recordingStageToggle = false
+    }
+
+    private func startRecordingStageUndoClear() {
+        stopAllRecordings()
+        recordingStageUndoClear = true
+        stageUndoClearMonitor = installMoveKeyRecorder(
+            keyCodeKey: Keys.stageUndoClearKeyCode,
+            modifierKey: Keys.stageUndoClearModifier,
+            onCommit: {
+                stageUndoClearConfig = TriggerConfig.loadStageUndoClear()
+                NotificationCenter.default.post(name: .glanceStageHotkeysDidChange, object: nil)
+            },
+            stop: stopRecordingStageUndoClear
+        )
+    }
+
+    private func stopRecordingStageUndoClear() {
+        if let stageUndoClearMonitor { NSEvent.removeMonitor(stageUndoClearMonitor) }
+        stageUndoClearMonitor = nil
+        recordingStageUndoClear = false
+    }
+
     private func stopAllRecordings() {
         stopRecording()
         stopRecordingMove()
         stopRecordingMoveAll()
+        stopRecordingStageToggle()
+        stopRecordingStageUndoClear()
     }
 
     /// 共享送窗快捷键录制监听（单窗送窗与整组送窗共用同一套修饰键规则与 Esc 取消语义）
@@ -1559,6 +1894,7 @@ struct ShortcutPane: View {
         if hasCmd && hasShift { return "commandShift" }
         if hasCmd && hasOpt { return "commandOption" }
         if hasCmd && hasCtrl { return "commandControl" }
+        if hasCtrl && hasOpt { return "controlOption" }
         if hasCtrl && hasShift { return "controlShift" }
         if hasOpt && hasShift { return "optionShift" }
         if hasOpt { return "option" }

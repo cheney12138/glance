@@ -64,7 +64,7 @@ extension PanelController {
 
     /// ↑:换回"已启动的 App 组"
     func leaveLaunchRing() {
-        guard entrySelected else { return }
+        guard entrySelected, !groups.isEmpty else { return }
         trace("[T91] 换环 → 已启动的 App 组(共 \(groups.count) 个)")
         setSegment(false, travel: .direct, launchIndex: nil)
     }

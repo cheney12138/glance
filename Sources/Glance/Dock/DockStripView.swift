@@ -147,24 +147,24 @@ struct DockStripView: View {
     @ViewBuilder
     private var launchItemsStrip: some View {
         if controller.launchables.isEmpty {
-            emptyStateLabel("无未启动应用")
+            emptyStateLabel("无后台或未启动")
         } else {
             let cells = ForEach(Array(controller.launchables.enumerated()), id: \.element.id) { index, app in
+                let showLeadingSeparator = index > 0
+                    && !app.isWindowlessRunning
+                    && controller.launchables[index - 1].isWindowlessRunning
                 DockLaunchIconCell(
                     app: app,
                     position: controller.position,
                     metrics: m,
-                    hovered: controller.hoveredLaunchIndex == index
-                )
-                .frame(
-                    width: isVertical ? m.icon : m.pitch,
-                    height: isVertical ? m.pitch : m.icon
+                    hovered: controller.hoveredLaunchIndex == index,
+                    showLeadingSeparator: showLeadingSeparator
                 )
                 .contentShape(Rectangle())
                 .onTapGesture {
                     controller.launchApp(app)
                 }
-                .help(app.name)
+                .help(app.isWindowlessRunning ? "\(app.name) · 后台无窗" : app.name)
             }
 
             axisStack(cells)
@@ -223,13 +223,19 @@ struct DockStripView: View {
     }
 
     private var launchPuck: some View {
-        let targetOffset: CGFloat? = if let idx = controller.hoveredLaunchIndex, !controller.launchables.isEmpty {
+        let hoveredIdx = controller.hoveredLaunchIndex
+        let targetOffset: CGFloat? = if let idx = hoveredIdx, !controller.launchables.isEmpty {
             CGFloat(idx) * m.pitch
         } else {
             nil
         }
+        let isHoveringWindowless: Bool = if let idx = hoveredIdx, controller.launchables.indices.contains(idx) {
+            controller.launchables[idx].isWindowlessRunning
+        } else {
+            false
+        }
         return DockPuck(
-            style: .launch,
+            style: isHoveringWindowless ? .running : .launch,
             position: controller.position,
             metrics: m,
             targetOffsetAlongAxis: targetOffset
@@ -241,7 +247,16 @@ struct DockStripView: View {
 
     @ViewBuilder
     private var tailToggleSection: some View {
-        let hint = controller.segmentFlipTarget ? "返回正在运行的应用" : "查看未启动的常用应用"
+        let windowlessCount = controller.launchables.filter(\.isWindowlessRunning).count
+        let hint: String = {
+            if controller.segmentFlipTarget {
+                return "返回正在运行的应用"
+            }
+            if windowlessCount > 0 {
+                return "查看后台无窗应用（\(windowlessCount)）与未启动的常用应用"
+            }
+            return "查看未启动的常用应用"
+        }()
 
         let divider = Rectangle()
             .fill(PanelColors.entrySeparator)
@@ -255,7 +270,8 @@ struct DockStripView: View {
                 size: m.toggleButtonSize,
                 showingLaunchSegment: controller.segmentFlipTarget,
                 hovered: controller.hoveredTailToggle,
-                previewApps: Array(controller.launchables.prefix(4))
+                previewApps: Array(controller.launchables.prefix(4)),
+                windowlessCount: windowlessCount
             )
         }
         .buttonStyle(.plain)
@@ -288,7 +304,7 @@ struct DockStripView: View {
            controller.launchables.indices.contains(idx) {
             let app = controller.launchables[idx]
             let centerAlongAxis = m.rowPadX + CGFloat(idx) * m.pitch + m.icon / 2
-            let pill = Text(app.name)
+            let pill = Text(app.isWindowlessRunning ? "\(app.name) · 后台无窗" : app.name)
                 .font(.system(size: max(11, 12 * m.scale), weight: .medium))
                 .foregroundStyle(PanelColors.thumbTitle)
                 .lineLimit(1)
@@ -581,21 +597,46 @@ private struct DockRunningIconCell: View {
     }
 }
 
-/// 未启动段图标格：与 Cmd+Tab 未启动环（`PanelView.launchRingCell`）保持 100% 同款视觉语义 ——
-/// 去掉旧 `GhostTile` 灰框底壳与缩水，与运行段 1:1 等大；未悬停休眠态（降饱和 0.38、压暗 -0.07），
-/// 悬停唤醒回满彩并上浮放大。
+/// 未启动 / 第二段图标格：与 Cmd+Tab 未启动环（`PanelView.launchRingCell`）保持 100% 同款视觉语义 ——
+/// 后台无窗运行应用保持 100% 满彩并在外缘绘制空心运行微环；未启动应用呈休眠态（降饱和 0.38、压暗 -0.07），
+/// 悬停唤醒回满彩并上浮放大。紧跟无窗应用之后的首个未启动应用前绘制零布局尺寸发丝分隔线。
 private struct DockLaunchIconCell: View {
     let app: DockAppsProvider.LaunchableApp
     let position: DockPosition
     let metrics: DockMetrics
     let hovered: Bool
+    let showLeadingSeparator: Bool
 
     var body: some View {
+        let isVertical = position.isVertical
+        let isWindowless = app.isWindowlessRunning
         let liftX: CGFloat = hovered
             ? (position == .left ? metrics.iconLift : (position == .right ? -metrics.iconLift : 0))
             : 0
         let liftY: CGFloat = (hovered && position == .bottom) ? -metrics.iconLift : 0
         let drawSide = metrics.icon * app.fill
+
+        let dotAlignment: Alignment = {
+            switch position {
+            case .bottom: return .bottom
+            case .left: return .leading
+            case .right: return .trailing
+            }
+        }()
+
+        let ringSize = max(metrics.dot * 1.35, 5.5)
+        // 蓝环以图标边缘到 Dock 外壳留白（rowPadY）的 0.46 处光学居中：
+        // 既脱离图标投影留出清爽呼吸感，又保持明确归属不漂向壳边（.overlay 锚在内缘需补半个环径）。
+        let ringBaseShift = metrics.rowPadY * 0.46 + ringSize * 0.5
+        let edgeShift = ringBaseShift - (hovered ? metrics.dotLift : 0)
+        let ringOffsetX: CGFloat = {
+            switch position {
+            case .bottom: return 0
+            case .left: return -edgeShift
+            case .right: return edgeShift
+            }
+        }()
+        let ringOffsetY: CGFloat = position == .bottom ? edgeShift : 0
 
         Image(nsImage: app.icon)
             .renderingMode(.original)
@@ -605,13 +646,37 @@ private struct DockLaunchIconCell: View {
             .aspectRatio(contentMode: .fit)
             .frame(width: drawSide, height: drawSide)
             .frame(width: metrics.icon, height: metrics.icon)
-            .saturation(hovered ? 1.0 : 0.38)
-            .brightness(hovered ? 0 : -0.07)
+            .saturation((isWindowless || hovered) ? 1.0 : 0.38)
+            .brightness((isWindowless || hovered) ? 0 : -0.07)
             .scaleEffect(hovered ? metrics.iconScale : 1)
             .offset(x: liftX, y: liftY)
             .elevation(.icon, active: hovered)
+            .overlay(alignment: dotAlignment) {
+                if isWindowless {
+                    Circle()
+                        .strokeBorder(Color.accentColor.opacity(hovered ? 0.95 : 0.72), lineWidth: 1.35)
+                        .frame(width: ringSize, height: ringSize)
+                        .offset(x: ringOffsetX, y: ringOffsetY)
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(Rectangle())
             .animation(MotionPolicy.animation(PanelMotion.select), value: hovered)
+            .frame(
+                width: isVertical ? metrics.icon : metrics.pitch,
+                height: isVertical ? metrics.pitch : metrics.icon
+            )
+            .overlay(alignment: isVertical ? .top : .leading) {
+                if showLeadingSeparator {
+                    Rectangle()
+                        .fill(PanelColors.entrySeparator)
+                        .frame(
+                            width: isVertical ? metrics.icon * 0.56 : 1,
+                            height: isVertical ? 1 : metrics.icon * 0.56
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
     }
 }
 
@@ -664,6 +729,7 @@ private struct DockLauncherFolderTile: View {
     let showingLaunchSegment: Bool
     let hovered: Bool
     let previewApps: [DockAppsProvider.LaunchableApp]
+    let windowlessCount: Int
 
     private var cornerRadius: CGFloat { size * 0.225 }
 
@@ -723,6 +789,25 @@ private struct DockLauncherFolderTile: View {
             .animation(MotionPolicy.animation(.easeInOut(duration: 0.20)), value: showingLaunchSegment)
         }
         .frame(width: size, height: size)
+        .overlay(alignment: .topTrailing) {
+            if windowlessCount > 0 && !showingLaunchSegment {
+                let badgeSize = max(size * 0.30, 14)
+                Text(windowlessCount > 9 ? "9+" : "\(windowlessCount)")
+                    .font(.system(size: max(badgeSize * 0.64, 9), weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, windowlessCount > 9 ? badgeSize * 0.24 : 0)
+                    .frame(minWidth: badgeSize, minHeight: badgeSize)
+                    .background(Capsule(style: .continuous).fill(Color.accentColor))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.32), lineWidth: 0.6)
+                    )
+                    .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
+                    .offset(x: badgeSize * 0.22, y: -badgeSize * 0.22)
+                    .allowsHitTesting(false)
+            }
+        }
         .scaleEffect(hovered ? 1.07 : 1.0)
         .animation(MotionPolicy.animation(PanelMotion.select), value: hovered)
         .contentShape(shape)
@@ -760,9 +845,9 @@ private struct DockLauncherFolderTile: View {
                                     .frame(width: miniSize * app.fill, height: miniSize * app.fill)
                                     .frame(width: miniSize, height: miniSize)
                                     .clipShape(RoundedRectangle(cornerRadius: miniCorner, style: .continuous))
-                                    // 统一未启动环休眠语义（降饱和 0.38、微压暗 -0.07），悬停入口时柔和唤醒回满彩
-                                    .saturation(hovered ? 1.0 : 0.38)
-                                    .brightness(hovered ? 0 : -0.07)
+                                    // 后台无窗运行应用保持满彩；未启动应用保持休眠语义（降饱和 0.38、微压暗 -0.07），悬停唤醒
+                                    .saturation((app.isWindowlessRunning || hovered) ? 1.0 : 0.38)
+                                    .brightness((app.isWindowlessRunning || hovered) ? 0 : -0.07)
                                     .shadow(color: .black.opacity(0.10), radius: 1, y: 0.5)
                             } else {
                                 Color.clear

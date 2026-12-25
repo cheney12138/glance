@@ -329,6 +329,34 @@ enum WindowFocuser {
         }
     }
 
+    /// 仅抬升单扇窗口至桌面可见层（不递增/依赖 `focusEpoch`，不触发 App 级 `activate(allWindows)`）：
+    /// 供多窗布局批量落位时逐窗真实抬升非主槽窗口，避免被后续主槽 `focus(window:)` 互相取消。
+    static func raiseOnly(window w: WindowRecord) async {
+        if w.pid == getpid() {
+            ownWindow(wid: w.wid)?.orderFront(nil)
+            return
+        }
+        var psn = ProcessSerialNumber()
+        guard getProcessForPID(w.pid, &psn) == noErr else { return }
+        let targetPSN = psn
+        let pid = w.pid
+        let wid = w.wid
+        let setFront = SLPS.setFrontProcess
+        let timeout = Self.raiseMessagingTimeout
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            focusQueue.async {
+                var mutablePSN = targetPSN
+                if let setFront {
+                    _ = setFront(&mutablePSN, wid, modeUserGenerated)
+                }
+                DispatchQueue.global(qos: .userInteractive).async {
+                    _ = raiseWithinApp(pid: pid, wid: wid, timeout: timeout)
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
     /// ★★ 聚焦**事后核验 + Z 序复核 + 降级补发**(2026-09-25 首建,2026-11-25 补齐 Z 序盲区,2026-11-27 补 60ms 快检)。
     ///
     /// 两条失败模式都要兜住:
@@ -689,6 +717,132 @@ enum WindowFocuser {
         return AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString, false as CFBoolean) == .success
     }
 
+    /// 批量最小化：自家窗回到 `@MainActor` 执行 `miniaturize(nil)`；外部窗按 PID 并发派发至后台队列，
+    /// 每个 PID 优先查缓存，未命中时单趟扫描一次 `kAXWindowsAttribute` 并逐个写入，
+    /// 避免单个卡顿 App 阻塞主线程或其他 App。返回实际受理成功的 `CGWindowID` 集合。
+    static func minimizeBatch(_ windows: [WindowRecord]) async -> Set<CGWindowID> {
+        await setMinimizedBatch(windows, minimized: true)
+    }
+
+    /// 批量取消最小化（语义与并发隔离同 `minimizeBatch`）。返回实际受理成功的 `CGWindowID` 集合。
+    static func unminimizeBatch(_ windows: [WindowRecord]) async -> Set<CGWindowID> {
+        await setMinimizedBatch(windows, minimized: false)
+    }
+
+    private static func setMinimizedBatch(_ windows: [WindowRecord], minimized: Bool) async -> Set<CGWindowID> {
+        guard !windows.isEmpty else { return [] }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        var succeeded = Set<CGWindowID>()
+        var ownWIDs: [CGWindowID] = []
+        var seenOwn = Set<CGWindowID>()
+        var externalByPID: [pid_t: [CGWindowID]] = [:]
+        var seenExternal = Set<CGWindowID>()
+
+        for w in windows {
+            if w.pid == ownPID {
+                if seenOwn.insert(w.wid).inserted {
+                    ownWIDs.append(w.wid)
+                }
+            } else if seenExternal.insert(w.wid).inserted {
+                externalByPID[w.pid, default: []].append(w.wid)
+            }
+        }
+
+        if !ownWIDs.isEmpty {
+            let ownSucceeded = await MainActor.run {
+                var hits = Set<CGWindowID>()
+                for wid in ownWIDs {
+                    guard let win = ownWindow(wid: wid) else { continue }
+                    if minimized {
+                        win.miniaturize(nil)
+                    } else {
+                        win.deminiaturize(nil)
+                    }
+                    hits.insert(wid)
+                }
+                return hits
+            }
+            succeeded.formUnion(ownSucceeded)
+        }
+
+        guard !externalByPID.isEmpty else { return succeeded }
+
+        await withTaskGroup(of: Set<CGWindowID>.self) { group in
+            for (pid, wids) in externalByPID {
+                group.addTask {
+                    await runMinimizedBatchForPID(pid: pid, wids: wids, minimized: minimized)
+                }
+            }
+            for await batchOK in group {
+                succeeded.formUnion(batchOK)
+            }
+        }
+
+        return succeeded
+    }
+
+    private nonisolated static func runMinimizedBatchForPID(
+        pid: pid_t,
+        wids: [CGWindowID],
+        minimized: Bool
+    ) async -> Set<CGWindowID> {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ok = setMinimizedBatchForPID(pid: pid, wids: wids, minimized: minimized)
+                continuation.resume(returning: ok)
+            }
+        }
+    }
+
+    private nonisolated static func setMinimizedBatchForPID(
+        pid: pid_t,
+        wids: [CGWindowID],
+        minimized: Bool
+    ) -> Set<CGWindowID> {
+        let targetValue: CFBoolean = minimized ? kCFBooleanTrue : kCFBooleanFalse
+        var succeeded = Set<CGWindowID>()
+        var scanTargets = Set<CGWindowID>()
+
+        for wid in wids {
+            if let cached = cachedAXElement(pid: pid, wid: wid) {
+                if AXUIElementSetAttributeValue(cached, kAXMinimizedAttribute as CFString, targetValue) == .success {
+                    succeeded.insert(wid)
+                } else {
+                    evictAXElement(wid: wid)
+                    scanTargets.insert(wid)
+                }
+            } else {
+                scanTargets.insert(wid)
+            }
+        }
+
+        if !scanTargets.isEmpty {
+            let appEl = AXUIElementCreateApplication(pid)
+            var windowsRef: CFTypeRef?
+            var scanned: [CGWindowID: AXUIElement] = [:]
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+               let elements = windowsRef as? [AXUIElement] {
+                for element in elements {
+                    var elementWid: CGWindowID = 0
+                    if _AXUIElementGetWindow(element, &elementWid) == .success, elementWid != 0 {
+                        storeAXElement(element, pid: pid, wid: elementWid)
+                        if scanTargets.contains(elementWid) {
+                            scanned[elementWid] = element
+                        }
+                    }
+                }
+            }
+            for wid in wids where scanTargets.contains(wid) {
+                guard let element = scanned[wid] else { continue }
+                if AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString, targetValue) == .success {
+                    succeeded.insert(wid)
+                }
+            }
+        }
+
+        return succeeded
+    }
+
     /// 缩放(绿灯):按它的 zoom 按钮——绿灯是"缩放"不是"全屏",
     /// App 自己决定 content-fit;动作收口与红绿灯语义对齐(预览卡 T14)
     /// F:选中窗进出全屏(AltTab `toggleFullscreenWindowShortcut`,默认 F)。
@@ -762,18 +916,24 @@ enum WindowFocuser {
         let writeOK: Bool
     }
 
-    /// 跨屏搬窗（无闪烁一跳直达 + 60ms 不动点复核）：
+    /// 跨屏搬窗（无闪烁一跳直达 + 不动点复核）：
     ///  1. 在专用 `.userInteractive` 串行队列 `moveQueue` 执行全部 AX 读写，绝不阻塞 `@MainActor`；
     ///  2. 按 PID 一次性扫描 `kAXWindowsAttribute` 建表（缺席时回查缓存），全程包裹 `AXEnhancedUserInterface` 开关；
     ///  3. Pass 1：`shouldResize` 时按 `setSize → setPosition → setSize` 预缩后落位再放开尺寸，否则 `setPosition`（混合 DPI 尺寸漂移时补齐尺寸与位置），并即时 0ms 回读按 `reconcileAchievedOrigin` 对齐原点；
-    ///  4. Pass 2：单次共享 60ms `asyncAfter` 复核（不阻塞线程），若已到位或按 `hasConverged` 收敛则 0 重试，仅在异步重排漂移时于目标屏原地至多修正 1 次。
+    ///  4. Pass 2：单次共享 `settleDelayMs`（夹紧 `10...200` ms，默认 `60`）`asyncAfter` 复核（不阻塞线程），若已到位或按 `hasConverged` 收敛则 0 重试，仅在异步重排漂移时于目标屏原地至多修正 1 次；
+    ///  5. 返回已定位窗口的实测 frame（`frameFinal` 优先，缺失时回退 `frame0`）。
     @discardableResult
-    static func moveBatch(pid: pid_t, requests: [WindowMoveRequest]) async -> Int {
-        guard !requests.isEmpty else { return 0 }
+    static func moveBatchWithAchievedFrames(
+        pid: pid_t,
+        requests: [WindowMoveRequest],
+        settleDelayMs: Int = 60
+    ) async -> [CGWindowID: CGRect] {
+        guard !requests.isEmpty else { return [:] }
+        let clampedDelayMs = min(200, max(10, settleDelayMs))
         // 自家窗口禁止走后台 `moveQueue` 自调用 AX（同 2026-12-22 死锁病例），直接主线程原生 `setFrame` ✓
         if pid == ProcessInfo.processInfo.processIdentifier {
-            guard let primaryHeight = primaryScreenHeight else { return 0 }
-            var moved = 0
+            guard let primaryHeight = primaryScreenHeight else { return [:] }
+            var achieved: [CGWindowID: CGRect] = [:]
             for req in requests {
                 guard let win = ownWindow(wid: req.window.wid),
                       isMovableOwnWindow(win) else { continue }
@@ -788,15 +948,31 @@ enum WindowFocuser {
                 let clampedTopY = min(max(rawTopY, tv.minY), max(tv.minY, tv.maxY - cocoaSize.height))
                 let cocoaOrigin = NSPoint(x: clampedX.rounded(), y: (primaryHeight - clampedTopY - cocoaSize.height).rounded())
                 win.setFrame(NSRect(origin: cocoaOrigin, size: cocoaSize), display: true, animate: false)
-                moved += 1
+                let finalCocoa = win.frame
+                achieved[req.window.wid] = CGRect(
+                    x: finalCocoa.origin.x,
+                    y: primaryHeight - finalCocoa.origin.y - finalCocoa.height,
+                    width: finalCocoa.width,
+                    height: finalCocoa.height
+                )
             }
-            return moved
+            return achieved
         }
         return await withCheckedContinuation { continuation in
             moveQueue.async {
-                performMoveBatchOnMoveQueue(pid: pid, requests: requests, continuation: continuation)
+                performMoveBatchOnMoveQueue(
+                    pid: pid,
+                    requests: requests,
+                    settleDelayMs: clampedDelayMs,
+                    continuation: continuation
+                )
             }
         }
+    }
+
+    @discardableResult
+    static func moveBatch(pid: pid_t, requests: [WindowMoveRequest]) async -> Int {
+        await moveBatchWithAchievedFrames(pid: pid, requests: requests).count
     }
 
     @discardableResult
@@ -830,8 +1006,10 @@ enum WindowFocuser {
     nonisolated private static func performMoveBatchOnMoveQueue(
         pid: pid_t,
         requests: [WindowMoveRequest],
-        continuation: CheckedContinuation<Int, Never>
+        settleDelayMs: Int = 60,
+        continuation: CheckedContinuation<[CGWindowID: CGRect], Never>
     ) {
+        let settleDelaySeconds = Double(min(200, max(10, settleDelayMs))) / 1000.0
         let appEl = AXUIElementCreateApplication(pid)
         var elementsByWID: [CGWindowID: AXUIElement] = [:]
         var windowsRef: CFTypeRef?
@@ -854,7 +1032,7 @@ enum WindowFocuser {
             }
         }
         guard !resolved.isEmpty else {
-            continuation.resume(returning: 0)
+            continuation.resume(returning: [:])
             return
         }
 
@@ -928,14 +1106,15 @@ enum WindowFocuser {
         }
 
         let appBox = UncheckedAXRef(value: appEl)
-        moveQueue.asyncAfter(deadline: .now() + 0.06) {
+        moveQueue.asyncAfter(deadline: .now() + settleDelaySeconds) {
             defer {
                 if wasEnhanced {
                     _ = AXUIElementSetAttributeValue(appBox.value, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
                 }
             }
 
-            var succeeded = 0
+            var achievedFrames: [CGWindowID: CGRect] = [:]
+            achievedFrames.reserveCapacity(entries.count)
             for entry in entries {
                 let req = entry.request
                 let element = entry.element
@@ -993,8 +1172,8 @@ enum WindowFocuser {
                     settleNote = "读回失败"
                 }
 
-                if frameFinal?.intersects(req.targetVisible) ?? entry.writeOK {
-                    succeeded += 1
+                if let resolvedFrame = frameFinal ?? entry.frame0 {
+                    achievedFrames[req.window.wid] = resolvedFrame
                 }
 
                 let modeTag = shouldResize ? "含尺寸" : "只挪位"
@@ -1011,7 +1190,7 @@ enum WindowFocuser {
                 glog(line)
             }
 
-            continuation.resume(returning: succeeded)
+            continuation.resume(returning: achievedFrames)
         }
     }
 

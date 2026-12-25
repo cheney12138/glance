@@ -164,6 +164,28 @@ extension PanelController {
     ///     → 最左那张卡左缘 -35:卡被切掉 35pt,托盘的左圆角与左边距整片出屏,右侧却对着空气
     ///
     /// 现在把约束换成玻璃:只要玻璃放得下(会话上限保证了这一点),**一定居中且不出屏**。
+    /// 托盘窗口与 `.rail` 固定画布共用的唯一内容包络口径：
+    /// - 常规局（`⌘Tab`）：锁定整局 `trayMaxContentSize`（至少包住当前组），换组零 `setFrame`；
+    /// - 窗口局（`⌘\``）：仅包住当前前台 App 的多窗包络（含 `.rail` 单窗芯片余量），绝不被无关的传统单行宽度撑宽，
+    ///   确保 `PanelTrayWindow.previewFrame()` 与 `PreviewPanelView.railCanvasSize` 严丝合缝、窗体严格居中不右漂。
+    func effectiveTrayMaxContentSize() -> NSSize {
+        let current = previewContentSize()
+        if windowsOnly {
+            let groupMax = previewContentSize(for: currentGroup, useGroupMax: true)
+            let soloHeadroom = (WindowLayout.current == .rail && (currentGroup?.windows.count ?? 0) > 1)
+                ? (PanelMetrics.thumbH - PanelMetrics.shotH)
+                : 0
+            return NSSize(
+                width: max(groupMax.width, current.width),
+                height: max(groupMax.height + soloHeadroom, current.height)
+            )
+        }
+        return NSSize(
+            width: max(trayMaxContentSize.width, current.width),
+            height: max(trayMaxContentSize.height, current.height)
+        )
+    }
+
     private func previewFrame() -> NSRect? {
         // 入口槽选中时托盘显示启动行,与"当前组有窗"互斥地撑起托盘 T91:换环后环里就是那些 App,托盘**收起**(它们没有窗可预览)。
         // ⚠️ 2026-09-17:说话时**不要**让托盘出现 —— 用户实拍「先出现了 2 个芯片」,
@@ -201,11 +223,7 @@ extension PanelController {
         //   backing store 并重排整棵 SwiftUI 树（实测 8–84ms/次，直接打穿 16.6ms 帧预算）。
         //   常规局恢复整局固定在 `trayMaxContentSize`（至少包住当前组），局中切组零 `setFrame`；
         //   命中区由 `ClickThroughHostingView.activeContentSize` 精确收缩到当前内容，透明翼区 100% 穿透 ✓
-        let current = previewContentSize()
-        let maxContent: NSSize = windowsOnly
-            ? current
-            : NSSize(width: max(trayMaxContentSize.width, current.width),
-                     height: max(trayMaxContentSize.height, current.height))
+        let maxContent = effectiveTrayMaxContentSize()
         // 居中时按**整块屏幕**算(用户口径「相对整个屏幕」);常规会话仍用可见区 ✓
         let areaForTray = (windowsOnly ? (contextScreen?.frame ?? area) : area)
         let geo = TrayGeometry(maxContentSize: maxContent, panelFrame: panel.frame, screenArea: areaForTray,

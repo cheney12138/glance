@@ -21,6 +21,15 @@ final class Snapshotter: ObservableObject {
     /// 预览图的保鲜期。超过就重拍 —— 与 `ThumbnailRefresher` 的"激活即重拍"互补:
     /// 那一条管"正在用的 App",这一条兜"没被激活但已经放很久"的窗。
     private static let cacheTTL: CFAbsoluteTime = 60
+    /// 缓存硬上界（字节 + 条数）：常态 48 MB / 80 张，保证多屏大户也有 0ms 热命中；
+    /// 内存压力 `.warning` 收到 16 MB / 24 张，休眠收到 24 MB / 32 张，`.critical` 全清。
+    private static let maxCacheBytes = 48 * 1024 * 1024
+    private static let maxCacheEntries = 80
+    private static let warningCacheBytes = 16 * 1024 * 1024
+    private static let warningCacheEntries = 24
+    private static let sleepCacheBytes = 24 * 1024 * 1024
+    private static let sleepCacheEntries = 32
+    private static let maxEverCaptured = 512
 
     /// 会期世代:`clear()` 一次 = 上一局的图全部作废。
     ///
@@ -63,9 +72,73 @@ final class Snapshotter: ObservableObject {
             cacheBytes = cacheBytes.filter { liveWindows.contains($0.key) }
             cacheMemoryBytes = cacheBytes.values.reduce(0, +)
         }
+        if everCaptured.count > Self.maxEverCaptured {
+            everCaptured.formIntersection(liveWindows)
+        }
         if removed || liveWindows.isEmpty {
             Task { await failedOnce.reset() } // 窗口列表变了或全量失效时,失败记录重来(权限也可能刚修好)
         }
+    }
+
+    /// 淘汰最旧写入的快照直到满足字节与条数双上界（`protected` 指定本次刚写入的 wid，避免刚拍完就被踢）
+    @MainActor
+    private func evictIfNeeded(maxBytes: Int, maxEntries: Int, protecting protectedWID: CGWindowID? = nil) {
+        guard cacheMemoryBytes > maxBytes || cache.count > maxEntries else { return }
+        let candidates = cache.keys
+            .filter { $0 != protectedWID }
+            .sorted { (cacheAt[$0] ?? 0) < (cacheAt[$1] ?? 0) }
+        var removedAny = false
+        for wid in candidates {
+            guard cacheMemoryBytes > maxBytes || cache.count > maxEntries else { break }
+            cache.removeValue(forKey: wid)
+            cacheAt.removeValue(forKey: wid)
+            if let b = cacheBytes.removeValue(forKey: wid) {
+                cacheMemoryBytes -= b
+            }
+            removedAny = true
+        }
+        if removedAny && cacheMemoryBytes < 0 {
+            cacheMemoryBytes = cacheBytes.values.reduce(0, +)
+        }
+    }
+
+    /// 移除超过保鲜期的陈旧快照（用于休眠 / `.warning` 内存压力瘦身）
+    @MainActor
+    private func evictStaleEntries(olderThan ttl: CFAbsoluteTime) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let stale = cache.keys.filter { now - (cacheAt[$0] ?? 0) > ttl }
+        guard !stale.isEmpty else { return }
+        for wid in stale {
+            cache.removeValue(forKey: wid)
+            cacheAt.removeValue(forKey: wid)
+            if let b = cacheBytes.removeValue(forKey: wid) {
+                cacheMemoryBytes -= b
+            }
+        }
+        if cacheMemoryBytes < 0 {
+            cacheMemoryBytes = cacheBytes.values.reduce(0, +)
+        }
+    }
+
+    /// 系统内存压力瘦身（主线程调用）
+    @MainActor
+    func trimForMemoryPressure(critical: Bool) {
+        Task { await shareable.clear() }
+        if critical {
+            prune(keeping: [])
+            everCaptured.removeAll()
+        } else {
+            evictStaleEntries(olderThan: Self.cacheTTL)
+            evictIfNeeded(maxBytes: Self.warningCacheBytes, maxEntries: Self.warningCacheEntries)
+        }
+    }
+
+    /// 休眠 / 熄屏时温和瘦身：清掉过期截图与 `SCShareableContent` 引用，保留热图供唤醒秒开
+    @MainActor
+    func trimForSleep() {
+        Task { await shareable.clear() }
+        evictStaleEntries(olderThan: Self.cacheTTL)
+        evictIfNeeded(maxBytes: Self.sleepCacheBytes, maxEntries: Self.sleepCacheEntries)
     }
 
     /// 全量保活剪枝(T87 v3):按**系统当前所有在屏窗** reap,而不是只按面板的语境屏。
@@ -284,7 +357,7 @@ final class Snapshotter: ObservableObject {
                     if isTraceEnabled { glog("[批次] 作废 批=\(current) 现=\(self.session)(窗口集合变了,回填丢弃)") }
                     return
                 }
-                self.precapture(pending, attempt: attempt + 1, force: force, maxAge: maxAge)
+                self.precapture(pending, attempt: attempt + 1, force: force, maxAge: maxAge, onlyMissing: onlyMissing)
             }
         }
     }
@@ -300,14 +373,89 @@ final class Snapshotter: ObservableObject {
         cacheMemoryBytes += bytes - oldBytes
         // "曾经拍到过"的账:prune 时不清,用来区分两种"无图"——
         //   从来没拍到过(SCK 不给 / 键不匹配)vs 拍到过但没留下来(丢了)
+        if everCaptured.count >= Self.maxEverCaptured {
+            everCaptured.formIntersection(cache.keys)
+        }
         everCaptured.insert(wid)
         cacheAt[wid] = CFAbsoluteTimeGetCurrent()
+        evictIfNeeded(maxBytes: Self.maxCacheBytes, maxEntries: Self.maxCacheEntries, protecting: wid)
         // 首图上屏时刻(相对按键):trace 下单独一行。逐张合并后它量的是
         // 第一张图落地的时刻,比旧的整批合并时刻更贴近用户第一次看见图的那一拍
         if first { SessionMarks.noteFirstThumb(batchSize) }
         if isTraceEnabled { glog("[批次] 回填 wid=\(wid) 批=\(batch) ✓") }
     }
 
+
+    /// 专供聚焦窗格大卡的临时高清现拍通道（不污染切换器小图缓存，不受面板可见跳过限制，退场由调用方立刻释放）：
+    /// 按窗口真实宽高比缩放到 `maxLongSidePx`（且不超过真窗 Retina 物理像素），单张拍完立刻通过 `onEach` 回填主线程。
+    func captureHiResBatch(
+        _ windows: [WindowRecord],
+        backingScale: CGFloat = 2.0,
+        maxLongSidePx: CGFloat = 1600,
+        onEach: @escaping @MainActor (CGWindowID, NSImage) -> Void
+    ) -> Task<Void, Never> {
+        guard CGPreflightScreenCaptureAccess() else {
+            Self.logPermissionSkip(windows: windows.count)
+            return Task {}
+        }
+        let targets = Array(windows.prefix(12))
+        let overflow = Array(windows.dropFirst(12))
+        if !overflow.isEmpty {
+            precapture(overflow, onlyMissing: true)
+        }
+        let scale = max(1.0, backingScale)
+        let capPx = max(320, maxLongSidePx)
+        let maxConcurrency = 3
+        return Task.detached(priority: .userInitiated) {
+            guard !targets.isEmpty, !Task.isCancelled else { return }
+            guard let content = try? await shareable.current() else { return }
+            guard !Task.isCancelled else { return }
+            let byID = Dictionary(content.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { a, _ in a })
+
+            let resolved: [(WindowRecord, SCWindow, CGSize)] = targets.compactMap { w in
+                guard let scWindow = byID[w.wid] else { return nil }
+                let nativeW = max(2, w.bounds.width * scale)
+                let nativeH = max(2, w.bounds.height * scale)
+                let longSide = max(nativeW, nativeH)
+                let ratio = longSide > capPx ? (capPx / longSide) : 1.0
+                let targetPx = CGSize(
+                    width: max(2, (nativeW * ratio).rounded()),
+                    height: max(2, (nativeH * ratio).rounded())
+                )
+                return (w, scWindow, targetPx)
+            }
+            guard !resolved.isEmpty, !Task.isCancelled else { return }
+
+            await withTaskGroup(of: Void.self) { group in
+                var nextIndex = 0
+                func enqueueNext() {
+                    guard !Task.isCancelled, nextIndex < resolved.count else { return }
+                    let (w, scWindow, targetPx) = resolved[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        guard !Task.isCancelled else { return }
+                        let (image, _) = await Self.captureImage(of: scWindow, w, targetPixelSize: targetPx)
+                        guard let image, !Task.isCancelled else { return }
+                        let sourced = SnapshotColorSpace.toSRGB(image) ?? image
+                        let nsImage = NSImage(
+                            cgImage: sourced,
+                            size: NSSize(
+                                width: CGFloat(sourced.width) / scale,
+                                height: CGFloat(sourced.height) / scale
+                            )
+                        )
+                        await onEach(w.wid, nsImage)
+                    }
+                }
+                for _ in 0..<min(maxConcurrency, resolved.count) {
+                    enqueueNext()
+                }
+                while await group.next() != nil {
+                    enqueueNext()
+                }
+            }
+        }
+    }
 
     /// 单窗抓图。
     ///
@@ -316,7 +464,8 @@ final class Snapshotter: ObservableObject {
     /// 成批调用还会把 replayd 卡死(alt-tab-macos#5786 / #5861);新 API 没有这层 churn。
     /// 14/15 没有新 API,沿用旧的。
     private nonisolated static func captureImage(of scWindow: SCWindow,
-                                                 _ w: WindowRecord) async -> (CGImage?, String?) {
+                                                 _ w: WindowRecord,
+                                                 targetPixelSize: CGSize? = nil) async -> (CGImage?, String?) {
         // ★★ 2026-10-14 **三源一把尺**(用户要求"彻底解决 live 接入闪烁"✓):
         //   出图规格与 live/静帧(PreviewPanelView 池起流处)**完全同一套**:
         //   同一尺寸公式(卡片盒 × 屏幕scale,由注入闭包供给 ✓)、同一批 flags、同一个 API
@@ -333,7 +482,9 @@ final class Snapshotter: ObservableObject {
         //   而"三源一把尺"又必须用同一公式 ⇒ App 启动时把闭包递进来 ✓(GlanceApp.init 接线 ✓)
         //   没接线的安全网:真窗 × 主屏 scale —— 比例仍与真窗一致 ✓(不闪 ✓),只是没过卡片帽 ✗
         let px: CGSize
-        if let box = snapshotBoxProvider?(w) {
+        if let targetPixelSize {
+            px = targetPixelSize
+        } else if let box = snapshotBoxProvider?(w) {
             px = box
         } else {
             let s = NSScreen.main.map { $0.backingScaleFactor } ?? 2
@@ -446,6 +597,11 @@ private actor ShareableCache {
         cached = fresh
         at = Date()
         return fresh
+    }
+
+    func clear() {
+        cached = nil
+        at = Date.distantPast
     }
 }
 

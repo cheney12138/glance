@@ -42,7 +42,7 @@ extension PanelController {
 
     func moveApp(_ delta: Int) {
         invalidateThreeFingerDoubleTapSession()
-        guard !groups.isEmpty else { return }
+        guard !groups.isEmpty || (entrySelected && !launchables.isEmpty) else { return }
         // ★ 键盘换选中也要打"选中变更"点(2026-09-21 修):原来只有指针 hover 会打 ⇒
         //   用户实报的复现是**「tab 切到大象那一拍掉帧」**,而这条路径**从不打点** ✗
         //   ⇒ 我们前几轮量到的长帧全是指针那一路的,压根没量到用户报的那一下 ✗✗
@@ -57,6 +57,10 @@ extension PanelController {
             if entrySelected {
                 let n = launchables.count
                 guard n > 0 else {              // 局中名单清空(最后一个也启动完了):段没了
+                    guard !groups.isEmpty else {
+                        dismiss(reason: "第二段已空且无主环应用")
+                        return
+                    }
                     appIndex = min(appIndex, groups.count - 1); winIndex = 0
                     setSegment(false, travel: .backward, launchIndex: nil)  // ↑ = 向上一环(反向滑)
                     trace("[T91] 段切换: 未启动名单已空 → 主环 [\(appIndex + 1)/\(groups.count)] \(groups[appIndex].appName)")
@@ -69,20 +73,20 @@ extension PanelController {
                 let cur = launchIndex ?? (backward ? n : -1)
                 let next = cur + delta
                 if next < 0 {                   // 段头反向
-                    if tabEntersLaunchSection { // 设置开着 ⇒ 跨回主环最后一格 ✓
+                    if tabEntersLaunchSection, !groups.isEmpty { // 设置开着且主环非空 ⇒ 跨回主环最后一格 ✓
                         appIndex = groups.count - 1; winIndex = 0
                         setSegment(false, travel: .backward, launchIndex: nil)
                         trace("[T91] 段切换(⇧Tab): 未启动 → 主环 [\(groups.count)/\(groups.count)] \(groups[appIndex].appName)")
-                    } else {                    // ★ 设置关着 ⇒ 不跨段,在**段内绕回**末格(与主环绕回同一种手感 ✓)
+                    } else {                    // ★ 设置关着或主环为空 ⇒ 不跨段,在**段内绕回**末格(与主环绕回同一种手感 ✓)
                         launchIndex = n - 1
                         trace("[T6] 选中(键盘 Tab): 未启动 [\(n)/\(n)] \(launchables[n - 1].name)(段内绕回)")
                     }
                 } else if next >= n {           // 段尾正向
-                    if tabEntersLaunchSection { // 设置开着 ⇒ 跨回主环第一格(绕环不断)✓
+                    if tabEntersLaunchSection, !groups.isEmpty { // 设置开着且主环非空 ⇒ 跨回主环第一格(绕环不断)✓
                         appIndex = 0; winIndex = 0
                         setSegment(false, travel: .forward, launchIndex: nil)
                         trace("[T91] 段切换(Tab): 未启动 → 主环 [1/\(groups.count)] \(groups[appIndex].appName)")
-                    } else {                    // ★ 设置关着 ⇒ 段内绕回首格 ✓
+                    } else {                    // ★ 设置关着或主环为空 ⇒ 段内绕回首格 ✓
                         launchIndex = 0
                         trace("[T6] 选中(键盘 Tab): 未启动 [1/\(n)] \(launchables[0].name)(段内绕回)")
                     }
