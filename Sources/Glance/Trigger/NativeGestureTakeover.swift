@@ -27,6 +27,8 @@ enum NativeGestureTakeover {
     private nonisolated static let lock = NSLock()
     /// 本进程正处于短时自重启交接：退出时跳过还原与 `killall Dock`，由新实例无缝承接接管态。
     private nonisolated(unsafe) static var suppressRestoreForSelfRelaunch = false
+    /// 当前激活接管的指型（0 = 未接管，3 或 4 = 当前接管指型），供崩溃兜底无锁路径精确恢复。
+    private nonisolated(unsafe) static var activeTargetFingers: Int = 0
 
     /// 供短时自重启路径调用：退出时保留接管态不触发 `killall Dock`。
     nonisolated static func markSelfRelaunching() {
@@ -50,6 +52,12 @@ enum NativeGestureTakeover {
             preference: StagePolicy.swipeFingers(),
             threeFingerDragEnabled: isThreeFingerDragEnabled()
         )
+    }
+
+    /// 显式同步内建与蓝牙触控板偏好域，确保外部（如系统设置）修改 `TrackpadThreeFingerDrag` 后立即可见。
+    nonisolated static func synchronizeTrackpadDomains() {
+        _ = CFPreferencesAppSynchronize(builtInDomain)
+        _ = CFPreferencesAppSynchronize(bluetoothDomain)
     }
 
     // MARK: - 公开入口
@@ -133,8 +141,8 @@ enum NativeGestureTakeover {
     }
 
     /// **崩溃专用**兜底恢复：未捕获异常处理器调用，使用 `lock.try()` 绝不阻塞死锁。
-    /// 拿不到锁时走无锁硬恢复：将 `TrackpadFourFingerVertSwipeGesture` 置回 `2`、
-    /// `showMissionControlGestureEnabled` 置回 `true`，同步全部 3 个域并异步 `killall Dock`。
+    /// 拿不到锁时走无锁硬恢复：仅在确有激活接管（3 或 4 指）时精准恢复对应竖滑键与 Dock 手势键，
+    /// 同步全部 3 个域并异步 `killall Dock`。
     nonisolated static func emergencyRestoreOnCrash() {
         if lock.try() {
             defer { lock.unlock() }
@@ -143,9 +151,17 @@ enum NativeGestureTakeover {
             return
         }
 
-        glog("[手势接管] 崩溃兜底未取到锁（崩溃发生在持锁瞬间），改走无锁硬恢复")
-        CFPreferencesSetAppValue(fourFingerVertKey, NSNumber(value: 2), builtInDomain)
-        CFPreferencesSetAppValue(fourFingerVertKey, NSNumber(value: 2), bluetoothDomain)
+        let fingers = activeTargetFingers
+        guard fingers == 3 || fingers == 4 else { return }
+
+        glog("[手势接管] 崩溃兜底未取到锁（崩溃发生在持锁瞬间），改走无锁硬恢复 (targetFingers=\(fingers))")
+        if fingers == 3 && !isThreeFingerDragEnabled() {
+            CFPreferencesSetAppValue(threeFingerVertKey, NSNumber(value: 2), builtInDomain)
+            CFPreferencesSetAppValue(threeFingerVertKey, NSNumber(value: 2), bluetoothDomain)
+        } else if fingers == 4 {
+            CFPreferencesSetAppValue(fourFingerVertKey, NSNumber(value: 2), builtInDomain)
+            CFPreferencesSetAppValue(fourFingerVertKey, NSNumber(value: 2), bluetoothDomain)
+        }
         CFPreferencesSetAppValue(dockMissionControlGestureKey, kCFBooleanTrue, dockDomain)
         CFPreferencesSetAppValue(dockAppExposeGestureKey, kCFBooleanTrue, dockDomain)
         synchronizeAllDomains()
@@ -201,6 +217,9 @@ enum NativeGestureTakeover {
         reloadDock: Bool,
         waitForExit: Bool
     ) -> Bool {
+        // 先同步全部域再读 TrackpadThreeFingerDrag 与当前偏好值，避免命中过期 cfprefsd 缓存。
+        synchronizeAllDomains()
+
         let targetFingers = effectiveFingerCount()
         let existingSnapshot = loadSnapshotLocked()
         let initialMutations = computeDesiredMutations(
@@ -216,17 +235,17 @@ enum NativeGestureTakeover {
            existing.capturedTargetFingers == targetFingers,
            (!appExposeEnabled || existing.capturedAppExposeKey),
            !initialMutations.contains(where: needsWriteLocked) {
+            activeTargetFingers = targetFingers
             return false
         }
 
-        synchronizeAllDomains()
-
         var combinedChanged = false
 
-        // 若指型发生变化（如用户在系统设置中开关了三指拖移或切换了偏好），先精确还原旧指型键再重新快照。
+        // 若指型发生变化（如用户在系统设置中开关了三指拖移或切换了偏好），先精确还原旧指型键并同步再重新快照。
         if let existing = loadSnapshotLocked(), existing.capturedTargetFingers != targetFingers {
             let rollbackMutations = StageGestureTakeoverPlan.restoreMutations(from: existing)
             combinedChanged = applyMutationsLocked(rollbackMutations) || combinedChanged
+            synchronizeAllDomains()
             UserDefaults.standard.removeObject(forKey: StagePolicy.savedGestureSnapshotKey)
         }
 
@@ -264,6 +283,7 @@ enum NativeGestureTakeover {
             didCreateFreshSnapshot = true
         }
 
+        activeTargetFingers = targetFingers
         writeMarkerLocked()
 
         // 刚新建的快照从未被我们清零过 vertKey，因此单侧开启时无需额外追加还原指令。
@@ -312,12 +332,17 @@ enum NativeGestureTakeover {
         if changed {
             syncOK = synchronizeAllDomains()
             if !syncOK {
-                glog("[手势接管] 恢复系统手势偏好同步失败，跳过重载 Dock")
+                glog("[手势接管] 恢复系统手势偏好同步失败，保留快照与脏标记并跳过重载 Dock")
             }
         }
 
-        UserDefaults.standard.removeObject(forKey: StagePolicy.savedGestureSnapshotKey)
-        deleteMarkerLocked()
+        if !changed || syncOK {
+            if hasRawSnapshotLocked() {
+                UserDefaults.standard.removeObject(forKey: StagePolicy.savedGestureSnapshotKey)
+            }
+            deleteMarkerLocked()
+            activeTargetFingers = 0
+        }
 
         if changed && syncOK {
             if reloadDock {

@@ -66,6 +66,8 @@ final class ThreeFingerTap {
     var stageOverlayMode: (() -> StageOverlayMode)?
     var isStageVisible: (() -> Bool)?
     var stageSwipeRequiredFingers: (() -> Int)?
+    /// 开启 Stage 上滑/下滑前的上下文拦截检查（主线程调用，返回非 nil 字符串表示拦截原因）。
+    var shouldBlockStageSwipeOpen: (() -> String?)?
     var onStageSwipeEvent: ((StageSwipeEvent) -> Void)?
 
     /// 缓存 Stage 上滑/下滑配置，避免 120Hz 后台触控帧反复调用 `CFPreferencesCopyAppValue` / `UserDefaults`。
@@ -121,6 +123,7 @@ final class ThreeFingerTap {
     private let dragEvidenceLock = NSLock()
     private var lastDragEvidenceAt: CFAbsoluteTime = 0
     static let dragEvidenceWindow: CFAbsoluteTime = 1.5
+    static let stageSwipePostMouseUpCooldown: CFAbsoluteTime = 0.18
 
     /// HotkeyTapCenter 的 mouseTap(主线程)调:**≥2 指在板时**看到鼠标按下 ⇒ 记一笔证据。
     /// 物理点按(拇指按键)时若 ≥2 指搭在板上也会记 —— 那种时刻本就不该唤起面板,方向一致 ✓
@@ -135,6 +138,19 @@ final class ThreeFingerTap {
         dragEvidenceLock.lock(); defer { dragEvidenceLock.unlock() }
         guard lastDragEvidenceAt > 0 else { return false }
         return CFAbsoluteTimeGetCurrent() - lastDragEvidenceAt < Self.dragEvidenceWindow
+    }
+
+    /// Stage 上滑/下滑开启专用的拖拽检测：仅在拖拽仍在进行（鼠标未抬起且未超安全 TTL）
+    /// 或刚抬起 ≤ 0.18s 的极短冷却窗口内拦截，避免拖完窗 300ms+ 后的正常四指上下滑被误拦。
+    private func activeDragEvidenceForStageSwipe() -> Bool {
+        dragEvidenceLock.lock(); defer { dragEvidenceLock.unlock() }
+        guard lastDragEvidenceAt > 0 else { return false }
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastDragEvidenceAt < Self.dragEvidenceWindow else { return false }
+        if lastSystemMouseUpAt <= lastDragEvidenceAt {
+            return true
+        }
+        return now - lastSystemMouseUpAt <= Self.stageSwipePostMouseUpCooldown
     }
 
     // MARK: 拖后宽限(2026-09-25,用户裁定「任何时候三指都应该是唤起手势」)
@@ -512,9 +528,21 @@ final class ThreeFingerTap {
     private var stageSwipeDetectors: [String: StageSwipeDetector] = [:]
     /// 当前轮已被 Stage 上滑/下滑认领的设备集合，抬手前持续抑制 `TapRound` 判卷，防止误发轻点。
     private var stageSwipeSuppressedDevices: Set<String> = []
+    /// 当前持有活跃 Stage 手势的设备 key（多触控板并发时禁止竞争设备抢占/打断）。
+    private var activeStageSwipeDeviceKey: String?
+    /// 每个设备最近一次收帧时间，用于清理已断开/超时的陈旧设备状态。
+    private var lastDeviceFrameAt: [String: CFAbsoluteTime] = [:]
+    private var lastPrunedDevicesAt: CFAbsoluteTime = 0
+    /// 随 `resetSwipeAndPressStateLocked()` 递增，供主线程排空时无竞态复位拦截标记。
+    private var stageStateEpoch: UInt64 = 0
     /// 跨线程 Stage 上滑/下滑事件的严格 FIFO 队列（仅连续同类跟手进度在队尾原地合并），统一由单一主线程排空闭包消费。
     private var pendingStageEvents: [StageSwipeEvent] = []
     private var stageEventDrainScheduled = false
+    /// 主线程专属：本轮 Stage 开启手势是否被上下文守卫拦截 / 拦截时刻 / 是否已通过守卫进入活跃开启轮次。
+    private var stageOpenBlockedThisRound = false
+    private var stageOpenBlockedAt: CFAbsoluteTime = 0
+    private var stageOpenRoundActive = false
+    private var lastDrainedStageEpoch: UInt64 = 0
     /// 把 `MTDeviceRef` 指针映射到稳定硬件 `Multitouch ID`,避免 120Hz 热路径每帧跨 C 查 ID
     private var devIDByPtr: [UInt: UInt64] = [:]
     /// 把硬件 `Multitouch ID` 映射到触控板类型（内建 / 外接），同受 `feedLock` 保护
@@ -655,6 +683,7 @@ final class ThreeFingerTap {
         mutating func endRound() {
             tracker.endRound()
             lastSnapshot = TapRound.Snapshot()
+            lastTouching = 0
             didPrewarm = false
         }
 
@@ -714,6 +743,11 @@ final class ThreeFingerTap {
                 self.reviveAttachAt = completedAt
                 self.feedLock.unlock()
             }
+            if total == 0 {
+                self.feedLock.lock()
+                self.resetSwipeAndPressStateLocked()
+                self.feedLock.unlock()
+            }
             let stageCfg = self.stageSwipeConfigSnapshot()
             glog("[指点按] 辅助进程挂载 \(total) 个设备(内建 \(builtIn) · 外接 \(external)) · 三指=\(self.enabled ? "开" : "关")"
                  + " · 四指=\(self.enabledFour ? "开" : "关") · Stage上滑=\(stageCfg.enabled ? "开" : "关") · Exposé下滑=\(stageCfg.appExposeEnabled ? "开" : "关")")
@@ -735,6 +769,19 @@ final class ThreeFingerTap {
     /// 全拆:注销回调 + 停设备 + 标记未启动(权限恢复后 start() 重新幂等装配)。
     /// ⚠️ 本机 MTDeviceStop 永不返回的病例(2026-10-13):拆设备要挪到后台队列,
     /// 不能堵主线程;unregister 回调本身是安全的。
+    /// 须在持有 `feedLock` 时调用：彻底清空按压账本、Stage 手势状态机、设备归属与待排空队列。
+    private func resetSwipeAndPressStateLocked() {
+        presses.removeAll()
+        stageSwipeDetectors.removeAll()
+        stageSwipeSuppressedDevices.removeAll()
+        pendingStageEvents.removeAll()
+        stageEventDrainScheduled = false
+        activeStageSwipeDeviceKey = nil
+        lastDeviceFrameAt.removeAll()
+        lastPrunedDevicesAt = 0
+        stageStateEpoch &+= 1
+    }
+
     func stop(reason: String = "权限门禁(授权被删,唤起也是残的)") {
         feedLock.lock()
         guard started else {
@@ -742,11 +789,7 @@ final class ThreeFingerTap {
             return
         }
         started = false
-        presses.removeAll()
-        stageSwipeDetectors.removeAll()
-        stageSwipeSuppressedDevices.removeAll()
-        pendingStageEvents.removeAll()
-        stageEventDrainScheduled = false
+        resetSwipeAndPressStateLocked()
         devIDByPtr.removeAll()
         devKindByID.removeAll()
         feedLock.unlock()
@@ -865,7 +908,7 @@ final class ThreeFingerTap {
             lastAttachAt = now
             attachStateLock.unlock()
             feedLock.lock()
-            presses.removeAll()
+            resetSwipeAndPressStateLocked()
             feedLock.unlock()
             glog("[指点按] 辅助进程热重启(\(reason))")
             helperClient.restart(reason: reason)
@@ -960,10 +1003,17 @@ final class ThreeFingerTap {
         //      而 1.5s/4s/9s 睡醒补挂或触控板正在活跃吐帧时继续跳过，既不撕活句柄、也不堆叠回调线程 ✓。
         let shouldRefreshExisting = isDeadRevive || (isSystemRecovery && !recentlyActive)
         var added = 0
+        var seenIDs = Set<UInt64>()
+        if !light || shouldRefreshExisting {
+            feedLock.lock()
+            resetSwipeAndPressStateLocked()
+            feedLock.unlock()
+        }
         for i in 0..<count {
             guard let raw = CFArrayGetValueAtIndex(devices, i) else { continue }
             let p = UnsafeMutableRawPointer(mutating: raw)
             let devID = Self.deviceID(of: p)
+            guard seenIDs.insert(devID).inserted else { continue }
             let devKind = Self.trackpadKind(of: p)
             if light, attachedDevices.contains(where: { $0.id == devID }) {
                 if !shouldRefreshExisting { continue }
@@ -1195,11 +1245,30 @@ final class ThreeFingerTap {
     ///   而**手势这条(MultitouchSupport)从来没问过截图会话** ✗ ⇒ 截图时照样唤起 ✓
     /// ⇒ 这里把同一套判据接到手势的两个生效点上(点按 + 四指按压)✓
     @MainActor
+    static func stageSwipeBlockReasonForCapture() -> String? {
+        let capture = CaptureSessionProbe.verdict()
+        guard capture.isCapture else { return nil }
+        return "截图会话中(\(capture.reason))"
+    }
+
+    @MainActor
     private static func gestureBlockedByCapture(_ what: String) -> Bool {
         let capture = CaptureSessionProbe.verdict()
         guard capture.isCapture else { return false }
         glog("[T32] 截图会话里忽略手势(\(what)):\(capture.reason)")
         return true
+    }
+
+    @MainActor
+    static func stageSwipeBlockReasonForFrontmostApp() -> String? {
+        let list = UserDefaults.standard.stringArray(forKey: Keys.pointerGestureBlacklist)
+            ?? KeyDefaults.gestureBlacklist
+        guard !list.isEmpty else { return nil }
+        let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        guard GestureAppFilter.isBlocked(frontmostBundleID: bundleID, blacklist: list) else {
+            return nil
+        }
+        return "前台应用在手势黑名单(\(bundleID ?? "unknown"))"
     }
 
     /// 前景 App 命中多指手势黑名单时放行给该 App（如 Figma / 游戏 / 远程桌面）。
@@ -1215,6 +1284,29 @@ final class ThreeFingerTap {
         }
         glog("[指点按] 前景 App 在手势黑名单内(\(bundleID ?? "unknown")) → 忽略\(what)")
         return true
+    }
+
+    private static func hasActiveSwipeFinger(_ contacts: [TapRound.Contact]) -> Bool {
+        let policy = StageSwipeDetector.Policy()
+        return contacts.contains {
+            $0.state >= 1 && $0.state <= 4
+                && $0.majorAxis < policy.maxMajorAxis
+                && $0.size < policy.maxContactSize
+                && $0.size > policy.minContactSize
+        }
+    }
+
+    private static func stageSwipeEventLabel(_ event: StageSwipeEvent) -> String {
+        switch event {
+        case .none: return "none"
+        case .interactiveProgress(let p): return String(format: "workbenchProgress(%.2f)", p)
+        case .commitOpen: return "commitOpen"
+        case .cancelOpen: return "cancelOpen"
+        case .interactiveExposeProgress(let p): return String(format: "exposeProgress(%.2f)", p)
+        case .commitOpenExpose: return "commitOpenExpose"
+        case .cancelOpenExpose: return "cancelOpenExpose"
+        case .commitDismiss: return "commitDismiss"
+        }
     }
 
     /// C 回调:主线程之外也可能被调 ⇒ 解码触点数组后交给统一的 `handleContactFrame`。
@@ -1265,11 +1357,37 @@ final class ThreeFingerTap {
         let frameTime = CFAbsoluteTimeGetCurrent()
         let detectorKey = String(devKey)
         var shouldScheduleStageDrain = false
+        var stageClaimLog: String?
 
         feedLock.lock()
         guard started else {
             feedLock.unlock()
             return
+        }
+        lastDeviceFrameAt[detectorKey] = frameTime
+        if frameTime - lastPrunedDevicesAt >= 1.0 {
+            lastPrunedDevicesAt = frameTime
+            let staleKeys = lastDeviceFrameAt.compactMap { key, lastAt in
+                (key != detectorKey && frameTime - lastAt > 3.0) ? key : nil
+            }
+            var didPruneStageState = false
+            for key in staleKeys {
+                lastDeviceFrameAt.removeValue(forKey: key)
+                if stageSwipeDetectors.removeValue(forKey: key) != nil {
+                    didPruneStageState = true
+                }
+                stageSwipeSuppressedDevices.remove(key)
+                if let devID = UInt64(key) {
+                    presses.removeValue(forKey: devID)
+                }
+                if activeStageSwipeDeviceKey == key {
+                    activeStageSwipeDeviceKey = nil
+                    didPruneStageState = true
+                }
+            }
+            if didPruneStageState {
+                stageStateEpoch &+= 1
+            }
         }
         if !contacts.isEmpty {
             TrackpadProfileStore.recordActive(kind)
@@ -1281,8 +1399,11 @@ final class ThreeFingerTap {
         if mtDeliveryDead { mtDeliveryDead = false }
         if deferredRelaunchNotice { deferredRelaunchNotice = false }
 
+        var skipTapRound = false
         if stageActive {
+            let hasActiveFinger = Self.hasActiveSwipeFinger(contacts)
             var detector = stageSwipeDetectors[detectorKey] ?? StageSwipeDetector()
+            let wasClaimed = detector.isClaimed
             let swipeEvent = detector.feed(
                 contacts: contacts,
                 time: frameTime,
@@ -1293,50 +1414,115 @@ final class ThreeFingerTap {
             )
             stageSwipeDetectors[detectorKey] = detector
 
-            if detector.isClaimed || swipeEvent != .none {
-                stageSwipeSuppressedDevices.insert(detectorKey)
-                presses[devKey]?.markFired()
-                presses[devKey]?.endRound()
+            // 丢抬手帧 / staleTimeout 静默复位：detector 从 claimed 回到未 claimed 且未发终态事件 ⇒ 推进 epoch 复位主线程拦截态
+            if wasClaimed && !detector.isClaimed && swipeEvent == .none {
+                if activeStageSwipeDeviceKey == detectorKey {
+                    activeStageSwipeDeviceKey = nil
+                }
+                stageStateEpoch &+= 1
             }
 
-            switch swipeEvent {
+            var eventToEnqueue: StageSwipeEvent = .none
+            if swipeEvent != .none {
+                let isTerminal: Bool
+                switch swipeEvent {
+                case .commitOpen, .cancelOpen, .commitOpenExpose, .cancelOpenExpose, .commitDismiss:
+                    isTerminal = true
+                case .interactiveProgress, .interactiveExposeProgress, .none:
+                    isTerminal = false
+                }
+
+                if let owner = activeStageSwipeDeviceKey, owner != detectorKey {
+                    // 另一块触控板正持有活跃 Stage 手势，忽略竞争设备输出
+                    eventToEnqueue = .none
+                } else {
+                    if activeStageSwipeDeviceKey == nil {
+                        let activeContacts = contacts.filter { $0.state >= 1 && $0.state <= 4 }
+                        let maxMajor = activeContacts.map(\.majorAxis).max() ?? 0
+                        let minSize = activeContacts.map(\.size).min() ?? 0
+                        stageClaimLog = String(
+                            format: "[Stage手势] 认领设备=%@ 事件=%@ 指=%d maxMajor=%.1f minSize=%.2f",
+                            detectorKey, Self.stageSwipeEventLabel(swipeEvent),
+                            activeContacts.count, maxMajor, minSize
+                        )
+                        if !isTerminal {
+                            activeStageSwipeDeviceKey = detectorKey
+                        }
+                    } else if isTerminal {
+                        activeStageSwipeDeviceKey = nil
+                    }
+                    eventToEnqueue = swipeEvent
+                }
+            }
+
+            if detector.isClaimed {
+                stageSwipeSuppressedDevices.insert(detectorKey)
+                presses[devKey]?.endRound()
+                skipTapRound = true
+            } else if swipeEvent != .none {
+                if hasActiveFinger {
+                    stageSwipeSuppressedDevices.insert(detectorKey)
+                } else {
+                    stageSwipeSuppressedDevices.remove(detectorKey)
+                }
+                presses[devKey]?.endRound()
+                skipTapRound = true
+            } else if stageSwipeSuppressedDevices.contains(detectorKey) {
+                if !hasActiveFinger {
+                    stageSwipeSuppressedDevices.remove(detectorKey)
+                    if activeStageSwipeDeviceKey == detectorKey {
+                        activeStageSwipeDeviceKey = nil
+                    }
+                    presses[devKey]?.endRound()
+                }
+                skipTapRound = true
+            } else if activeStageSwipeDeviceKey == detectorKey && !hasActiveFinger {
+                activeStageSwipeDeviceKey = nil
+            }
+
+            switch eventToEnqueue {
             case .none:
                 break
             case .interactiveProgress:
                 if case .interactiveProgress = pendingStageEvents.last {
-                    pendingStageEvents[pendingStageEvents.count - 1] = swipeEvent
+                    pendingStageEvents[pendingStageEvents.count - 1] = eventToEnqueue
                 } else {
-                    pendingStageEvents.append(swipeEvent)
+                    pendingStageEvents.append(eventToEnqueue)
                 }
             case .interactiveExposeProgress:
                 if case .interactiveExposeProgress = pendingStageEvents.last {
-                    pendingStageEvents[pendingStageEvents.count - 1] = swipeEvent
+                    pendingStageEvents[pendingStageEvents.count - 1] = eventToEnqueue
                 } else {
-                    pendingStageEvents.append(swipeEvent)
+                    pendingStageEvents.append(eventToEnqueue)
                 }
             case .commitOpen, .cancelOpen, .commitOpenExpose, .cancelOpenExpose, .commitDismiss:
-                pendingStageEvents.append(swipeEvent)
+                pendingStageEvents.append(eventToEnqueue)
             }
             if !stageEventDrainScheduled && !pendingStageEvents.isEmpty {
                 stageEventDrainScheduled = true
                 shouldScheduleStageDrain = true
             }
-        } else if !stageSwipeDetectors.isEmpty || !stageSwipeSuppressedDevices.isEmpty || !pendingStageEvents.isEmpty {
+        } else if !stageSwipeDetectors.isEmpty
+                    || !stageSwipeSuppressedDevices.isEmpty
+                    || !pendingStageEvents.isEmpty
+                    || activeStageSwipeDeviceKey != nil {
             stageSwipeDetectors.removeAll()
             stageSwipeSuppressedDevices.removeAll()
             pendingStageEvents.removeAll()
             stageEventDrainScheduled = false
+            activeStageSwipeDeviceKey = nil
+            stageStateEpoch &+= 1
         }
 
-        let isStageSuppressed = stageSwipeSuppressedDevices.contains(detectorKey)
+        if skipTapRound {
+            feedLock.unlock()
+            if let stageClaimLog { glog(stageClaimLog) }
+            dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
+            return
+        }
+
         let touching = presses[devKey, default: Press()].feed(contacts: contacts)
         if touching > 0 {
-            if isStageSuppressed {
-                presses[devKey]?.markFired()
-                feedLock.unlock()
-                dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
-                return
-            }
             // ★★ 2026-11-25 唤起延迟修复(根因与线程纪律见 `CaptureSessionProbe.prewarmAsync` 的头注):
             //   三指轻点从**按下**到**抬手**天然有 50–180ms 的窗口 —— 趁这段时间把截图裁决的证据
             //   在**后台**采好,抬手判卷那一步就稳定命中热缓存 ⇒ 不再在主线程同步查窗口服务器
@@ -1353,12 +1539,7 @@ final class ThreeFingerTap {
             //   "按住"这个意图改由时长窗口 `pressHoldRange` 在抬手时认领 ✓
             //   (LumaRing 的原文只剩一句:`if (!activeCount) { fire = matched && ... }` ✓)
             feedLock.unlock()
-            dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
-            return
-        }
-        if stageSwipeSuppressedDevices.remove(detectorKey) != nil {
-            presses[devKey]?.endRound()
-            feedLock.unlock()
+            if let stageClaimLog { glog(stageClaimLog) }
             dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
             return
         }
@@ -1391,6 +1572,7 @@ final class ThreeFingerTap {
         }
         presses[devKey]?.endRound()          // 再清账(id 跨轮累计 ⇒ 手指数算成 11 ✗)
         feedLock.unlock()
+        if let stageClaimLog { glog(stageClaimLog) }
         dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
         if case .rejected(let reason) = outcome, reason.isEmpty {
             return
@@ -1467,6 +1649,19 @@ final class ThreeFingerTap {
         }
     }
 
+    private func stageSwipeOpenBlockReason(externalCheck: (() -> String?)?) -> String? {
+        if activeDragEvidenceForStageSwipe() {
+            return "拖拽进行中"
+        }
+        if NSEvent.pressedMouseButtons != 0 {
+            return "鼠标按键按住"
+        }
+        if !NSEvent.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            return "修饰键按住"
+        }
+        return externalCheck?()
+    }
+
     /// 主线程按严格 FIFO 队列排空 Stage 上滑/下滑事件（仅队尾连续同类进度合并），杜绝跨轮次乱序。
     private func dispatchStageSwipeOutputs(scheduleDrain: Bool) {
         guard scheduleDrain else { return }
@@ -1477,11 +1672,65 @@ final class ThreeFingerTap {
             self.pendingStageEvents.removeAll(keepingCapacity: true)
             self.stageEventDrainScheduled = false
             let handler = self.onStageSwipeEvent
+            let blockCheck = self.shouldBlockStageSwipeOpen
+            let overlayModeCheck = self.stageOverlayMode
+            let visibleCheck = self.isStageVisible
             let active = self.started
+            let epoch = self.stageStateEpoch
             self.feedLock.unlock()
+
+            if epoch != self.lastDrainedStageEpoch {
+                self.lastDrainedStageEpoch = epoch
+                self.stageOpenBlockedThisRound = false
+                self.stageOpenBlockedAt = 0
+                self.stageOpenRoundActive = false
+            }
             guard active, !batch.isEmpty else { return }
+
+            let staleTimeout = StageSwipeDetector.Policy().staleTimeout
             for ev in batch {
-                handler?(ev)
+                switch ev {
+                case .none:
+                    continue
+                case .commitDismiss:
+                    // 收起已展开的 Stage 覆层永远不可拦截
+                    self.stageOpenBlockedThisRound = false
+                    self.stageOpenBlockedAt = 0
+                    self.stageOpenRoundActive = false
+                    handler?(ev)
+                case .interactiveProgress, .interactiveExposeProgress:
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if self.stageOpenBlockedThisRound {
+                        if self.stageOpenBlockedAt > 0 && now - self.stageOpenBlockedAt > staleTimeout {
+                            self.stageOpenBlockedThisRound = false
+                            self.stageOpenBlockedAt = 0
+                            self.stageOpenRoundActive = false
+                        } else {
+                            continue
+                        }
+                    }
+                    let currentMode: StageOverlayMode = overlayModeCheck?()
+                        ?? ((visibleCheck?() ?? false) ? .workbench : .none)
+                    if !self.stageOpenRoundActive && currentMode == .none {
+                        if let reason = self.stageSwipeOpenBlockReason(externalCheck: blockCheck) {
+                            self.stageOpenBlockedThisRound = true
+                            self.stageOpenBlockedAt = now
+                            self.stageOpenRoundActive = false
+                            glog("[Stage手势] 拦截开启: \(reason)")
+                            continue
+                        }
+                        self.stageOpenRoundActive = true
+                    }
+                    handler?(ev)
+                case .commitOpen, .cancelOpen, .commitOpenExpose, .cancelOpenExpose:
+                    let wasBlocked = self.stageOpenBlockedThisRound
+                    self.stageOpenBlockedThisRound = false
+                    self.stageOpenBlockedAt = 0
+                    self.stageOpenRoundActive = false
+                    if !wasBlocked {
+                        handler?(ev)
+                    }
+                }
             }
         }
     }

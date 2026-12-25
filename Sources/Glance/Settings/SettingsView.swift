@@ -252,12 +252,12 @@ struct SettingsView: View {
             systemReduced = MotionPolicy.systemReduced
             liveTier = Double(LivePreviewPool.tierFps)
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind
-            isThreeFingerDragEnabled = Self.readTrackpadThreeFingerDragEnabled()
+            refreshStageThreeFingerDragState()
             stageTakeoverAppExposeSwipe = StagePolicy.isAppExposeTakeoverEnabled()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind
-            isThreeFingerDragEnabled = Self.readTrackpadThreeFingerDragEnabled()
+            refreshStageThreeFingerDragState()
             stageTakeoverAppExposeSwipe = StagePolicy.isAppExposeTakeoverEnabled()
         }
         .onReceive(NotificationCenter.default.publisher(for: TrackpadProfileStore.activeKindDidChangeNotification)) { _ in
@@ -835,7 +835,7 @@ struct SettingsView: View {
                     BeamSwitch(isOn: $fourFingerTapLaunchRing)
                 }
                 SettingsRow(title: "禁用手势的应用",
-                            desc: "这些 App 在前台时忽略三指与四指点按，避免与画布、游戏或远程桌面手势冲突。",
+                            desc: "这些 App 在前台时忽略三指/四指点按与上下滑手势，避免与画布、游戏或远程桌面手势冲突。",
                             hairline: false) {
                     listCountButton(.gestureBlacklist)
                 }
@@ -1034,6 +1034,14 @@ struct SettingsView: View {
         )
     }
 
+    private func refreshStageThreeFingerDragState() {
+        let updated = Self.readTrackpadThreeFingerDragEnabled()
+        if updated != isThreeFingerDragEnabled {
+            isThreeFingerDragEnabled = updated
+            NotificationCenter.default.post(name: .glanceStageGestureTakeoverDidChange, object: nil)
+        }
+    }
+
     /// 纯只读检测内建与蓝牙触控板是否开启了系统「三指拖移」，绝不引入输入接管层类型。
     private static func readTrackpadThreeFingerDragEnabled() -> Bool {
         let domains = [
@@ -1041,6 +1049,7 @@ struct SettingsView: View {
             "com.apple.driver.AppleBluetoothMultitouch.trackpad",
         ]
         for domain in domains {
+            _ = CFPreferencesAppSynchronize(domain as CFString)
             guard let raw = CFPreferencesCopyAppValue("TrackpadThreeFingerDrag" as CFString, domain as CFString) else {
                 continue
             }
@@ -1165,7 +1174,7 @@ private struct LaunchListEditor: View {
             case .whitelist: "这些 App 不在 Dock 常驻也会进未启动环。"
             case .blacklist: "这些 App 即使 Dock 常驻也不进未启动环。"
             case .ringBlacklist: "在运行的 App 只要在这里,即使有窗也不进切换器。"
-            case .gestureBlacklist: "这些 App 在前台时忽略三指与四指点按，避免与画布、游戏或远程桌面手势冲突。"
+            case .gestureBlacklist: "这些 App 在前台时忽略三指/四指点按与上下滑手势，避免与画布、游戏或远程桌面手势冲突。"
             }
         }
         var defaultsKey: String {

@@ -56,6 +56,11 @@ private final class LaunchGate {
     var memoryPressureSource: DispatchSourceMemoryPressure?
     var reopenObserver: NSObjectProtocol?
     var stageGestureTakeoverObserver: NSObjectProtocol?
+    var didBecomeActiveObserver: NSObjectProtocol?
+    var userDefaultsObserver: NSObjectProtocol?
+    var stageSyncWorkItem: DispatchWorkItem?
+    var isSyncingStageGestureTakeover = false
+    var lastStageGesturePrefs: (mc: Bool, expose: Bool, fingers: StageSwipeFingers)?
 
     func stopSystemListeners() {
         memoryPressureSource?.cancel()
@@ -67,6 +72,8 @@ private final class LaunchGate {
         wakeObservers.removeAll()
         wakeVerifyWorkItem?.cancel()
         wakeVerifyWorkItem = nil
+        stageSyncWorkItem?.cancel()
+        stageSyncWorkItem = nil
         if let reopenObserver {
             DistributedNotificationCenter.default().removeObserver(reopenObserver)
             self.reopenObserver = nil
@@ -74,6 +81,14 @@ private final class LaunchGate {
         if let stageGestureTakeoverObserver {
             NotificationCenter.default.removeObserver(stageGestureTakeoverObserver)
             self.stageGestureTakeoverObserver = nil
+        }
+        if let didBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(didBecomeActiveObserver)
+            self.didBecomeActiveObserver = nil
+        }
+        if let userDefaultsObserver {
+            NotificationCenter.default.removeObserver(userDefaultsObserver)
+            self.userDefaultsObserver = nil
         }
     }
 }
@@ -185,7 +200,7 @@ struct GlanceApp: App {
         .onChange(of: permissions.allGranted) { _, granted in
             if granted {
                 hotkeys.start(); scheduleWarmup()
-                ThreeFingerTap.shared.refreshStageSwipeConfig()
+                syncStageGestureTakeover(permissionsGranted: true)
                 ThreeFingerTap.shared.start()
                 if self.permissionWindowShown && Keys.onboardingCompleted {
                     dismissWindow(id: "permissions")
@@ -193,6 +208,7 @@ struct GlanceApp: App {
                 }
             } else {
                 hotkeys.closePermissionGate()
+                syncStageGestureTakeover(permissionsGranted: false)
                 if stageController.isVisible || stageController.isInteractiveOverlayVisible {
                     stageController.dismiss()
                 }
@@ -203,9 +219,10 @@ struct GlanceApp: App {
             syncDockSubsystem(permissionsGranted: granted)
         }
         // ★ 冷启动 TCC 暖机复核落定那一拍收口：复核期间若一直缺权，allGranted false→false
-        //   不会触发上面的 onChange，必须在这里把原生 Dock 还原。
+        //   不会触发上面的 onChange，必须在这里把原生 Dock 与原生手势接管一并还原。
         .onChange(of: permissions.isLaunchRechecking) { _, rechecking in
             guard !rechecking, !permissions.allGranted else { return }
+            syncStageGestureTakeover(permissionsGranted: false)
             syncDockSubsystem(permissionsGranted: false)
         }
         // 冷启动缺权:首次 refresh 后 launchGuideNeeded 翻 true ⇒ 这里弹
@@ -340,10 +357,12 @@ struct GlanceApp: App {
         NativeHotkeyGuards.install()
         NativeHotkeys.restoreAll()
         // 先于 Dock 恢复运行；若 Dock 同时开启，合并为单次 killall Dock 避免双闪
+        // 注意：脏标记自愈不受 TCC 门禁阻断，但主动应用接管必须等待权限齐备。
         var pendingDockReloadFromGesture = NativeGestureTakeover.recoverDirtyTakeoverOnLaunchIfNeeded(reloadDock: !Keys.isDockEnabled)
         let launchMcEnabled = StagePolicy.isTakeoverEnabled()
         let launchExposeEnabled = StagePolicy.isAppExposeTakeoverEnabled()
-        if launchMcEnabled || launchExposeEnabled {
+        launchGate.lastStageGesturePrefs = (launchMcEnabled, launchExposeEnabled, StagePolicy.swipeFingers())
+        if permissions.allGranted && (launchMcEnabled || launchExposeEnabled) {
             pendingDockReloadFromGesture = NativeGestureTakeover.apply(
                 missionControlEnabled: launchMcEnabled,
                 appExposeEnabled: launchExposeEnabled,
@@ -359,15 +378,51 @@ struct GlanceApp: App {
             Task { @MainActor in
                 let mcEnabled = StagePolicy.isTakeoverEnabled()
                 let exposeEnabled = StagePolicy.isAppExposeTakeoverEnabled()
-                NativeGestureTakeover.apply(
-                    missionControlEnabled: mcEnabled,
-                    appExposeEnabled: exposeEnabled,
-                    reloadDock: true
-                )
-                ThreeFingerTap.shared.refreshStageSwipeConfig()
+                syncStageGestureTakeover(permissionsGranted: permissions.allGranted)
                 if (mcEnabled || exposeEnabled) && permissions.allGranted {
                     ThreeFingerTap.shared.start()
                 }
+            }
+        }
+        launchGate.didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [permissions] _ in
+            Task { @MainActor in
+                syncStageGestureTakeover(permissionsGranted: permissions.allGranted)
+            }
+        }
+        launchGate.userDefaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [launchGate, permissions] _ in
+            Task { @MainActor in
+                guard !launchGate.isSyncingStageGestureTakeover else { return }
+                let current = (
+                    mc: StagePolicy.isTakeoverEnabled(),
+                    expose: StagePolicy.isAppExposeTakeoverEnabled(),
+                    fingers: StagePolicy.swipeFingers()
+                )
+                if let prev = launchGate.lastStageGesturePrefs,
+                   prev.mc == current.mc,
+                   prev.expose == current.expose,
+                   prev.fingers == current.fingers {
+                    return
+                }
+                launchGate.stageSyncWorkItem?.cancel()
+                let item = DispatchWorkItem {
+                    MainActor.assumeIsolated {
+                        syncStageGestureTakeover(permissionsGranted: permissions.allGranted)
+                        if (StagePolicy.isTakeoverEnabled() || StagePolicy.isAppExposeTakeoverEnabled())
+                            && permissions.allGranted {
+                            ThreeFingerTap.shared.start()
+                        }
+                    }
+                }
+                launchGate.stageSyncWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: item)
             }
         }
         permissions.refresh()
@@ -510,6 +565,20 @@ struct GlanceApp: App {
             stageController?.isInteractiveOverlayVisibleNonisolated ?? false
         }
         ThreeFingerTap.shared.stageSwipeRequiredFingers = { NativeGestureTakeover.effectiveFingerCount() }
+        ThreeFingerTap.shared.shouldBlockStageSwipeOpen = { [weak panelController] in
+            MainActor.assumeIsolated {
+                if let reason = ThreeFingerTap.stageSwipeBlockReasonForCapture() {
+                    return reason
+                }
+                if let reason = ThreeFingerTap.stageSwipeBlockReasonForFrontmostApp() {
+                    return reason
+                }
+                if panelController?.isStageActive == true {
+                    return "切换器面板开启中"
+                }
+                return nil
+            }
+        }
         ThreeFingerTap.shared.onStageSwipeEvent = { [weak stageController] event in
             stageController?.handleSwipeEvent(event)
         }
@@ -563,21 +632,16 @@ struct GlanceApp: App {
         ].map { name in
             wsCenter.addObserver(forName: name, object: nil, queue: .main) { [launchGate, permissions] _ in
                 Task { @MainActor in
+                    NativeGestureTakeover.synchronizeTrackpadDomains()
                     ThreeFingerTap.shared.refreshStageSwipeConfig()
                     launchGate.wakeVerifyWorkItem?.cancel()
                     let item = DispatchWorkItem {
-                        guard permissions.allGranted else { return }
-                        if Keys.isDockEnabled {
-                            NativeDockTakeover.verifyAndReapplyIfNeeded(glancePosition: Keys.currentDockPosition)
-                        }
-                        let mcEnabled = StagePolicy.isTakeoverEnabled()
-                        let exposeEnabled = StagePolicy.isAppExposeTakeoverEnabled()
-                        if mcEnabled || exposeEnabled {
-                            NativeGestureTakeover.apply(
-                                missionControlEnabled: mcEnabled,
-                                appExposeEnabled: exposeEnabled,
-                                reloadDock: true
-                            )
+                        MainActor.assumeIsolated {
+                            guard permissions.allGranted else { return }
+                            if Keys.isDockEnabled {
+                                NativeDockTakeover.verifyAndReapplyIfNeeded(glancePosition: Keys.currentDockPosition)
+                            }
+                            syncStageGestureTakeover(permissionsGranted: true)
                         }
                     }
                     launchGate.wakeVerifyWorkItem = item
@@ -647,6 +711,35 @@ struct GlanceApp: App {
         } else {
             dockController.dismissTrayOnly(reason: reason)
         }
+    }
+
+    /// 同步原生调度中心/Exposé 手势接管与 ThreeFingerTap 缓存配置（防 UserDefaults 自触发死循环，尊重冷启动 TCC 复核期）。
+    private func syncStageGestureTakeover(permissionsGranted: Bool, reloadDock: Bool = true) {
+        if !permissionsGranted && permissions.isLaunchRechecking {
+            return
+        }
+        launchGate.isSyncingStageGestureTakeover = true
+        defer { launchGate.isSyncingStageGestureTakeover = false }
+
+        let mcEnabled = StagePolicy.isTakeoverEnabled()
+        let exposeEnabled = StagePolicy.isAppExposeTakeoverEnabled()
+        launchGate.lastStageGesturePrefs = (mcEnabled, exposeEnabled, StagePolicy.swipeFingers())
+
+        if permissionsGranted && (mcEnabled || exposeEnabled) {
+            NativeGestureTakeover.apply(
+                missionControlEnabled: mcEnabled,
+                appExposeEnabled: exposeEnabled,
+                reloadDock: reloadDock
+            )
+        } else {
+            NativeGestureTakeover.apply(
+                missionControlEnabled: false,
+                appExposeEnabled: false,
+                reloadDock: reloadDock
+            )
+            NativeGestureTakeover.synchronizeTrackpadDomains()
+        }
+        ThreeFingerTap.shared.refreshStageSwipeConfig()
     }
 
     /// 同步原生程序坞接管与边缘传感器（权限缺失或开关关闭时立即停传感器并归还原生程序坞）。

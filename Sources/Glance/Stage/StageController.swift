@@ -207,7 +207,7 @@ final class StageController: ObservableObject {
             : .none
         interactiveVisibleLock.withLock { $0 = (visible: visible, mode: activeMode) }
 
-        let shouldCapture = (isVisible || isInteractiveSwiping || presentationProgress > 0.001) && !isDismissing
+        let shouldCapture = isVisible && !isDismissing
         if shouldCapture != lastKeyboardCaptureActive {
             lastKeyboardCaptureActive = shouldCapture
             onKeyboardCaptureChanged?(shouldCapture)
@@ -333,7 +333,7 @@ final class StageController: ObservableObject {
     private var lastSnapHapticAt: CFAbsoluteTime = 0
     private var lastLimitHapticAt: CFAbsoluteTime = 0
     private var wasAtDividerLimit = false
-    private var swipeBlockedThisRound = false
+    private var blockedSwipeMode: StageOverlayMode? = nil
     private var isDismissing = false
     private var lastKeyboardCaptureActive = false
     nonisolated private let interactiveVisibleLock = OSAllocatedUnfairLock<(visible: Bool, mode: StageOverlayMode)>(
@@ -500,7 +500,7 @@ final class StageController: ObservableObject {
     func open(initialProgress: CGFloat = 1.0) {
         flyInOverlayWindow?.cancel()
         isCommittingFlyIn = false
-        swipeBlockedThisRound = false
+        blockedSwipeMode = nil
         renderedSlotFrames.removeAll(keepingCapacity: true)
 
         guard let screen = currentCursorScreen() else { return }
@@ -545,7 +545,7 @@ final class StageController: ObservableObject {
     func openAppExpose(initialProgress: CGFloat = 1.0) {
         flyInOverlayWindow?.cancel()
         isCommittingFlyIn = false
-        swipeBlockedThisRound = false
+        blockedSwipeMode = nil
         renderedSlotFrames.removeAll(keepingCapacity: true)
 
         guard let screen = currentCursorScreen() else { return }
@@ -589,17 +589,30 @@ final class StageController: ObservableObject {
     }
 
     func dismiss(fastForCommit: Bool = false) {
+        performDismissTeardown(fastForCommit: fastForCommit, reason: "dismiss")
+    }
+
+    private func performDismissTeardown(fastForCommit: Bool, reason: String) {
+        let wasActive = isInteractiveOverlayVisible
+            || contextScreen != nil
+            || (overlayWindow?.isVisible == true && overlayWindow?.isPrewarming != true)
+        let prevMode = overlayMode
+        let prevScreen = contextScreen?.localizedName ?? "none"
+        let prevProgress = presentationProgress
+
         sessionGeneration &+= 1
+        let dismissGen = sessionGeneration
         cancelSessionEnrichment()
-        swipeBlockedThisRound = false
+        blockedSwipeMode = nil
         resetTransientInteractionState()
         clearBanner()
         if !fastForCommit {
             isCommittingFlyIn = false
         }
 
-        guard isInteractiveOverlayVisible || contextScreen != nil || overlayWindow?.isVisible == true else {
+        guard wasActive else {
             isDismissing = false
+            isInteractiveSwiping = false
             isVisible = false
             isCommittingFlyIn = false
             presentationProgress = 0
@@ -614,7 +627,8 @@ final class StageController: ObservableObject {
         isDismissing = true
         isInteractiveSwiping = false
         isVisible = false
-        if !fastForCommit && !MotionPolicy.reduced {
+        let shouldAnimateExit = !fastForCommit && !MotionPolicy.reduced && (overlayWindow?.willAnimateDismiss == true)
+        if shouldAnimateExit {
             entranceAnimator.setPhase(.exiting, animated: true)
         }
         syncInteractiveOverlayVisibleFlag()
@@ -622,32 +636,46 @@ final class StageController: ObservableObject {
             ? (MotionPolicy.reduced ? 0.06 : 0.10)
             : (MotionPolicy.reduced ? 0.07 : 0.16)
 
-        if let overlayWindow {
-            overlayWindow.dismissAnimated(duration: animateDuration) { [weak self] in
-                guard let self, self.isDismissing else { return }
-                self.isDismissing = false
-                self.isCommittingFlyIn = false
-                self.presentationProgress = 0
-                self.contextScreen = nil
-                self.contextProfileKey = nil
-                self.overlayMode = .none
-                self.clearExposeState()
-                self.entranceAnimator.setPhase(.presented, animated: false)
-                self.syncInteractiveOverlayVisibleFlag()
-                self.onDidDismiss?()
-            }
-        } else {
-            isDismissing = false
-            isCommittingFlyIn = false
-            presentationProgress = 0
-            contextScreen = nil
-            contextProfileKey = nil
-            overlayMode = .none
-            clearExposeState()
-            entranceAnimator.setPhase(.presented, animated: false)
-            syncInteractiveOverlayVisibleFlag()
-            onDidDismiss?()
+        glog("[Stage] \(reason) (mode=\(prevMode) · screen=\(prevScreen) · progress=\(String(format: "%.2f", prevProgress)) · fast=\(fastForCommit) · anim=\(shouldAnimateExit))")
+
+        let finish: () -> Void = { [weak self] in
+            guard let self, self.isDismissing, self.sessionGeneration == dismissGen else { return }
+            self.isDismissing = false
+            self.isVisible = false
+            self.isCommittingFlyIn = false
+            self.presentationProgress = 0
+            self.contextScreen = nil
+            self.contextProfileKey = nil
+            self.overlayMode = .none
+            self.clearExposeState()
+            self.entranceAnimator.setPhase(.presented, animated: false)
+            self.syncInteractiveOverlayVisibleFlag()
+            self.onDidDismiss?()
         }
+
+        if let overlayWindow {
+            overlayWindow.dismissAnimated(duration: animateDuration, completion: finish)
+        } else {
+            finish()
+        }
+    }
+
+    private func handleCancelOpen(mode: StageOverlayMode, label: String) {
+        if isVisible && overlayMode != mode {
+            if blockedSwipeMode == mode {
+                blockedSwipeMode = nil
+            }
+            glog("[Stage] 忽略跨模式 \(label) (当前模式=\(overlayMode))")
+            return
+        }
+        let wasBlocked = (blockedSwipeMode == mode)
+        let wasActive = isInteractiveOverlayVisible
+            || contextScreen != nil
+            || (overlayWindow?.isVisible == true && overlayWindow?.isPrewarming != true)
+        if wasBlocked && !wasActive {
+            glog("[Stage] \(label) (cleared-blocked)")
+        }
+        performDismissTeardown(fastForCommit: false, reason: label)
     }
 
     func handleSwipeEvent(_ event: StageSwipeEvent) {
@@ -656,45 +684,64 @@ final class StageController: ObservableObject {
             return
 
         case let .interactiveProgress(rawProgress):
-            if swipeBlockedThisRound { return }
+            if blockedSwipeMode == .workbench { return }
+            if blockedSwipeMode != nil { blockedSwipeMode = nil }
+            if isVisible && overlayMode != .workbench { return }
             let progress = max(0, min(1, CGFloat(rawProgress)))
-            if isCommittingFlyIn || flyInOverlayWindow?.isVisible == true {
-                flyInOverlayWindow?.cancel()
-            }
-            let wasDismissing = isDismissing
-            isCommittingFlyIn = false
-            isDismissing = false
-            isInteractiveSwiping = true
-            if (contextScreen == nil || wasDismissing || overlayMode != .workbench) && !isVisible {
-                renderedSlotFrames.removeAll(keepingCapacity: true)
-                guard let screen = currentCursorScreen() else { return }
-                guard prepareSession(on: screen) else {
-                    swipeBlockedThisRound = true
-                    isInteractiveSwiping = false
-                    syncInteractiveOverlayVisibleFlag()
+            if (contextScreen == nil || isDismissing || overlayMode != .workbench) && !isVisible {
+                let wasDismissing = isDismissing
+                guard let screen = currentCursorScreen() else {
+                    blockedSwipeMode = .workbench
+                    if wasDismissing && overlayWindow?.isVisible != true {
+                        performDismissTeardown(fastForCommit: false, reason: "dismiss(no-screen)")
+                    }
                     return
                 }
+                guard prepareSession(on: screen) else {
+                    blockedSwipeMode = .workbench
+                    if wasDismissing && overlayWindow?.isVisible != true {
+                        performDismissTeardown(fastForCommit: false, reason: "dismiss(swipe-blocked)")
+                    }
+                    return
+                }
+                if isCommittingFlyIn || flyInOverlayWindow?.isVisible == true {
+                    flyInOverlayWindow?.cancel()
+                }
+                isCommittingFlyIn = false
+                isDismissing = false
+                isInteractiveSwiping = true
+                renderedSlotFrames.removeAll(keepingCapacity: true)
                 presentationProgress = progress
                 let window = ensureOverlayWindow()
                 let swipeGen = sessionGeneration
-                // `.nonactivatingPanel` 设 `makeKey: true` 不会激活 Glance 进程，却能让 macOS 26 `.glassEffect`
-                // 从跟手第 1 帧起即处于一致的激活玻璃态，消除松手 `.commitOpen` 时从非激活态猛跳的材质闪烁；
+                // 跟手未提交阶段保持 `makeKey: false`，避免轻划取消时抢走用户正在输入窗口的焦点；
+                // 待松手 `.commitOpen` 时再调用 `makeKeyWindowIfNeeded()` 升级为 key window。
                 // 首帧透明度兜底 ≥ 0.02，避免 WindowServer 将 `0.0` 窗口判为不可见并跳过首帧布局。
-                window.present(on: screen, initialAlpha: max(0.02, progress), initialProgress: progress, makeKey: true)
+                window.present(on: screen, initialAlpha: max(0.02, progress), initialProgress: progress, makeKey: false)
                 syncInteractiveOverlayVisibleFlag()
                 scheduleEntranceMorph(generation: swipeGen)
             } else {
+                if isCommittingFlyIn || flyInOverlayWindow?.isVisible == true {
+                    flyInOverlayWindow?.cancel()
+                }
+                isCommittingFlyIn = false
+                isDismissing = false
+                isInteractiveSwiping = true
                 presentationProgress = progress
                 overlayWindow?.setInteractiveProgress(max(0.02, progress))
             }
 
         case .commitOpen:
-            let blocked = swipeBlockedThisRound
-            swipeBlockedThisRound = false
+            let blocked = (blockedSwipeMode == .workbench)
+            blockedSwipeMode = nil
             if blocked { return }
+            if overlayMode != .workbench && overlayMode != .none {
+                glog("[Stage] 忽略跨模式 commitOpen (当前模式=\(overlayMode))")
+                return
+            }
             flyInOverlayWindow?.cancel()
             isCommittingFlyIn = false
-            guard let targetScreen = contextScreen else {
+            guard overlayMode == .workbench, let targetScreen = contextScreen else {
                 open(initialProgress: 1.0)
                 return
             }
@@ -703,6 +750,7 @@ final class StageController: ObservableObject {
             isVisible = true
             presentationProgress = 1.0
             let commitGen = sessionGeneration
+            glog("[Stage] commitOpen (\(targetScreen.localizedName) · 窗数=\(poolWindows.count))")
             if let overlayWindow {
                 if !overlayWindow.isVisible {
                     overlayWindow.present(on: targetScreen, initialAlpha: max(0.02, overlayWindow.alphaValue), makeKey: true)
@@ -732,97 +780,64 @@ final class StageController: ObservableObject {
             syncInteractiveOverlayVisibleFlag()
 
         case .cancelOpen:
-            sessionGeneration &+= 1
-            cancelSessionEnrichment()
-            swipeBlockedThisRound = false
-            isInteractiveSwiping = false
-            resetTransientInteractionState()
-            clearBanner()
-            guard isInteractiveOverlayVisible || contextScreen != nil || overlayWindow?.isVisible == true else {
-                isDismissing = false
-                isVisible = false
-                isCommittingFlyIn = false
-                presentationProgress = 0
-                contextScreen = nil
-                contextProfileKey = nil
-                overlayMode = .none
-                clearExposeState()
-                syncInteractiveOverlayVisibleFlag()
-                return
-            }
-            isDismissing = true
-            isVisible = false
-            if !MotionPolicy.reduced {
-                entranceAnimator.setPhase(.exiting, animated: true)
-            }
-            syncInteractiveOverlayVisibleFlag()
-            let duration = MotionPolicy.reduced ? 0.07 : 0.16
-            if let overlayWindow {
-                overlayWindow.dismissAnimated(duration: duration) { [weak self] in
-                    guard let self, self.isDismissing else { return }
-                    self.isDismissing = false
-                    self.isVisible = false
-                    self.isCommittingFlyIn = false
-                    self.presentationProgress = 0
-                    self.contextScreen = nil
-                    self.contextProfileKey = nil
-                    self.overlayMode = .none
-                    self.clearExposeState()
-                    self.entranceAnimator.setPhase(.presented, animated: false)
-                    self.syncInteractiveOverlayVisibleFlag()
-                    self.onDidDismiss?()
-                }
-            } else {
-                isDismissing = false
-                isVisible = false
-                isCommittingFlyIn = false
-                presentationProgress = 0
-                contextScreen = nil
-                contextProfileKey = nil
-                overlayMode = .none
-                clearExposeState()
-                entranceAnimator.setPhase(.presented, animated: false)
-                syncInteractiveOverlayVisibleFlag()
-                onDidDismiss?()
-            }
+            handleCancelOpen(mode: .workbench, label: "cancelOpen")
 
         case let .interactiveExposeProgress(rawProgress):
-            if swipeBlockedThisRound { return }
+            if blockedSwipeMode == .appExpose { return }
+            if blockedSwipeMode != nil { blockedSwipeMode = nil }
+            if isVisible && overlayMode != .appExpose { return }
             let progress = max(0, min(1, CGFloat(rawProgress)))
-            if isCommittingFlyIn || flyInOverlayWindow?.isVisible == true {
-                flyInOverlayWindow?.cancel()
-            }
-            let wasDismissing = isDismissing
-            isCommittingFlyIn = false
-            isDismissing = false
-            isInteractiveSwiping = true
-            if (contextScreen == nil || wasDismissing || overlayMode != .appExpose) && !isVisible {
-                renderedSlotFrames.removeAll(keepingCapacity: true)
-                guard let screen = currentCursorScreen() else { return }
-                guard prepareAppExposeSession(on: screen) else {
-                    swipeBlockedThisRound = true
-                    isInteractiveSwiping = false
-                    syncInteractiveOverlayVisibleFlag()
+            if (contextScreen == nil || isDismissing || overlayMode != .appExpose) && !isVisible {
+                let wasDismissing = isDismissing
+                guard let screen = currentCursorScreen() else {
+                    blockedSwipeMode = .appExpose
+                    if wasDismissing && overlayWindow?.isVisible != true {
+                        performDismissTeardown(fastForCommit: false, reason: "dismiss(no-screen)")
+                    }
                     return
                 }
+                guard prepareAppExposeSession(on: screen) else {
+                    blockedSwipeMode = .appExpose
+                    if wasDismissing && overlayWindow?.isVisible != true {
+                        performDismissTeardown(fastForCommit: false, reason: "dismiss(expose-blocked)")
+                    }
+                    return
+                }
+                if isCommittingFlyIn || flyInOverlayWindow?.isVisible == true {
+                    flyInOverlayWindow?.cancel()
+                }
+                isCommittingFlyIn = false
+                isDismissing = false
+                isInteractiveSwiping = true
+                renderedSlotFrames.removeAll(keepingCapacity: true)
                 presentationProgress = progress
                 let window = ensureOverlayWindow()
                 let swipeGen = sessionGeneration
-                window.present(on: screen, initialAlpha: max(0.02, progress), initialProgress: progress, makeKey: true)
+                window.present(on: screen, initialAlpha: max(0.02, progress), initialProgress: progress, makeKey: false)
                 syncInteractiveOverlayVisibleFlag()
                 scheduleEntranceMorph(generation: swipeGen)
             } else {
+                if isCommittingFlyIn || flyInOverlayWindow?.isVisible == true {
+                    flyInOverlayWindow?.cancel()
+                }
+                isCommittingFlyIn = false
+                isDismissing = false
+                isInteractiveSwiping = true
                 presentationProgress = progress
                 overlayWindow?.setInteractiveProgress(max(0.02, progress))
             }
 
         case .commitOpenExpose:
-            let blocked = swipeBlockedThisRound
-            swipeBlockedThisRound = false
+            let blocked = (blockedSwipeMode == .appExpose)
+            blockedSwipeMode = nil
             if blocked { return }
+            if overlayMode != .appExpose && overlayMode != .none {
+                glog("[Stage] 忽略跨模式 commitOpenExpose (当前模式=\(overlayMode))")
+                return
+            }
             flyInOverlayWindow?.cancel()
             isCommittingFlyIn = false
-            guard let targetScreen = contextScreen else {
+            guard overlayMode == .appExpose, let targetScreen = contextScreen else {
                 openAppExpose(initialProgress: 1.0)
                 return
             }
@@ -831,6 +846,7 @@ final class StageController: ObservableObject {
             isVisible = true
             presentationProgress = 1.0
             let commitGen = sessionGeneration
+            glog("[Stage] commitOpenExpose (\(targetScreen.localizedName) · app=\(exposeAppName) · 窗数=\(displayedExposeWindows.count))")
             if let overlayWindow {
                 if !overlayWindow.isVisible {
                     overlayWindow.present(on: targetScreen, initialAlpha: max(0.02, overlayWindow.alphaValue), makeKey: true)
@@ -861,66 +877,14 @@ final class StageController: ObservableObject {
             syncInteractiveOverlayVisibleFlag()
 
         case .cancelOpenExpose:
-            sessionGeneration &+= 1
-            cancelSessionEnrichment()
-            swipeBlockedThisRound = false
-            isInteractiveSwiping = false
-            resetTransientInteractionState()
-            clearBanner()
-            guard isInteractiveOverlayVisible || contextScreen != nil || overlayWindow?.isVisible == true else {
-                isDismissing = false
-                isVisible = false
-                isCommittingFlyIn = false
-                presentationProgress = 0
-                contextScreen = nil
-                contextProfileKey = nil
-                overlayMode = .none
-                clearExposeState()
-                syncInteractiveOverlayVisibleFlag()
-                return
-            }
-            isDismissing = true
-            isVisible = false
-            if !MotionPolicy.reduced {
-                entranceAnimator.setPhase(.exiting, animated: true)
-            }
-            syncInteractiveOverlayVisibleFlag()
-            let duration = MotionPolicy.reduced ? 0.07 : 0.16
-            if let overlayWindow {
-                overlayWindow.dismissAnimated(duration: duration) { [weak self] in
-                    guard let self, self.isDismissing else { return }
-                    self.isDismissing = false
-                    self.isVisible = false
-                    self.isCommittingFlyIn = false
-                    self.presentationProgress = 0
-                    self.contextScreen = nil
-                    self.contextProfileKey = nil
-                    self.overlayMode = .none
-                    self.clearExposeState()
-                    self.entranceAnimator.setPhase(.presented, animated: false)
-                    self.syncInteractiveOverlayVisibleFlag()
-                    self.onDidDismiss?()
-                }
-            } else {
-                isDismissing = false
-                isVisible = false
-                isCommittingFlyIn = false
-                presentationProgress = 0
-                contextScreen = nil
-                contextProfileKey = nil
-                overlayMode = .none
-                clearExposeState()
-                entranceAnimator.setPhase(.presented, animated: false)
-                syncInteractiveOverlayVisibleFlag()
-                onDidDismiss?()
-            }
+            handleCancelOpen(mode: .appExpose, label: "cancelOpenExpose")
 
         case .commitDismiss:
-            swipeBlockedThisRound = false
-            if isVisible {
-                isDismissing = true
-                syncInteractiveOverlayVisibleFlag()
-                dismiss()
+            blockedSwipeMode = nil
+            if isInteractiveOverlayVisible
+                || contextScreen != nil
+                || (overlayWindow?.isVisible == true && overlayWindow?.isPrewarming != true) {
+                performDismissTeardown(fastForCommit: false, reason: "commitDismiss")
             }
         }
     }
@@ -940,7 +904,7 @@ final class StageController: ObservableObject {
         let windows = enumerateWindows(on: screen)
         if isScreenFullscreen(screen, visibleWindows: windows) {
             let text = "当前屏幕处于全屏桌面，按 ⌥F3 进入原生调度中心"
-            showBanner(text, isWarning: true)
+            glog("[Stage] 拦截快捷套用：全屏桌面 (\(screen.localizedName))")
             noticeWindow.show(text: text, on: screen)
             return
         }
@@ -1855,22 +1819,22 @@ final class StageController: ObservableObject {
 
     private func prepareSession(on screen: NSScreen) -> Bool {
         let t0 = CFAbsoluteTimeGetCurrent()
-        sessionGeneration &+= 1
-        let gen = sessionGeneration
-        cancelSessionEnrichment()
-        hasEntranceAnimationSettledForSnapshots = false
-        sessionUsedExposeFallback = false
-
         let fastSnapshot = WindowEnumerator.fastVisibleSnapshot(owning: screen)
         let tSnap = CFAbsoluteTimeGetCurrent()
         let fastWindows = buildStageWindowItems(from: fastSnapshot.groups)
         if isScreenFullscreen(screen, visibleWindows: fastWindows) {
             let text = "当前屏幕处于全屏桌面，按 ⌥F3 进入原生调度中心"
-            showBanner(text, isWarning: true)
+            glog("[Stage] 拦截打开工作台：全屏桌面 (\(screen.localizedName))")
             noticeWindow.show(text: text, on: screen)
             return false
         }
         let tFS = CFAbsoluteTimeGetCurrent()
+
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
+        cancelSessionEnrichment()
+        hasEntranceAnimationSettledForSnapshots = false
+        sessionUsedExposeFallback = false
 
         onWillOpen?()
         let tWill = CFAbsoluteTimeGetCurrent()
@@ -2042,6 +2006,10 @@ final class StageController: ObservableObject {
 
             // 1. 全屏 / 半屏以上覆盖交互层（Snapcut 截图选区与标注、系统 screencaptureui、微信截图、CleanShot 等）
             if bounds.width >= screenQuartz.width * 0.50 && bounds.height >= screenQuartz.height * 0.50 {
+                return true
+            }
+            // 1b. 非前台上下文菜单 / 状态栏弹出菜单（NSPopUpMenuWindowLevel == 101，即使较窄 < 420pt 也需要键盘方向键/回车/Esc）
+            if layer == 101 {
                 return true
             }
             // 2. 屏幕水平居中的宽幅启动器/弹窗（Spotlight、Raycast、Alfred、1Password 等）
@@ -2457,21 +2425,21 @@ final class StageController: ObservableObject {
     // MARK: - 聚焦窗格（当前 App 全窗平铺）
 
     private func prepareAppExposeSession(on screen: NSScreen) -> Bool {
-        sessionGeneration &+= 1
-        let gen = sessionGeneration
-        cancelSessionEnrichment()
-        hasEntranceAnimationSettledForSnapshots = false
-        sessionUsedExposeFallback = false
-
         let fastSnapshot = WindowEnumerator.fastVisibleSnapshot(owning: screen)
         let screenName = screen.localizedName
         let fastWindows = buildStageWindowItems(from: fastSnapshot.groups, screenName: screenName)
         if isScreenFullscreen(screen, visibleWindows: fastWindows) {
             let text = "当前屏幕处于全屏桌面，按 ⌥F3 进入原生调度中心"
-            showBanner(text, isWarning: true)
+            glog("[Stage] 拦截打开聚焦窗格：全屏桌面 (\(screenName))")
             noticeWindow.show(text: text, on: screen)
             return false
         }
+
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
+        cancelSessionEnrichment()
+        hasEntranceAnimationSettledForSnapshots = false
+        sessionUsedExposeFallback = false
 
         onWillOpen?()
         if overlayMode != .appExpose {
@@ -3427,7 +3395,7 @@ final class StageController: ObservableObject {
         hasMultipleScreens = NSScreen.screens.count > 1
         flyInOverlayWindow?.cancel()
         isCommittingFlyIn = false
-        swipeBlockedThisRound = false
+        blockedSwipeMode = nil
         undoBatchByDisplayKey.removeAll()
         activeUndoBatchID = nil
         cachedVisibleByDisplayKey.removeAll()

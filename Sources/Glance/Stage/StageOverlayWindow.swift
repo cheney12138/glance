@@ -353,14 +353,20 @@ final class StageOverlayWindow: NSPanel {
         displayLink = link
     }
 
+    /// 是否会在 `dismissAnimated` 中实际播放淡出动画（与 `dismissAnimated` 内部短路条件保持单一真源）。
+    var willAnimateDismiss: Bool {
+        max(0.0, min(1.0, alphaValue)) > 0.01 && isVisible && rootContainer.window != nil
+    }
+
     func dismissAnimated(duration: TimeInterval? = nil, slideDown: Bool = false, completion: (() -> Void)? = nil) {
         _ = slideDown
+        let shouldAnimate = willAnimateDismiss
         stopDisplayLink()
         animationGeneration &+= 1
         let gen = animationGeneration
         let resolvedDuration = max(0.016, duration ?? (MotionPolicy.reduced ? 0.07 : 0.16))
         let startAlpha = max(0.0, min(1.0, alphaValue))
-        guard startAlpha > 0.01, isVisible, rootContainer.window != nil else {
+        guard shouldAnimate else {
             applyVisualState(alpha: 0)
             orderOut(nil)
             completion?()
