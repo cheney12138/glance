@@ -623,6 +623,20 @@ enum PanelColors {
     static let dockFolderGlyph = dynamic(NSColor.black.withAlphaComponent(0.62), white(0.82))
     static let dockFolderGlyphHover = dynamic(NSColor.black.withAlphaComponent(0.80), white(0.96))
 
+    /// 环尾无底纯符号废纸篓动态色（方案 C：空态克制淡灰、满态/悬停提亮、悬停仅浮出微光底托）
+    static let dockTrashGlyphEmpty = dynamic(
+        NSColor(srgbRed: 30 / 255, green: 34 / 255, blue: 42 / 255, alpha: 0.62),
+        NSColor(srgbRed: 240 / 255, green: 244 / 255, blue: 252 / 255, alpha: 0.56)
+    )
+    static let dockTrashGlyphFull = dynamic(
+        NSColor(srgbRed: 24 / 255, green: 28 / 255, blue: 36 / 255, alpha: 0.84),
+        NSColor(srgbRed: 248 / 255, green: 250 / 255, blue: 255 / 255, alpha: 0.88)
+    )
+    static let dockTrashHoverFill = dynamic(
+        NSColor.black.withAlphaComponent(0.055),
+        NSColor.white.withAlphaComponent(0.095)
+    )
+
     /// macOS 14–25 降级液态玻璃补光令牌（macOS 26+ 由原生 `.glassEffect(.clear)` 承担，不触发）：
     /// · `puckLegacyDome`：上半弧柔光高光，补足缺少原生透镜折射时的玻璃通透立体感；
     /// · `puckLegacyFresnelPeak` / `Mid`：对角菲涅尔高光棱（左上/右下亮、其余柔收，对齐原生液态玻璃实测光路）；
@@ -1416,6 +1430,9 @@ final class FluidApertureHostView: NSView {
 /// Isolates inner SwiftUI updates (`rootView` swaps with zero animation so `Text` never detaches
 /// into floating crossfade ghosts) while driving translation, opacity, and horizontal scale with
 /// the exact same `FluidApertureHostView.makeSpring` `CASpringAnimation` as the preview card.
+/// When `morphsWidth` is true, smoothly interpolates container width in lockstep via native SwiftUI
+/// `_FrameLayout` animation around `horizontalAnchor` (`.trailing` / `.leading` / `.center`) without
+/// running a 120Hz Swift `Animatable` closure rebuild or squishing icons/capsule caps.
 struct FluidSlideHost<Content: View>: NSViewRepresentable {
     let canvasSize: CGSize
     let targetRect: CGRect
@@ -1425,10 +1442,41 @@ struct FluidSlideHost<Content: View>: NSViewRepresentable {
     let animate: Bool
     let snapEpoch: Int
     var canvasAnchorTop: Bool = false
-    @ViewBuilder let content: () -> Content
+    var horizontalAnchor: HorizontalAlignment = .center
+    var morphsWidth: Bool = false
+    var hitWidth: CGFloat? = nil
+    let content: () -> Content
+
+    init(
+        canvasSize: CGSize,
+        targetRect: CGRect,
+        targetOpacity: Double = 1.0,
+        targetScaleX: CGFloat = 1.0,
+        isInteractive: Bool = true,
+        animate: Bool,
+        snapEpoch: Int,
+        canvasAnchorTop: Bool = false,
+        horizontalAnchor: HorizontalAlignment = .center,
+        morphsWidth: Bool = false,
+        hitWidth: CGFloat? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.canvasSize = canvasSize
+        self.targetRect = targetRect
+        self.targetOpacity = targetOpacity
+        self.targetScaleX = targetScaleX
+        self.isInteractive = isInteractive
+        self.animate = animate
+        self.snapEpoch = snapEpoch
+        self.canvasAnchorTop = canvasAnchorTop
+        self.horizontalAnchor = horizontalAnchor
+        self.morphsWidth = morphsWidth
+        self.hitWidth = hitWidth
+        self.content = content
+    }
 
     func makeNSView(context: Context) -> FluidSlideHostView<Content> {
-        let view = FluidSlideHostView(content: content())
+        let view = FluidSlideHostView(content: content, morphsWidth: morphsWidth)
         view.update(
             canvasSize: canvasSize,
             targetRect: targetRect,
@@ -1438,7 +1486,9 @@ struct FluidSlideHost<Content: View>: NSViewRepresentable {
             animate: animate,
             snapEpoch: snapEpoch,
             canvasAnchorTop: canvasAnchorTop,
-            content: content()
+            horizontalAnchor: horizontalAnchor,
+            hitWidth: hitWidth,
+            content: content
         )
         return view
     }
@@ -1453,7 +1503,9 @@ struct FluidSlideHost<Content: View>: NSViewRepresentable {
             animate: animate,
             snapEpoch: snapEpoch,
             canvasAnchorTop: canvasAnchorTop,
-            content: content()
+            horizontalAnchor: horizontalAnchor,
+            hitWidth: hitWidth,
+            content: content
         )
     }
 }
@@ -1462,17 +1514,42 @@ final class FluidSlideHostView<Content: View>: NSView {
     private static var shadowPad: CGFloat { 12 }
 
     private struct PaddedRoot: View {
-        let content: Content
-        let size: CGSize
+        let content: () -> Content
+        let targetWidth: CGFloat
+        let slotWidth: CGFloat
+        let height: CGFloat
         let pad: CGFloat
+        let horizontalAnchor: HorizontalAlignment
+        let morphsWidth: Bool
+        let widthAnimation: Animation?
+        let snapEpoch: Int
+
+        private var alignment: Alignment {
+            switch horizontalAnchor {
+            case .leading: return .topLeading
+            case .trailing: return .topTrailing
+            default: return .top
+            }
+        }
 
         var body: some View {
-            content
-                .frame(width: size.width, height: size.height, alignment: .top)
-                .padding(pad)
+            Group {
+                if morphsWidth {
+                    content()
+                        .frame(width: targetWidth, height: height, alignment: alignment)
+                        .animation(widthAnimation, value: targetWidth)
+                        .id(snapEpoch)
+                } else {
+                    content()
+                        .frame(width: targetWidth, height: height, alignment: alignment)
+                }
+            }
+            .frame(width: slotWidth, height: height, alignment: alignment)
+            .padding(pad)
         }
     }
 
+    private let morphsWidth: Bool
     private let hostingView: NSHostingView<PaddedRoot>
     private var hasInitialized = false
     private var lastSnapEpoch = -1
@@ -1482,11 +1559,24 @@ final class FluidSlideHostView<Content: View>: NSView {
     private var lastHitRect: CGRect = .zero
     private var lastOpacity: Float = 1
     private var lastScaleX: CGFloat = 1
+    private var lastHorizontalAnchor: HorizontalAlignment = .center
+    private var highWaterWidth: CGFloat = 0
     private var isInteractive = true
 
-    init(content: Content) {
+    init(content: @escaping () -> Content, morphsWidth: Bool) {
+        self.morphsWidth = morphsWidth
         self.hostingView = NSHostingView(
-            rootView: PaddedRoot(content: content, size: CGSize(width: 1, height: 1), pad: Self.shadowPad)
+            rootView: PaddedRoot(
+                content: content,
+                targetWidth: 1,
+                slotWidth: 1,
+                height: 1,
+                pad: Self.shadowPad,
+                horizontalAnchor: .center,
+                morphsWidth: morphsWidth,
+                widthAnimation: nil,
+                snapEpoch: -1
+            )
         )
         super.init(frame: .zero)
         wantsLayer = true
@@ -1514,6 +1604,22 @@ final class FluidSlideHostView<Content: View>: NSView {
         return super.hitTest(point)
     }
 
+    private static func anchorX(
+        originX: CGFloat,
+        paddedWidth: CGFloat,
+        pad: CGFloat,
+        anchor: HorizontalAlignment
+    ) -> CGFloat {
+        switch anchor {
+        case .leading:
+            return originX + pad
+        case .trailing:
+            return originX + paddedWidth - pad
+        default:
+            return originX + paddedWidth / 2
+        }
+    }
+
     func update(
         canvasSize: CGSize,
         targetRect: CGRect,
@@ -1523,22 +1629,69 @@ final class FluidSlideHostView<Content: View>: NSView {
         animate: Bool,
         snapEpoch: Int,
         canvasAnchorTop: Bool,
-        content: Content
+        horizontalAnchor: HorizontalAlignment,
+        hitWidth: CGFloat?,
+        content: @escaping () -> Content
     ) {
         self.isInteractive = isInteractive
         let pad = Self.shadowPad
         let canvasH = max(canvasSize.height, 1)
         let w = max(targetRect.width, 1)
         let h = max(targetRect.height, 1)
-        let hitRect = CGRect(x: targetRect.minX, y: canvasH - targetRect.maxY, width: w, height: h)
-        let paddedFrame = hitRect.insetBy(dx: -pad, dy: -pad)
+        let shouldSnap = !hasInitialized
+            || snapEpoch != lastSnapEpoch
+            || horizontalAnchor != lastHorizontalAnchor
+            || !animate
+            || MotionPolicy.reduced
+
+        if !hasInitialized || snapEpoch != lastSnapEpoch || horizontalAnchor != lastHorizontalAnchor {
+            highWaterWidth = w
+        } else if morphsWidth {
+            highWaterWidth = max(highWaterWidth, w)
+        } else {
+            highWaterWidth = w
+        }
+
+        let slotWidth = morphsWidth ? max(highWaterWidth, w) : w
+        let effectiveHitW = max(hitWidth ?? w, w)
+        let hitMinX: CGFloat = switch horizontalAnchor {
+        case .leading:
+            targetRect.minX
+        case .trailing:
+            targetRect.maxX - effectiveHitW
+        default:
+            targetRect.midX - effectiveHitW / 2
+        }
+        let hitRect = CGRect(x: hitMinX, y: canvasH - targetRect.maxY, width: effectiveHitW, height: h)
+        let hostingOriginX: CGFloat = switch horizontalAnchor {
+        case .leading:
+            targetRect.minX
+        case .trailing:
+            targetRect.maxX - slotWidth
+        default:
+            targetRect.midX - slotWidth / 2
+        }
+        let hostingRect = CGRect(x: hostingOriginX, y: hitRect.minY, width: slotWidth, height: h)
+        let paddedFrame = hostingRect.insetBy(dx: -pad, dy: -pad)
         let paddedOrigin = paddedFrame.origin
         let paddedSize = paddedFrame.size
         let clampedOpacity = Float(min(max(targetOpacity, 0), 1))
         let clampedScaleX = max(targetScaleX, 0.01)
 
-        // 子 `NSHostingView` 拥有独立空事务：`Text` 文案替换严格在胶囊内部原地完成，不拆分悬空残影 ✓
-        hostingView.rootView = PaddedRoot(content: content, size: CGSize(width: w, height: h), pad: pad)
+        // 子 `NSHostingView` 拥有独立空事务：`Text` 文案替换严格在胶囊内部原地完成，不拆分悬空残影；
+        // 启用 `morphsWidth` 时仅由 SwiftUI 原生 `_FrameLayout` 沿同一 `slideSpring` 驱动宽度形变 ✓
+        let widthAnim: Animation? = (morphsWidth && !shouldSnap) ? PanelMotion.fluidMorphAnimation : nil
+        hostingView.rootView = PaddedRoot(
+            content: content,
+            targetWidth: w,
+            slotWidth: slotWidth,
+            height: h,
+            pad: pad,
+            horizontalAnchor: horizontalAnchor,
+            morphsWidth: morphsWidth,
+            widthAnimation: widthAnim,
+            snapEpoch: snapEpoch
+        )
         lastHitRect = hitRect
 
         guard let hostingLayer = hostingView.layer else {
@@ -1546,7 +1699,6 @@ final class FluidSlideHostView<Content: View>: NSView {
             return
         }
 
-        let shouldSnap = !hasInitialized || snapEpoch != lastSnapEpoch || !animate || MotionPolicy.reduced
         let geomChanged = abs(paddedOrigin.x - lastPaddedOrigin.x) > 0.5
             || abs(paddedOrigin.y - lastPaddedOrigin.y) > 0.5
             || abs(paddedSize.width - lastPaddedSize.width) > 0.5
@@ -1558,7 +1710,7 @@ final class FluidSlideHostView<Content: View>: NSView {
             : CATransform3DMakeScale(clampedScaleX, 1, 1)
 
         if shouldSnap {
-            if !hasInitialized || snapEpoch != lastSnapEpoch || geomChanged || opacityChanged || scaleChanged {
+            if !hasInitialized || snapEpoch != lastSnapEpoch || horizontalAnchor != lastHorizontalAnchor || geomChanged || opacityChanged || scaleChanged {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 hostingLayer.removeAnimation(forKey: "slideTx")
@@ -1577,17 +1729,34 @@ final class FluidSlideHostView<Content: View>: NSView {
             let curOpacity = pres?.opacity ?? hostingLayer.opacity
             let curScaleX = (pres?.value(forKeyPath: "transform.scale.x") as? CGFloat) ?? lastScaleX
 
-            var oldCenterX = lastPaddedOrigin.x + curTx + lastPaddedSize.width / 2
+            var oldAnchorX = Self.anchorX(
+                originX: lastPaddedOrigin.x + curTx,
+                paddedWidth: lastPaddedSize.width,
+                pad: pad,
+                anchor: horizontalAnchor
+            )
             var oldTopY = lastPaddedOrigin.y + curTy + lastPaddedSize.height
             if abs(canvasSize.width - lastCanvasSize.width) > 0.5, lastCanvasSize.width > 0 {
-                oldCenterX += (canvasSize.width - lastCanvasSize.width) / 2
+                switch horizontalAnchor {
+                case .leading:
+                    break
+                case .trailing:
+                    oldAnchorX += (canvasSize.width - lastCanvasSize.width)
+                default:
+                    oldAnchorX += (canvasSize.width - lastCanvasSize.width) / 2
+                }
             }
             if canvasAnchorTop, abs(canvasSize.height - lastCanvasSize.height) > 0.5, lastCanvasSize.height > 0 {
                 oldTopY += (canvasSize.height - lastCanvasSize.height)
             }
-            let newCenterX = paddedOrigin.x + paddedSize.width / 2
+            let newAnchorX = Self.anchorX(
+                originX: paddedOrigin.x,
+                paddedWidth: paddedSize.width,
+                pad: pad,
+                anchor: horizontalAnchor
+            )
             let newTopY = paddedOrigin.y + paddedSize.height
-            let startTx = oldCenterX - newCenterX
+            let startTx = oldAnchorX - newAnchorX
             let startTy = oldTopY - newTopY
 
             CATransaction.begin()
@@ -1630,6 +1799,7 @@ final class FluidSlideHostView<Content: View>: NSView {
         lastPaddedSize = paddedSize
         lastOpacity = clampedOpacity
         lastScaleX = clampedScaleX
+        lastHorizontalAnchor = horizontalAnchor
     }
 }
 

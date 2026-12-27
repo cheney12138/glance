@@ -54,8 +54,8 @@ struct DockStripView: View {
                         isVertical: true,
                         reduced: reducedMotion
                     ))
-                if controller.showsTailToggleButton {
-                    tailToggleSection
+                if controller.showsTailToggleButton || controller.showsTrashButton {
+                    tailToolsSection
                 }
             }
             .padding(.vertical, m.rowPadX)
@@ -69,8 +69,8 @@ struct DockStripView: View {
                         isVertical: false,
                         reduced: reducedMotion
                     ))
-                if controller.showsTailToggleButton {
-                    tailToggleSection
+                if controller.showsTailToggleButton || controller.showsTrashButton {
+                    tailToolsSection
                 }
             }
             .padding(.horizontal, m.rowPadX)
@@ -106,17 +106,20 @@ struct DockStripView: View {
 
                 let bundleID = slot.group.bundleID
                 let isHiddenForHandoff = (bundleID != nil && bundleID == controller.handoffHiddenBundleID)
+                let activePID = controller.contextMenuRunningPID ?? controller.appDropRunningPID ?? controller.hoveredAppPID
+                let isDropTarget = !slot.isExiting && controller.appDropRunningPID == slot.pid
                 DockRunningIconCell(
                     group: slot.group,
                     position: controller.position,
                     metrics: m,
-                    selected: !slot.isExiting && controller.hoveredAppPID == slot.pid,
+                    selected: !slot.isExiting && activePID == slot.pid,
                     // ★★ 2026-11-25 根因 C:后台图标落账的"令牌"。
                     //   本格子是纯值参数子视图 ⇒ 不递这个会变的值,SwiftUI 就会跳过 `body`,
                     //   真 logo 落了账也画不上屏,只能等 hover / 重开程序坞才变出来 ✗
                     iconRevision: controller.iconRevision,
                     attention: bundleID.flatMap { controller.attentionByBundleID[$0] },
-                    badgeLabel: bundleID.flatMap { controller.badgesByBundleID[$0] }
+                    badgeLabel: bundleID.flatMap { controller.badgesByBundleID[$0] },
+                    isDropTarget: isDropTarget
                 )
                 // 占位随 `progress` 伸缩：玻璃壳同时长缩，两边的总宽始终对得上 ✓
                 .frame(
@@ -149,6 +152,11 @@ struct DockStripView: View {
         if controller.launchables.isEmpty {
             emptyStateLabel("无后台或未启动")
         } else {
+            let activeLaunchIndex = controller.contextMenuLaunchID.flatMap { id in
+                controller.launchables.firstIndex { $0.id == id }
+            } ?? controller.appDropLaunchID.flatMap { id in
+                controller.launchables.firstIndex { $0.id == id }
+            } ?? controller.hoveredLaunchIndex
             let cells = ForEach(Array(controller.launchables.enumerated()), id: \.element.id) { index, app in
                 let showLeadingSeparator = index > 0
                     && !app.isWindowlessRunning
@@ -157,8 +165,9 @@ struct DockStripView: View {
                     app: app,
                     position: controller.position,
                     metrics: m,
-                    hovered: controller.hoveredLaunchIndex == index,
-                    showLeadingSeparator: showLeadingSeparator
+                    hovered: activeLaunchIndex == index,
+                    showLeadingSeparator: showLeadingSeparator,
+                    isDropTarget: controller.appDropLaunchID == app.id
                 )
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -205,7 +214,8 @@ struct DockStripView: View {
 
     private var runningPuck: some View {
         let slots = controller.runningSlots
-        let hoveredIdx = slots.firstIndex { !$0.isExiting && $0.pid == controller.hoveredAppPID }
+        let targetPID = controller.contextMenuRunningPID ?? controller.appDropRunningPID ?? controller.hoveredAppPID
+        let hoveredIdx = slots.firstIndex { !$0.isExiting && $0.pid == targetPID }
         // 偏移量 = 前面每一格**当前**占位的累加（不是下标 × pitch）：
         // 左侧有 App 正在退出、槽位正在收拢时，右侧选中的托底会跟着一起滑过去；
         // 无悬停时传 `nil`（绝不归零到第 0 格），避免下次悬停时从第一个 App 横穿飞过来 ✓
@@ -223,7 +233,11 @@ struct DockStripView: View {
     }
 
     private var launchPuck: some View {
-        let hoveredIdx = controller.hoveredLaunchIndex
+        let hoveredIdx = controller.contextMenuLaunchID.flatMap { id in
+            controller.launchables.firstIndex { $0.id == id }
+        } ?? controller.appDropLaunchID.flatMap { id in
+            controller.launchables.firstIndex { $0.id == id }
+        } ?? controller.hoveredLaunchIndex
         let targetOffset: CGFloat? = if let idx = hoveredIdx, !controller.launchables.isEmpty {
             CGFloat(idx) * m.pitch
         } else {
@@ -243,10 +257,61 @@ struct DockStripView: View {
         .allowsHitTesting(false)
     }
 
-    // MARK: - 环尾纯点击切换按钮（液态玻璃 2×2 真实缩略文件夹，严禁 onHover 触发切换）
+    // MARK: - 环尾工具区（分隔线 + 可选 2×2 入口 + 可选废纸篓，不随段切换翻牌）
 
     @ViewBuilder
-    private var tailToggleSection: some View {
+    private var tailToolsSection: some View {
+        let divider = Rectangle()
+            .fill(PanelColors.entrySeparator)
+            .frame(
+                width: isVertical ? m.toggleDividerLength : m.toggleDividerThickness,
+                height: isVertical ? m.toggleDividerThickness : m.toggleDividerLength
+            )
+
+        let trashTile = DockTrashTile(
+            trashService: controller.trashService,
+            tileSize: m.trashTileSize(for: controller.position),
+            hovered: controller.hoveredTrash,
+            dropAction: controller.trashDropAction
+        )
+
+        if isVertical {
+            VStack(spacing: 0) {
+                divider
+                    .padding(.bottom, m.toggleGap)
+                if controller.showsTailToggleButton {
+                    tailToggleButton
+                    if controller.showsTrashButton {
+                        Color.clear.frame(width: 0, height: m.tailItemGap)
+                    }
+                }
+                if controller.showsTrashButton {
+                    trashTile
+                }
+            }
+            .padding(.top, m.toggleGap)
+            .frame(width: m.icon)
+        } else {
+            HStack(spacing: 0) {
+                divider
+                    .padding(.trailing, m.toggleGap)
+                if controller.showsTailToggleButton {
+                    tailToggleButton
+                    if controller.showsTrashButton {
+                        Color.clear.frame(width: m.tailItemGap, height: 0)
+                    }
+                }
+                if controller.showsTrashButton {
+                    trashTile
+                }
+            }
+            .padding(.leading, m.toggleGap)
+            .frame(height: m.icon)
+        }
+    }
+
+    @ViewBuilder
+    private var tailToggleButton: some View {
         let windowlessCount = controller.launchables.filter(\.isWindowlessRunning).count
         let hint: String = {
             if controller.segmentFlipTarget {
@@ -258,81 +323,98 @@ struct DockStripView: View {
             return "查看未启动的常用应用"
         }()
 
-        let divider = Rectangle()
-            .fill(PanelColors.entrySeparator)
-            .frame(
-                width: isVertical ? m.toggleDividerLength : m.toggleDividerThickness,
-                height: isVertical ? m.toggleDividerThickness : m.toggleDividerLength
-            )
-
-        let button = Button(action: { controller.toggleLaunchSegment() }) {
+        Button(action: { controller.toggleLaunchSegment() }) {
             DockLauncherFolderTile(
                 size: m.toggleButtonSize,
                 showingLaunchSegment: controller.segmentFlipTarget,
-                hovered: controller.hoveredTailToggle,
+                hovered: controller.hoveredTailToggle || controller.isDragHoveringTailToggle,
                 previewApps: Array(controller.launchables.prefix(4)),
-                windowlessCount: windowlessCount
+                windowlessCount: windowlessCount,
+                isSpringLoadActive: controller.isDragHoveringTailToggle
             )
         }
         .buttonStyle(.plain)
         .focusEffectDisabled(true)
         .help(hint)
-
-        if isVertical {
-            VStack(spacing: m.toggleGap) {
-                divider
-                button
-            }
-            .padding(.top, m.toggleGap)
-            .frame(width: m.icon)
-        } else {
-            HStack(spacing: m.toggleGap) {
-                divider
-                button
-            }
-            .padding(.leading, m.toggleGap)
-            .frame(height: m.icon)
-        }
     }
 
-    // MARK: - 未启动段 App 名称提示胶囊
+    // MARK: - 未启动段 App 名称、拖放反馈与废纸篓提示胶囊
+
+    private func tooltipCapsule(_ text: String, maxWidth: CGFloat) -> some View {
+        DockTooltipCapsule(
+            text: text,
+            fontSize: max(11, 12 * m.scale),
+            maxWidth: maxWidth
+        )
+    }
 
     @ViewBuilder
     private func launchNameTooltipOverlay(stripSize: CGSize) -> some View {
-        if controller.showingLaunchSegment,
-           let idx = controller.hoveredLaunchIndex,
-           controller.launchables.indices.contains(idx) {
+        if controller.showsTrashButton,
+           (controller.hoveredTrash || controller.trashDropAction != .none || controller.trashDropFeedbackMessage != nil) {
+            let centerAlongAxis = controller.trashCenterAlongAxis(in: stripSize)
+            positionTooltip(
+                DockTrashTooltipPill(
+                    trashService: controller.trashService,
+                    dropAction: controller.trashDropAction,
+                    feedbackMessage: controller.trashDropFeedbackMessage,
+                    fontSize: max(11, 12 * m.scale),
+                    maxWidth: isVertical ? 94 : 220,
+                    isVertical: isVertical
+                ),
+                centerAlongAxis: centerAlongAxis,
+                stripSize: stripSize
+            )
+        } else if let drop = controller.activeAppDrop,
+                  let text = DockAppFileDropPolicy.tooltipText(
+                      appName: drop.appName,
+                      decision: drop.decision,
+                      compact: isVertical
+                  ),
+                  let center = controller.appDropCenterAlongAxis(in: stripSize) {
+            positionTooltip(
+                tooltipCapsule(text, maxWidth: isVertical ? 94 : 240),
+                centerAlongAxis: center,
+                stripSize: stripSize
+            )
+        } else if controller.isDragHoveringTailToggle && controller.showsTailToggleButton {
+            let text = DockAppFileDropPolicy.springLoadTooltipText(
+                showingLaunchSegment: controller.showingLaunchSegment,
+                compact: isVertical
+            )
+            positionTooltip(
+                tooltipCapsule(text, maxWidth: isVertical ? 94 : 220),
+                centerAlongAxis: controller.tailToggleCenterAlongAxis(in: stripSize),
+                stripSize: stripSize
+            )
+        } else if controller.showingLaunchSegment,
+                  let idx = controller.hoveredLaunchIndex,
+                  controller.launchables.indices.contains(idx) {
             let app = controller.launchables[idx]
             let centerAlongAxis = m.rowPadX + CGFloat(idx) * m.pitch + m.icon / 2
-            let pill = Text(app.isWindowlessRunning ? "\(app.name) · 后台无窗" : app.name)
-                .font(.system(size: max(11, 12 * m.scale), weight: .medium))
-                .foregroundStyle(PanelColors.thumbTitle)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Capsule(style: .continuous).fill(PanelColors.chipBg))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(PanelColors.chipBorder, lineWidth: PanelMetrics.hairline)
-                )
-                .shadow(color: .black.opacity(0.16), radius: 4, y: 2)
-                .frame(maxWidth: isVertical ? 94 : 180)
-                .allowsHitTesting(false)
+            let text = app.isWindowlessRunning ? "\(app.name) · 后台无窗" : app.name
+            positionTooltip(
+                tooltipCapsule(text, maxWidth: isVertical ? 94 : 180),
+                centerAlongAxis: centerAlongAxis,
+                stripSize: stripSize
+            )
+        }
+    }
 
-            switch controller.position {
-            case .bottom:
-                pill
-                    .position(x: centerAlongAxis, y: -18)
-            case .left:
-                pill
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .offset(x: stripSize.width + 10, y: centerAlongAxis - stripSize.height / 2)
-            case .right:
-                pill
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    .offset(x: -(stripSize.width + 10), y: centerAlongAxis - stripSize.height / 2)
-            }
+    @ViewBuilder
+    private func positionTooltip<V: View>(_ pill: V, centerAlongAxis: CGFloat, stripSize: CGSize) -> some View {
+        switch controller.position {
+        case .bottom:
+            pill
+                .position(x: centerAlongAxis, y: -18)
+        case .left:
+            pill
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .offset(x: stripSize.width + 10, y: centerAlongAxis - stripSize.height / 2)
+        case .right:
+            pill
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                .offset(x: -(stripSize.width + 10), y: centerAlongAxis - stripSize.height / 2)
         }
     }
 }
@@ -349,6 +431,7 @@ private struct DockRunningIconCell: View {
     let iconRevision: Int
     let attention: DockAppAttention?
     let badgeLabel: String?
+    var isDropTarget: Bool = false
 
     /// 与启动环 `PanelView` 对齐的计数点脉冲（选中瞬间弹到 1.35 再回弹）与发牌动效（窗数变更逐个弹出）
     @State private var pop = false
@@ -364,10 +447,11 @@ private struct DockRunningIconCell: View {
         let isLaunching = (attention?.kind == .launching)
         let hasAttentionHold = (attention?.kind == .attention)
         let isAnimatingAttention = isLaunching || (attention?.kind == .attention && attention?.phase == .pulsing)
-        let tintNS: NSColor? = (isAnimatingAttention || hasAttentionHold)
+        let tintNS: NSColor? = (isAnimatingAttention || hasAttentionHold || isDropTarget)
             ? IconTint.color(for: art.image, key: IconTint.key(bundleID: group.bundleID, pid: group.pid))
             : nil
         let attentionColor = Color(nsColor: tintNS ?? NSColor(srgbRed: 0.50, green: 0.80, blue: 1.0, alpha: 1))
+        let dropGlowColor = tintNS.map(Color.init(nsColor:)) ?? Color.white
 
         if isAnimatingAttention {
             TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { context in
@@ -380,6 +464,7 @@ private struct DockRunningIconCell: View {
                     sample: sample,
                     art: art,
                     attentionColor: attentionColor,
+                    dropGlowColor: dropGlowColor,
                     isLaunching: isLaunching,
                     hasAttentionHold: hasAttentionHold,
                     isAnimatingAttention: true
@@ -391,6 +476,7 @@ private struct DockRunningIconCell: View {
                 sample: .rest,
                 art: art,
                 attentionColor: attentionColor,
+                dropGlowColor: dropGlowColor,
                 isLaunching: false,
                 hasAttentionHold: hasAttentionHold,
                 isAnimatingAttention: false
@@ -403,11 +489,14 @@ private struct DockRunningIconCell: View {
         sample: DockLaunchMotion.Sample,
         art: IconProvider.Art,
         attentionColor: Color,
+        dropGlowColor: Color,
         isLaunching: Bool,
         hasAttentionHold: Bool,
         isAnimatingAttention: Bool
     ) -> some View {
-        let baseLift: CGFloat = selected ? metrics.iconLift : 0
+        let baseLift: CGFloat = isDropTarget
+            ? metrics.iconLift * 1.15
+            : (selected ? metrics.iconLift : 0)
         let inStripHop = metrics.icon * 0.18
         let hopShift = CGFloat(sample.hop) * inStripHop * (selected ? 0.22 : 1.0)
         let totalShift = baseLift + hopShift
@@ -424,16 +513,21 @@ private struct DockRunningIconCell: View {
 
         let drawSide = metrics.icon * art.fill
         let squircleRadius = metrics.icon * 0.225
-        let scaleX: CGFloat = selected
-            ? metrics.iconScale
-            : (isAnimatingAttention
-                ? (position.isVertical ? CGFloat(sample.normalScale) : CGFloat(sample.tangentScale))
-                : 1.0)
-        let scaleY: CGFloat = selected
-            ? metrics.iconScale
-            : (isAnimatingAttention
-                ? (position.isVertical ? CGFloat(sample.tangentScale) : CGFloat(sample.normalScale))
-                : 1.0)
+        let dropScale = min(metrics.iconScale * 1.05, 1.16)
+        let scaleX: CGFloat = isDropTarget
+            ? dropScale
+            : (selected
+                ? metrics.iconScale
+                : (isAnimatingAttention
+                    ? (position.isVertical ? CGFloat(sample.normalScale) : CGFloat(sample.tangentScale))
+                    : 1.0))
+        let scaleY: CGFloat = isDropTarget
+            ? dropScale
+            : (selected
+                ? metrics.iconScale
+                : (isAnimatingAttention
+                    ? (position.isVertical ? CGFloat(sample.tangentScale) : CGFloat(sample.normalScale))
+                    : 1.0))
 
         Image(nsImage: art.image)
             .renderingMode(.original)
@@ -446,8 +540,8 @@ private struct DockRunningIconCell: View {
             // 否则 `drawSide > metrics.icon` 会把计数点锚点推到舌头滑块外缘！
             .frame(width: metrics.icon, height: metrics.icon)
             .background {
-                if isAnimatingAttention {
-                    ZStack {
+                ZStack {
+                    if isAnimatingAttention {
                         stripRippleRing(
                             progress: sample.ripple1Progress,
                             opacity: sample.ripple1Opacity,
@@ -463,17 +557,27 @@ private struct DockRunningIconCell: View {
                             radius: squircleRadius
                         )
                     }
+                    if isDropTarget {
+                        // 无硬边框：用图标自身提纯主色在底层投出柔和光学晕染，融入液态玻璃托底
+                        RoundedRectangle(cornerRadius: squircleRadius, style: .continuous)
+                            .fill(dropGlowColor.opacity(0.42))
+                            .frame(width: metrics.icon * 0.92, height: metrics.icon * 0.92)
+                            .blur(radius: max(8, metrics.icon * 0.18))
+                            .transition(.opacity)
+                            .allowsHitTesting(false)
+                    }
                 }
             }
             // 与主面板一致：不在正常图标本体叠加选中提亮/未选压暗滤镜，保持原生清晰色彩与丝滑上浮
             .scaleEffect(x: scaleX, y: scaleY)
             .offset(x: liftX, y: liftY)
-            .elevation(.icon, active: selected)
+            .elevation(.icon, active: selected || isDropTarget)
             .overlay(alignment: dotAlignment) {
                 windowDots(accentColor: (hasAttentionHold || isLaunching) ? attentionColor : nil)
             }
             .contentShape(Rectangle())
             .animation(MotionPolicy.animation(PanelMotion.select), value: selected)
+            .animation(MotionPolicy.animation(PanelMotion.select), value: isDropTarget)
     }
 
     @ViewBuilder
@@ -606,14 +710,16 @@ private struct DockLaunchIconCell: View {
     let metrics: DockMetrics
     let hovered: Bool
     let showLeadingSeparator: Bool
+    var isDropTarget: Bool = false
 
     var body: some View {
         let isVertical = position.isVertical
         let isWindowless = app.isWindowlessRunning
-        let liftX: CGFloat = hovered
-            ? (position == .left ? metrics.iconLift : (position == .right ? -metrics.iconLift : 0))
-            : 0
-        let liftY: CGFloat = (hovered && position == .bottom) ? -metrics.iconLift : 0
+        let liftAmount: CGFloat = isDropTarget
+            ? metrics.iconLift * 1.15
+            : (hovered ? metrics.iconLift : 0)
+        let liftX: CGFloat = position == .left ? liftAmount : (position == .right ? -liftAmount : 0)
+        let liftY: CGFloat = position == .bottom ? -liftAmount : 0
         let drawSide = metrics.icon * app.fill
 
         let dotAlignment: Alignment = {
@@ -638,6 +744,17 @@ private struct DockLaunchIconCell: View {
         }()
         let ringOffsetY: CGFloat = position == .bottom ? edgeShift : 0
 
+        let squircleRadius = metrics.icon * 0.225
+        let dropGlowColor: Color = {
+            guard isDropTarget else { return .clear }
+            let tintKey = app.bundleID.map { IconTint.key(bundleID: $0, pid: app.runningPID) }
+                ?? IconTint.launchKey(id: app.id)
+            return IconTint.color(for: app.icon, key: tintKey).map(Color.init(nsColor:)) ?? .white
+        }()
+        let iconScale: CGFloat = isDropTarget
+            ? min(metrics.iconScale * 1.05, 1.16)
+            : (hovered ? metrics.iconScale : 1)
+
         Image(nsImage: app.icon)
             .renderingMode(.original)
             .resizable()
@@ -646,11 +763,21 @@ private struct DockLaunchIconCell: View {
             .aspectRatio(contentMode: .fit)
             .frame(width: drawSide, height: drawSide)
             .frame(width: metrics.icon, height: metrics.icon)
-            .saturation((isWindowless || hovered) ? 1.0 : 0.38)
-            .brightness((isWindowless || hovered) ? 0 : -0.07)
-            .scaleEffect(hovered ? metrics.iconScale : 1)
+            .background {
+                if isDropTarget {
+                    RoundedRectangle(cornerRadius: squircleRadius, style: .continuous)
+                        .fill(dropGlowColor.opacity(0.42))
+                        .frame(width: metrics.icon * 0.92, height: metrics.icon * 0.92)
+                        .blur(radius: max(8, metrics.icon * 0.18))
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                }
+            }
+            .saturation((isWindowless || hovered || isDropTarget) ? 1.0 : 0.38)
+            .brightness((isWindowless || hovered || isDropTarget) ? 0 : -0.07)
+            .scaleEffect(iconScale)
             .offset(x: liftX, y: liftY)
-            .elevation(.icon, active: hovered)
+            .elevation(.icon, active: hovered || isDropTarget)
             .overlay(alignment: dotAlignment) {
                 if isWindowless {
                     Circle()
@@ -662,6 +789,7 @@ private struct DockLaunchIconCell: View {
             }
             .contentShape(Rectangle())
             .animation(MotionPolicy.animation(PanelMotion.select), value: hovered)
+            .animation(MotionPolicy.animation(PanelMotion.select), value: isDropTarget)
             .frame(
                 width: isVertical ? metrics.icon : metrics.pitch,
                 height: isVertical ? metrics.pitch : metrics.icon
@@ -722,6 +850,227 @@ private enum DockWindowDotsLayout {
     }
 }
 
+// MARK: - 废纸篓磁贴与动态提示胶囊（直接订阅 DockTrashService，零全条带重绘）
+
+private struct DockTrashTile: View {
+    @ObservedObject var trashService: DockTrashService
+    let tileSize: CGSize
+    let hovered: Bool
+    let dropAction: DockTrashDropAction
+
+    private var isDropActive: Bool { dropAction != .none }
+    private var isEjecting: Bool {
+        if case .eject = dropAction { return true }
+        return false
+    }
+
+    var body: some View {
+        let shortSide = min(tileSize.width, tileSize.height)
+        let shape = RoundedRectangle(cornerRadius: shortSide * 0.28, style: .continuous)
+        let glyphSize = min(max(shortSide * 0.57, 17), 32)
+        let scale: CGFloat = isDropActive ? 1.10 : (hovered ? 1.07 : 1.0)
+        let glyphColor: Color = if isDropActive {
+            Color.accentColor
+        } else if trashService.isFull || hovered {
+            PanelColors.dockTrashGlyphFull
+        } else {
+            PanelColors.dockTrashGlyphEmpty
+        }
+
+        ZStack {
+            // 方案 C（无底纯符号）：静息全透明无底框、不抢视觉重心；悬停柔和浮出微光底托，拖入平滑过渡到蓝色边框
+            shape
+                .fill(
+                    isDropActive
+                        ? Color.accentColor.opacity(0.16)
+                        : (hovered ? PanelColors.dockTrashHoverFill : .clear)
+                )
+                .overlay(
+                    shape
+                        .strokeBorder(
+                            Color.accentColor.opacity(isDropActive ? 0.70 : 0),
+                            lineWidth: 1.5
+                        )
+                )
+
+            DockTrashGlyph(
+                side: glyphSize,
+                color: glyphColor,
+                isFull: trashService.isFull,
+                lidOpen: hovered || isDropActive,
+                isDropActive: isDropActive,
+                isEjecting: isEjecting
+            )
+        }
+        .frame(width: tileSize.width, height: tileSize.height)
+        .scaleEffect(scale)
+        .animation(MotionPolicy.animation(PanelMotion.select), value: hovered)
+        .animation(MotionPolicy.animation(PanelMotion.select), value: isDropActive)
+        .animation(MotionPolicy.animation(PanelMotion.select), value: isEjecting)
+        .animation(MotionPolicy.animation(PanelMotion.select), value: trashService.isFull)
+        .contentShape(shape)
+        .accessibilityLabel("废纸篓")
+    }
+}
+
+/// 方案 C 极简矢量废纸篓符号（24×24 几何坐标系，悬停/拖入时桶盖独立微微旋开，拖入外置盘切为蓝色推出符号）。
+private struct DockTrashGlyph: View {
+    let side: CGFloat
+    let color: Color
+    let isFull: Bool
+    let lidOpen: Bool
+    let isDropActive: Bool
+    let isEjecting: Bool
+
+    private var s: CGFloat { side / 24.0 }
+
+    private func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: x * s, y: y * s)
+    }
+
+    var body: some View {
+        ZStack {
+            if isEjecting {
+                Path { p in
+                    p.move(to: pt(11.45, 5.6))
+                    p.addQuadCurve(to: pt(12.55, 5.6), control: pt(12.0, 4.9))
+                    p.addLine(to: pt(18.5, 13.4))
+                    p.addCurve(to: pt(17.9, 14.6), control1: pt(18.9, 13.9), control2: pt(18.55, 14.6))
+                    p.addLine(to: pt(6.1, 14.6))
+                    p.addCurve(to: pt(5.5, 13.4), control1: pt(5.45, 14.6), control2: pt(5.1, 13.9))
+                    p.closeSubpath()
+                    p.addRoundedRect(
+                        in: CGRect(x: 5.2 * s, y: 17.0 * s, width: 13.6 * s, height: 2.4 * s),
+                        cornerSize: CGSize(width: 1.2 * s, height: 1.2 * s)
+                    )
+                }
+                .fill(Color.accentColor)
+            } else {
+                // 满态内层克制折叠纸张轮廓（单色微提示，绝非彩色塑料纸团）
+                Path { p in
+                    p.move(to: pt(8.5, 9.2))
+                    p.addLine(to: pt(10.3, 6.8))
+                    p.addLine(to: pt(13.1, 8.1))
+                    p.addLine(to: pt(15.4, 6.9))
+                    p.addLine(to: pt(16.3, 9.2))
+                }
+                .stroke(
+                    color.opacity(isFull ? 0.55 : 0),
+                    style: StrokeStyle(lineWidth: 1.35 * s, lineCap: .round, lineJoin: .round)
+                )
+
+                // 独立桶盖组（悬停或拖入文件时绕左侧支点旋开 -16° 并微抬）
+                ZStack {
+                    Path { p in
+                        p.move(to: pt(9.6, 6.2))
+                        p.addLine(to: pt(9.6, 5.3))
+                        p.addCurve(to: pt(10.9, 4.0), control1: pt(9.6, 4.58), control2: pt(10.18, 4.0))
+                        p.addLine(to: pt(13.1, 4.0))
+                        p.addCurve(to: pt(14.4, 5.3), control1: pt(13.82, 4.0), control2: pt(14.4, 4.58))
+                        p.addLine(to: pt(14.4, 6.2))
+                    }
+                    .stroke(color, style: StrokeStyle(lineWidth: 1.55 * s, lineCap: .round, lineJoin: .round))
+
+                    Path { p in
+                        p.move(to: pt(5.4, 6.8))
+                        p.addLine(to: pt(18.6, 6.8))
+                    }
+                    .stroke(color, style: StrokeStyle(lineWidth: 1.65 * s, lineCap: .round))
+                }
+                .frame(width: side, height: side)
+                .rotationEffect(
+                    .degrees(lidOpen ? -16 : 0),
+                    anchor: UnitPoint(x: 8.0 / 24.0, y: 9.5 / 24.0)
+                )
+                .offset(y: lidOpen ? -1.2 * s : 0)
+
+                // 桶身（微梯形圆角底 + 满态/拖入半透明填色）
+                let bodyPath = Path { p in
+                    p.move(to: pt(6.8, 8.6))
+                    p.addLine(to: pt(7.6, 18.3))
+                    p.addCurve(to: pt(10.2, 20.65), control1: pt(7.72, 19.65), control2: pt(8.85, 20.65))
+                    p.addLine(to: pt(13.8, 20.65))
+                    p.addCurve(to: pt(16.4, 18.3), control1: pt(15.15, 20.65), control2: pt(16.28, 19.65))
+                    p.addLine(to: pt(17.2, 8.6))
+                    p.closeSubpath()
+                }
+                bodyPath
+                    .fill(color.opacity(isDropActive ? 0.24 : (isFull ? 0.16 : 0)))
+                bodyPath
+                    .stroke(color, style: StrokeStyle(lineWidth: 1.6 * s, lineCap: .round, lineJoin: .round))
+
+                // 桶内双竖筋
+                Path { p in
+                    p.move(to: pt(10.4, 11.4))
+                    p.addLine(to: pt(10.4, 17.4))
+                    p.move(to: pt(13.6, 11.4))
+                    p.addLine(to: pt(13.6, 17.4))
+                }
+                .stroke(
+                    color.opacity((isFull || isDropActive) ? 0.88 : 0.52),
+                    style: StrokeStyle(lineWidth: 1.45 * s, lineCap: .round)
+                )
+            }
+        }
+        .frame(width: side, height: side)
+    }
+}
+
+private struct DockTooltipCapsule: View {
+    let text: String
+    let fontSize: CGFloat
+    let maxWidth: CGFloat
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: fontSize, weight: .medium))
+            .foregroundStyle(PanelColors.thumbTitle)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Capsule(style: .continuous).fill(PanelColors.chipBg))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(PanelColors.chipBorder, lineWidth: PanelMetrics.hairline)
+            )
+            .shadow(color: .black.opacity(0.16), radius: 4, y: 2)
+            .frame(maxWidth: maxWidth)
+            .allowsHitTesting(false)
+    }
+}
+
+private struct DockTrashTooltipPill: View {
+    @ObservedObject var trashService: DockTrashService
+    let dropAction: DockTrashDropAction
+    let feedbackMessage: String?
+    let fontSize: CGFloat
+    let maxWidth: CGFloat
+    let isVertical: Bool
+
+    var body: some View {
+        let text: String = {
+            if let feedbackMessage { return feedbackMessage }
+            if isVertical {
+                switch dropAction {
+                case .recycle(let n):
+                    return n > 1 ? "移入废纸篓(\(n))" : "移入废纸篓"
+                case .eject(let n):
+                    return n > 1 ? "推出磁盘(\(n))" : "推出磁盘"
+                case .none:
+                    break
+                }
+            }
+            return DockTrashPolicy.tooltipText(
+                itemCount: trashService.itemCount,
+                isFull: trashService.isFull,
+                dropAction: dropAction
+            )
+        }()
+        DockTooltipCapsule(text: text, fontSize: fontSize, maxWidth: maxWidth)
+    }
+}
+
 // MARK: - 环尾液态玻璃收纳文件夹图标（2×2 真实缩略图标网格 / 精致返回态）
 
 private struct DockLauncherFolderTile: View {
@@ -730,6 +1079,7 @@ private struct DockLauncherFolderTile: View {
     let hovered: Bool
     let previewApps: [DockAppsProvider.LaunchableApp]
     let windowlessCount: Int
+    var isSpringLoadActive: Bool = false
 
     private var cornerRadius: CGFloat { size * 0.225 }
 
@@ -754,23 +1104,27 @@ private struct DockLauncherFolderTile: View {
                     )
                 )
                 .overlay(
-                    // 顶部高光棱线：模拟玻璃受光唇
+                    // 顶部高光棱线：模拟玻璃受光唇（弹簧加载悬停时自然提亮柔光唇，不加生硬蓝框）
                     shape
                         .strokeBorder(
                             LinearGradient(
                                 colors: [
-                                    hovered ? PanelColors.dockFolderRimTopHover : PanelColors.dockFolderRimTop,
-                                    PanelColors.dockFolderRimBottom,
+                                    isSpringLoadActive
+                                        ? Color.white.opacity(0.68)
+                                        : (hovered ? PanelColors.dockFolderRimTopHover : PanelColors.dockFolderRimTop),
+                                    isSpringLoadActive
+                                        ? Color.white.opacity(0.20)
+                                        : PanelColors.dockFolderRimBottom,
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
-                            lineWidth: 0.75
+                            lineWidth: isSpringLoadActive ? 1.0 : 0.75
                         )
                 )
                 .shadow(
                     color: PanelColors.dockFolderShadow,
-                    radius: hovered ? 6 : 4,
+                    radius: (hovered || isSpringLoadActive) ? 7 : 4,
                     x: 0,
                     y: 2
                 )
@@ -808,8 +1162,9 @@ private struct DockLauncherFolderTile: View {
                     .allowsHitTesting(false)
             }
         }
-        .scaleEffect(hovered ? 1.07 : 1.0)
+        .scaleEffect(isSpringLoadActive ? 1.06 : (hovered ? 1.07 : 1.0))
         .animation(MotionPolicy.animation(PanelMotion.select), value: hovered)
+        .animation(MotionPolicy.animation(PanelMotion.select), value: isSpringLoadActive)
         .contentShape(shape)
     }
 

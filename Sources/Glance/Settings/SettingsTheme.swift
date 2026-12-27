@@ -104,25 +104,21 @@ enum SettingsTheme {
 
 /// 度量:HTML px = pt,一比一。demo 的 `.window` 600×480、行距 13、发丝 1(不是面板的 0.5)。
 enum SettingsMetrics {
-    /// 2026-09-19 起导航从顶部横向三段改为**左侧纵向目录**:窗宽 = 侧栏 176 + 内容区
-    /// (内容比原 600 还宽一点,名单行不挤)。样式 token 全部沿用 demo,不动。
-    static let windowW: CGFloat = 780
+    /// 2026-09-19 起导航从顶部横向三段改为**左侧纵向目录**；2026-12-26 适度放宽侧栏与窗高以提供更舒展的呼吸感。
+    static let windowW: CGFloat = 804
     /// 左侧目录栏的宽度
-    static let sidebarW: CGFloat = 176
+    static let sidebarW: CGFloat = 192
     /// 侧栏左右内缩:选中块不随行全宽出血(2026-09-19 精修)
-    static let sidebarInset: CGFloat = 10
+    static let sidebarInset: CGFloat = 12
     /// 侧栏行内水平边距
-    static let sidebarRowPadX: CGFloat = 10
-    /// 侧栏顶部让位:红绿灯浮在窗左上(0…32pt),目录栏从它们下面起步
+    static let sidebarRowPadX: CGFloat = 11
     /// 侧栏顶部让位:红绿灯浮在窗左上但只占窗口最上面一条(32pt 处收尾),
     /// 棱镜边以下与侧栏无关 —— 顶部留 4pt 呼吸,导航尽量往上顶
     /// (2026-09-19:30 → 4,用户实报「没有顶上去」)
     static let railTopClear: CGFloat = 4
-    /// 内容高度。demo 是 600×480 的 mock 窗,但它的「通用」只有 4 行;本 App 多一行真设置
-    /// (App 间距),照 480 排会当场把最后一行的说明切掉半行 —— 宁可窗高比 mock 高一条标题栏。
-    /// 实测:内容 480 → 窗口 **512**(480 + 系统标题栏那一条 32pt;隐藏标题栏后它仍然占位)。
+    /// 内容高度（+32pt 隐藏标题栏占位 → 实际窗高 556pt，为 7 项导航与子菜单及右侧设置内容提供从容呼吸感）。
     /// 窗底不铺纸会露白边,见 `SettingsWindowChrome`。
-    static let contentH: CGFloat = 480
+    static let contentH: CGFloat = 524
     /// 棱镜边到窗顶的距离:给红绿灯让位(demo `.chrome` = 14pt 上留白 + 11pt 灯 + 14pt 下留白)
     static let prismTop: CGFloat = 39
     static let prismHeight: CGFloat = 2
@@ -134,13 +130,16 @@ enum SettingsMetrics {
     static let tabItemPadX: CGFloat = 14
     static let tabItemPadY: CGFloat = 7
     static let tabRadius: CGFloat = 12
-    static let puckRadius: CGFloat = 9
+    /// 分段控件选中舌头圆角（外槽 8pt - 内距 2pt = 6pt，严格满足嵌套圆角差值）
+    static let puckRadius: CGFloat = 6
+    /// 右侧操作按钮与胶囊统一圆角（与分段控件外槽 8pt、键帽 6pt 同族）
+    static let buttonRadius: CGFloat = 7
     /// 内容区留白(demo `.content` 左右 28 / 上下 2、26)。
     /// 2026-09-19 顶部 2 → 14:导航改左侧目录后,内容区上方没了横向 tab 的占位,
     /// 2pt 顶死上缘;14pt 让首个组标题与侧栏品牌头大致同一起跑线。
     static let contentPadX: CGFloat = 28
     static let contentPadTop: CGFloat = 14
-    static let contentPadBottom: CGFloat = 26
+    static let contentPadBottom: CGFloat = 32
     /// 组间距(2026-09-19:26 → 8,因为组内新增了 18pt 锚点头部留白,8+18 = 26,
     /// 常态视觉不变 —— 见 SettingsGroup 的锚点头部留白)
     static let groupGap: CGFloat = 8
@@ -165,8 +164,8 @@ enum SettingsMetrics {
     /// 而不是靠"每行都松"。
     static let rowPadY: CGFloat = 12
     static let rowGap: CGFloat = 16
-    /// 说明文案的最大宽度(demo `.row-desc{max-width:400px}`):让长说明先折行,不等尾巴
-    static let descMaxW: CGFloat = 400
+    /// 说明文案的最大宽度（配合 804pt 窗宽放宽至 440pt，消灭单句尾部三四字孤立折行）
+    static let descMaxW: CGFloat = 440
     static let hairline: CGFloat = 1
     /// 开关 34×20、钮 16、内缩 2 → 行程 14(demo `.switch::after{translateX(14px)}`)
     static let switchW: CGFloat = 34
@@ -177,7 +176,8 @@ enum SettingsMetrics {
 
 /// 字阶(demo 的 13 / 12.5 / 11.5 / 11 四档,全部 SF Pro)
 enum SettingsFont {
-    static let rowTitle = Font.system(size: 13)
+    /// 中文设置项主标题用 500 Medium 拉开与 12pt 副文案的扫读层级（见 CJK 排版规范）
+    static let rowTitle = Font.system(size: 13, weight: .medium)
     static let rowDesc = Font.system(size: 12)
     static let rowValue = Font.system(size: 13)
     static let tab = Font.system(size: 12.5, weight: .medium)

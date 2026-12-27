@@ -12,12 +12,39 @@ extension DockController {
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] event in
             guard let self else { return event }
+            guard self.isVisible else { return event }
+
+            if self.isContextMenuOpen {
+                let loc = NSEvent.mouseLocation
+                if event.type == .leftMouseDown,
+                   self.handleContextMenuLeftClick(at: loc) {
+                    return nil
+                }
+                if event.type == .rightMouseDown,
+                   self.handleStripRightMouseDown(at: loc) {
+                    return nil
+                }
+                self.dismissContextMenu(animated: true, resyncHover: true)
+                if self.isShowingPersistentStrip {
+                    if self.currentStripContentRect?.contains(loc) == true {
+                        return nil
+                    }
+                    return event
+                }
+                if self.isClickOutside(loc) {
+                    self.dismiss(reason: "面板外点击(本地)")
+                }
+                return nil
+            }
 
             // 常驻态：条带**绝不因点击而消失**。只有「托盘开着 / 处于未启动段」才把临时交互收掉，
             // 且**外部点击一律放行**（return event）—— 不能把用户对别处的点击吃掉 ✓
             if self.isShowingPersistentStrip {
-                guard self.isVisible else { return event }
                 let loc = NSEvent.mouseLocation
+                if event.type == .rightMouseDown,
+                   self.handleStripRightMouseDown(at: loc) {
+                    return nil
+                }
                 if event.type == .leftMouseDown,
                    !(self.currentStripContentRect?.contains(loc) ?? false),
                    let idx = self.expandedSideChipHitIndex(at: loc),
@@ -41,8 +68,11 @@ extension DockController {
                 return event
             }
 
-            guard self.isVisible else { return event }
             let loc = NSEvent.mouseLocation
+            if event.type == .rightMouseDown,
+               self.handleStripRightMouseDown(at: loc) {
+                return nil
+            }
             if self.isClickOutside(loc) {
                 self.dismiss(reason: "面板外点击(本地)")
                 return nil
@@ -79,6 +109,15 @@ extension DockController {
             Task { @MainActor [weak self] in
                 guard let self, self.isVisible else { return }
                 let loc = NSEvent.mouseLocation
+                if self.isContextMenuOpen {
+                    if !(self.currentContextMenuContentRect?.contains(loc) ?? false) {
+                        self.dismissContextMenu(animated: true, resyncHover: false)
+                        if !self.isShowingPersistentStrip && self.isClickOutside(loc) {
+                            self.dismiss(reason: "面板外点击(全局)")
+                        }
+                    }
+                    return
+                }
                 if self.isShowingPersistentStrip {
                     guard !self.isPointInInteractiveRegion(loc, includeShrinkKeepAlive: false) else { return }
                     _ = self.endPersistentInteractionIfNeeded()
@@ -99,6 +138,10 @@ extension DockController {
             }
             Task { @MainActor [weak self] in
                 guard let self, self.isVisible else { return }
+                if self.isContextMenuOpen {
+                    self.dismissContextMenu(animated: true, resyncHover: true)
+                    return
+                }
                 if self.isShowingPersistentStrip {
                     _ = self.endPersistentInteractionIfNeeded()
                     return
@@ -109,6 +152,14 @@ extension DockController {
 
         escLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard event.keyCode == 53 else { return event }
+            if let self, self.isContextMenuOpen {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { self.dismissContextMenu(animated: true, resyncHover: true) }
+                } else {
+                    Task { @MainActor in self.dismissContextMenu(animated: true, resyncHover: true) }
+                }
+                return nil
+            }
             if let self, self.isShowingPersistentStrip {
                 // 常驻态 Esc 只收托盘/未启动段；没东西可收就把 Esc 还给前台 App ✓
                 var consumed = false
@@ -143,6 +194,7 @@ extension DockController {
     /// 才可能被收（条带本身绝不动）；自动隐藏态一律返回 `true`（要跑完整的 dismiss 逻辑）。
     private var needsGlobalInteractionHandling: Bool {
         guard isVisible else { return false }
+        if isContextMenuOpen { return true }
         guard isShowingPersistentStrip else { return true }
         return trayPanel?.isVisible == true || showingLaunchSegment
     }
@@ -191,20 +243,34 @@ extension DockController {
     ///   一律置 `ignoresMouseEvents = true`，让 WindowServer 直接把点击/滚动透传给底层 App，零像素误伤 ✓
     /// - 当鼠标位于托盘内容区内且不在条带内容区内时，条带自然保持 `true`、托盘为 `false`，不互挡 ✓
     func syncPanelMousePassthrough(at mouse: CGPoint = NSEvent.mouseLocation) {
+        if isFileDragHoveringStrip && NSEvent.pressedMouseButtons == 0 {
+            handleStripFileDragExited()
+            return
+        }
         guard isVisible, !isExitingStrip else {
             if stripPanel?.ignoresMouseEvents == false { stripPanel?.ignoresMouseEvents = true }
             if trayPanel?.ignoresMouseEvents == false { trayPanel?.ignoresMouseEvents = true }
+            if contextMenuPanel?.ignoresMouseEvents == false { contextMenuPanel?.ignoresMouseEvents = true }
             return
         }
         let inStrip = (stripPanel?.isVisible == true) && (currentStripContentRect?.contains(mouse) ?? false)
         let inTray = (trayPanel?.isVisible == true) && (currentTrayContentRect?.contains(mouse) ?? false)
-        let stripShouldIgnore = !inStrip
+        let inContextMenu = isContextMenuOpen
+            && (contextMenuPanel?.isVisible == true)
+            && (currentContextMenuContentRect?.contains(mouse) ?? false)
+        let dragNearStrip = (NSEvent.pressedMouseButtons != 0)
+            && (currentStripContentRect?.insetBy(dx: -28, dy: -28).contains(mouse) ?? false)
+        let stripShouldIgnore = !(inStrip || isFileDragHoveringStrip || dragNearStrip)
         let trayShouldIgnore = !inTray
+        let contextMenuShouldIgnore = !inContextMenu
         if stripPanel?.ignoresMouseEvents != stripShouldIgnore {
             stripPanel?.ignoresMouseEvents = stripShouldIgnore
         }
         if trayPanel?.ignoresMouseEvents != trayShouldIgnore {
             trayPanel?.ignoresMouseEvents = trayShouldIgnore
+        }
+        if contextMenuPanel?.ignoresMouseEvents != contextMenuShouldIgnore {
+            contextMenuPanel?.ignoresMouseEvents = contextMenuShouldIgnore
         }
     }
 
@@ -238,11 +304,18 @@ extension DockController {
         }
     }
 
-    private enum StripHitTarget {
+    private enum StripHitTarget: Equatable {
         case none
         case tailToggle
+        case trash
         case runningApp(Int)
         case launchApp(Int)
+    }
+
+    /// 废纸篓图标中心沿条带主轴的偏移（SwiftUI 与 AppKit 主轴同口径：距首端/顶端距离）。
+    func trashCenterAlongAxis(in stripSize: CGSize) -> CGFloat {
+        let mainLength = position.isVertical ? stripSize.height : stripSize.width
+        return mainLength - metrics.rowPadX - metrics.trashAxisSpan(for: position) / 2
     }
 
     /// 与 `pollHover` 与 `handleStripMouseDown` 共用的条带几何命中计算（唯一来源）。
@@ -259,15 +332,36 @@ extension DockController {
             : (mouse.x - stripRect.minX)
 
         let itemCount = showingLaunchSegment ? launchables.count : groups.count
-        let itemsSpan: CGFloat = itemCount > 0
-            ? CGFloat(itemCount) * m.icon + CGFloat(max(itemCount - 1, 0)) * m.iconGap
-            : m.emptyStripBodySpan
+        let isMorphing = !showingLaunchSegment
+            && !runningSlots.isEmpty
+            && runningSlots.contains { $0.progress < 0.999 || $0.isExiting }
+        let itemsSpan: CGFloat = if isMorphing {
+            max(0, runningSlots.reduce(CGFloat.zero) { $0 + $1.progress } * m.pitch - m.iconGap)
+        } else if itemCount > 0 {
+            CGFloat(itemCount) * m.icon + CGFloat(max(itemCount - 1, 0)) * m.iconGap
+        } else {
+            m.emptyStripBodySpan
+        }
 
-        if showsTailToggleButton {
-            let toggleStart = m.rowPadX + itemsSpan + m.toggleGap + m.toggleDividerThickness + m.toggleGap
-            let toggleEnd = toggleStart + m.toggleButtonSize
-            if offset >= toggleStart && offset <= toggleEnd {
-                return .tailToggle
+        let hasToggle = showsTailToggleButton
+        let hasTrash = showsTrashButton
+        if hasToggle || hasTrash {
+            let tailStart = m.rowPadX + itemsSpan + m.toggleGap + m.toggleDividerThickness + m.toggleGap
+            var cursor = tailStart
+            if hasToggle {
+                let toggleEnd = cursor + m.toggleButtonSize
+                if offset >= cursor && offset <= toggleEnd {
+                    return .tailToggle
+                }
+                cursor = toggleEnd + m.tailItemGap
+            }
+            if hasTrash {
+                let mainLength = position.isVertical ? stripRect.height : stripRect.width
+                let trashStart = cursor - (hasToggle ? m.tailItemGap * 0.5 : 0)
+                let trashEnd = mainLength
+                if offset >= trashStart && offset <= trashEnd {
+                    return .trash
+                }
             }
         }
 
@@ -312,9 +406,14 @@ extension DockController {
         guard naturalListH <= geom.expandedListHeight + 0.5 else { return nil }
 
         // AppKit 全局坐标 Y 轴向上：芯片列第 0 枚胶囊的上沿 = 托盘内容顶边
-        // 往下 `trayPadTop`（内边距）+ `slotHeight`（预览卡槽）+ `sectionGap`（卡与芯片列间距）。
+        // 往下 `trayPadTop`（内边距）+ `slotHeight`（预览卡槽）+ `sectionGap`（卡与芯片列间距）；
+        // 水平方向保持组内稳定的展开列芯片宽 `geom.chipWidth`，避免切到窄窗时横向命中带骤缩甩出指针产生吸附/失灵感。
         let chipsTopY = trayRect.maxY - m.trayPadTop - geom.slotHeight - geom.sectionGap
-        guard abs(mouse.x - trayRect.midX) <= geom.chipWidth / 2 else { return nil }
+        let hitChipW = geom.chipWidth
+        let chipMinX: CGFloat = position == .right
+            ? (trayRect.maxX - m.trayPadX - hitChipW)
+            : (trayRect.minX + m.trayPadX)
+        guard mouse.x >= chipMinX, mouse.x <= chipMinX + hitChipW else { return nil }
 
         let dy = chipsTopY - mouse.y
         guard dy >= 0, dy < naturalListH else { return nil }
@@ -323,6 +422,26 @@ extension DockController {
         let inChip = dy - CGFloat(rawIndex) * m.chipRailStep
         guard inChip <= m.chipH + m.chipRailGap / 2 else { return nil }
         return min(max(rawIndex, 0), count - 1)
+    }
+
+    private func handleStripRightMouseDown(at loc: CGPoint) -> Bool {
+        switch stripHitTarget(at: loc) {
+        case .trash:
+            presentTrashContextMenu(at: loc)
+            return true
+        case .runningApp(let idx):
+            guard groups.indices.contains(idx) else { return false }
+            let group = groups[idx]
+            presentRunningAppContextMenu(for: group, at: loc)
+            return true
+        case .launchApp(let idx):
+            guard launchables.indices.contains(idx) else { return false }
+            let app = launchables[idx]
+            presentLaunchableAppContextMenu(for: app, at: loc)
+            return true
+        case .tailToggle, .none:
+            return false
+        }
     }
 
     private func handleStripMouseDown(at mouse: CGPoint) -> Bool {
@@ -337,6 +456,9 @@ extension DockController {
         switch stripHitTarget(at: mouse) {
         case .tailToggle:
             toggleLaunchSegment()
+            return true
+        case .trash:
+            // 废纸篓仅支持拖拽丢弃/推盘与右键菜单，禁用左键点击以避免反复冷建访达窗口的延迟与焦点牵连
             return true
         case .runningApp(let idx):
             confirmApp(at: idx)
@@ -355,6 +477,20 @@ extension DockController {
     func pollHover() {
         guard isVisible, !isExitingStrip else { return }
         let mouse = NSEvent.mouseLocation
+        if isContextMenuOpen {
+            alwaysOnLeaveStartedAt = nil
+            syncPanelMousePassthrough(at: mouse)
+            pollContextMenuHover(at: mouse)
+            return
+        }
+        if isFileDragHoveringStrip && NSEvent.pressedMouseButtons == 0 {
+            handleStripFileDragExited()
+        }
+        if isFileDragHoveringStrip {
+            alwaysOnLeaveStartedAt = nil
+            syncPanelMousePassthrough(at: mouse)
+            return
+        }
         syncPanelMousePassthrough(at: mouse)
         if stripShrinkKeepAliveRect != nil,
            (currentStripContentRect?.contains(mouse) == true)
@@ -387,7 +523,8 @@ extension DockController {
                 // 指针已在条带外：托盘没开、也不在未启动段、没有任何 hover 目标
                 // ⇒ 没什么可等的，立刻停掉 60Hz 轮询，真正退回 0Hz（指针再靠近会由近场监听唤醒）✓
                 if !trayOpen, !showingLaunchSegment, hoveredAppIndex == nil,
-                   hoveredLaunchIndex == nil, !hoveredTailToggle {
+                   hoveredLaunchIndex == nil, !hoveredTailToggle, !hoveredTrash,
+                   !isContextMenuOpen, !isFileDragHoveringStrip {
                     stopHoverPolling()
                 }
                 return
@@ -413,6 +550,7 @@ extension DockController {
                 resetDiagonalGuard()
             }
             if hoveredTailToggle { hoveredTailToggle = false }
+            if hoveredTrash { hoveredTrash = false }
             if hoveredLaunchIndex != nil { hoveredLaunchIndex = nil }
             // 侧边芯片叠卡几何兜底触发：防止非激活 NSPanel 内 SwiftUI .onHover 漏触发；
             // 仅当指针落入下方芯片叠卡区时展开，停在上方预览卡时不展开、展开后回上方也不收起。
@@ -427,7 +565,16 @@ extension DockController {
                     expanded: isSideChipStackExpanded
                 )
                 let stackBandH = metrics.trayPadBottom + geom.collapsedListHeight + geom.sectionGap * 0.5
-                if mouse.y <= trayRect.minY + stackBandH {
+                let selIdx = min(max(selectedWindowIndex, 0), max(geom.cardSizes.count - 1, 0))
+                let activeChipW = geom.cardSizes.indices.contains(selIdx)
+                    ? metrics.sideChipWidth(forCardWidth: geom.cardSizes[selIdx].width)
+                    : geom.chipWidth
+                let stackMinX: CGFloat = position == .right
+                    ? (trayRect.maxX - metrics.trayPadX - activeChipW)
+                    : (trayRect.minX + metrics.trayPadX)
+                if mouse.y <= trayRect.minY + stackBandH,
+                   mouse.x >= stackMinX - 8,
+                   mouse.x <= stackMinX + activeChipW + 8 {
                     expandSideChipStack()
                 }
             }
@@ -447,6 +594,7 @@ extension DockController {
         switch stripHitTarget(at: mouse) {
         case .tailToggle:
             if hoveredLaunchIndex != nil { hoveredLaunchIndex = nil }
+            if hoveredTrash { hoveredTrash = false }
             if !hoveredTailToggle {
                 if canHoldForTray,
                    let trayRect = trayApproachRect,
@@ -457,8 +605,23 @@ extension DockController {
                 Haptics.fire(.hoverAppRow, trace: "程序坞未启动入口")
                 diagonalHoldStartedAt = nil
             }
+        case .trash:
+            if hoveredLaunchIndex != nil { hoveredLaunchIndex = nil }
+            if hoveredTailToggle { hoveredTailToggle = false }
+            if !hoveredTrash {
+                if canHoldForTray,
+                   let trayRect = trayApproachRect,
+                   shouldHoldDiagonalApproach(at: mouse, trayRect: trayRect, now: now, isAdvancing: isAdvancing) {
+                    return
+                }
+                hoverApp(at: nil)
+                hoveredTrash = true
+                Haptics.fire(.hoverAppRow, trace: "程序坞废纸篓")
+                diagonalHoldStartedAt = nil
+            }
         case .runningApp(let idx):
             if hoveredTailToggle { hoveredTailToggle = false }
+            if hoveredTrash { hoveredTrash = false }
             if hoveredAppIndex != idx {
                 if canHoldForTray,
                    let trayRect = trayApproachRect,
@@ -475,14 +638,390 @@ extension DockController {
             }
         case .launchApp(let idx):
             if hoveredTailToggle { hoveredTailToggle = false }
+            if hoveredTrash { hoveredTrash = false }
             if hoveredLaunchIndex != idx {
                 hoveredLaunchIndex = idx
                 Haptics.fire(.hoverAppRow, trace: "程序坞未启动App")
             }
         case .none:
             if hoveredTailToggle { hoveredTailToggle = false }
+            if hoveredTrash { hoveredTrash = false }
             if hoveredLaunchIndex != nil { hoveredLaunchIndex = nil }
         }
+    }
+
+    // MARK: - 外部文件拖拽投放
+
+    private struct ResolvedAppDropTarget {
+        let target: DockAppDropState.Target
+        let appName: String
+        let appURL: URL
+        let bundleID: String?
+        let runningPID: pid_t?
+        let isSelf: Bool
+    }
+
+    private func preferredAppDropOperation(for sourceMask: NSDragOperation) -> NSDragOperation {
+        if sourceMask.contains(.generic) { return .generic }
+        if sourceMask.contains(.copy) { return .copy }
+        return sourceMask
+    }
+
+    private func resolveRunningAppDropTarget(at index: Int) -> ResolvedAppDropTarget? {
+        guard groups.indices.contains(index) else { return nil }
+        let group = groups[index]
+        let pid = group.pid
+        let runningApp: NSRunningApplication? = pid > 0 ? NSRunningApplication(processIdentifier: pid) : nil
+        let bundleID = group.bundleID ?? runningApp?.bundleIdentifier
+        let appURL = runningApp?.bundleURL
+            ?? bundleID.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+        guard let appURL else { return nil }
+        let isSelf = (pid > 0 && pid == ProcessInfo.processInfo.processIdentifier)
+            || (bundleID != nil && bundleID == Bundle.main.bundleIdentifier)
+        return ResolvedAppDropTarget(
+            target: .running(pid: pid),
+            appName: group.appName,
+            appURL: appURL,
+            bundleID: bundleID,
+            runningPID: pid > 0 ? pid : nil,
+            isSelf: isSelf
+        )
+    }
+
+    private func resolveLaunchableAppDropTarget(at index: Int) -> ResolvedAppDropTarget? {
+        guard launchables.indices.contains(index) else { return nil }
+        let app = launchables[index]
+        let runningApp: NSRunningApplication? = (app.runningPID ?? 0) > 0
+            ? NSRunningApplication(processIdentifier: app.runningPID!)
+            : nil
+        let canonicalBundleID: String? = app.bundleID
+            ?? runningApp?.bundleIdentifier
+            ?? (!app.path.isEmpty ? Bundle(path: app.path)?.bundleIdentifier : nil)
+            ?? (!app.id.hasPrefix("running-") && !app.id.hasPrefix("/") ? app.id : nil)
+        let appURL: URL? = runningApp?.bundleURL
+            ?? (!app.path.isEmpty ? URL(fileURLWithPath: app.path) : nil)
+            ?? canonicalBundleID.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+        guard let appURL else { return nil }
+        let isSelf = ((app.runningPID ?? 0) > 0 && app.runningPID == ProcessInfo.processInfo.processIdentifier)
+            || (canonicalBundleID != nil && canonicalBundleID == Bundle.main.bundleIdentifier)
+        return ResolvedAppDropTarget(
+            target: .launchable(id: app.id),
+            appName: app.name,
+            appURL: appURL,
+            bundleID: canonicalBundleID,
+            runningPID: (app.runningPID ?? 0) > 0 ? app.runningPID : nil,
+            isSelf: isSelf
+        )
+    }
+
+    private func clearTrashDragHighlightOnly() {
+        if trashDropAction != .none { trashDropAction = .none }
+        if hoveredTrash { hoveredTrash = false }
+        lastTrashDropHapticAction = .none
+    }
+
+    private func clearTailToggleSpringLoad(resetVisited: Bool) {
+        if isDragHoveringTailToggle { isDragHoveringTailToggle = false }
+        if hoveredTailToggle { hoveredTailToggle = false }
+        tailToggleSpringLoadWork?.cancel()
+        tailToggleSpringLoadWork = nil
+        if resetVisited { tailToggleSpringLoadedThisVisit = false }
+    }
+
+    func handleStripFileDragUpdated(_ context: DockDragContext) -> NSDragOperation {
+        guard isVisible, !isExitingStrip else {
+            if isFileDragHoveringStrip {
+                handleStripFileDragExited()
+            }
+            return []
+        }
+        if isContextMenuOpen {
+            clearContextMenuState()
+        }
+        guard let stripRect = currentStripContentRect, stripRect.contains(context.screenPoint) else {
+            if isFileDragHoveringStrip { isFileDragHoveringStrip = false }
+            clearTrashDragHighlightOnly()
+            clearAppFileDropState(resetCache: false)
+            if hoveredTailToggle { hoveredTailToggle = false }
+            syncPanelMousePassthrough(at: context.screenPoint)
+            return []
+        }
+        guard !context.urls.isEmpty else {
+            clearTrashDragHighlightOnly()
+            clearAppFileDropState(resetCache: false)
+            if hoveredTailToggle { hoveredTailToggle = false }
+            return []
+        }
+        isFileDragHoveringStrip = true
+        alwaysOnLeaveStartedAt = nil
+        stripPanel?.ignoresMouseEvents = false
+        if hoveredAppIndex != nil { hoverApp(at: nil) }
+        if trayPanel?.isVisible == true { hideTray() }
+
+        switch stripHitTarget(at: context.screenPoint) {
+        case .trash:
+            guard showsTrashButton else {
+                clearTrashDragHighlightOnly()
+                clearAppFileDropState(resetCache: false)
+                if hoveredTailToggle { hoveredTailToggle = false }
+                return []
+            }
+            clearAppFileDropState(resetCache: false)
+            if hoveredTailToggle { hoveredTailToggle = false }
+            let (action, _) = trashService.classifyDraggedURLs(context.urls)
+            guard action != .none else {
+                clearTrashDragHighlightOnly()
+                return []
+            }
+            if hoveredLaunchIndex != nil { hoveredLaunchIndex = nil }
+            if !hoveredTrash { hoveredTrash = true }
+            if lastTrashDropHapticAction != action {
+                lastTrashDropHapticAction = action
+                Haptics.fire(.hoverAppRow, trace: "废纸篓拖拽悬停")
+            }
+            if trashDropAction != action {
+                trashDropAction = action
+            }
+            if case .eject = action {
+                return .generic
+            }
+            return .move
+
+        case .runningApp(let idx):
+            clearTrashDragHighlightOnly()
+            clearTailToggleSpringLoad(resetVisited: true)
+            guard let resolved = resolveRunningAppDropTarget(at: idx) else {
+                if activeAppDrop != nil { activeAppDrop = nil }
+                lastAppDropHapticTarget = nil
+                return []
+            }
+            return evaluateAppDropHover(resolved: resolved, context: context)
+
+        case .launchApp(let idx):
+            clearTrashDragHighlightOnly()
+            clearTailToggleSpringLoad(resetVisited: true)
+            guard let resolved = resolveLaunchableAppDropTarget(at: idx) else {
+                if activeAppDrop != nil { activeAppDrop = nil }
+                lastAppDropHapticTarget = nil
+                return []
+            }
+            return evaluateAppDropHover(resolved: resolved, context: context)
+
+        case .tailToggle:
+            guard showsTailToggleButton else {
+                clearTrashDragHighlightOnly()
+                clearAppFileDropState(resetCache: false)
+                if hoveredTailToggle { hoveredTailToggle = false }
+                return []
+            }
+            clearTrashDragHighlightOnly()
+            if activeAppDrop != nil { activeAppDrop = nil }
+            lastAppDropHapticTarget = nil
+            if hoveredLaunchIndex != nil { hoveredLaunchIndex = nil }
+            if !tailToggleSpringLoadedThisVisit {
+                if !isDragHoveringTailToggle {
+                    isDragHoveringTailToggle = true
+                    hoveredTailToggle = true
+                    Haptics.fire(.hoverAppRow, trace: "拖拽悬停2x2切换")
+                }
+            } else {
+                if isDragHoveringTailToggle { isDragHoveringTailToggle = false }
+                if !hoveredTailToggle { hoveredTailToggle = true }
+            }
+            if !tailToggleSpringLoadedThisVisit && tailToggleSpringLoadWork == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.tailToggleSpringLoadWork = nil
+                        guard self.isVisible,
+                              !self.isExitingStrip,
+                              self.isFileDragHoveringStrip,
+                              self.isDragHoveringTailToggle else { return }
+                        self.tailToggleSpringLoadedThisVisit = true
+                        self.toggleLaunchSegment()
+                    }
+                }
+                tailToggleSpringLoadWork = work
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + DockAppFileDropPolicy.tailToggleSpringLoadDelay,
+                    execute: work
+                )
+            }
+            return []
+
+        case .none:
+            clearTrashDragHighlightOnly()
+            clearAppFileDropState(resetCache: false)
+            if hoveredTailToggle { hoveredTailToggle = false }
+            return []
+        }
+    }
+
+    private func evaluateAppDropHover(
+        resolved: ResolvedAppDropTarget,
+        context: DockDragContext
+    ) -> NSDragOperation {
+        let isForceOpen = NSEvent.modifierFlags.contains([.command, .option])
+        let (decision, _) = appFileDropService.evaluate(
+            urls: context.urls,
+            dragSessionToken: context.pasteboardChangeCount,
+            targetAppURL: resolved.appURL,
+            isTargetSelf: resolved.isSelf,
+            isForceOpen: isForceOpen
+        )
+        guard decision.isAccepted else {
+            if activeAppDrop != nil { activeAppDrop = nil }
+            lastAppDropHapticTarget = nil
+            return []
+        }
+        let state = DockAppDropState(
+            target: resolved.target,
+            appName: resolved.appName,
+            appURL: resolved.appURL,
+            bundleID: resolved.bundleID,
+            runningPID: resolved.runningPID,
+            decision: decision
+        )
+        if hoveredLaunchIndex != nil { hoveredLaunchIndex = nil }
+        if hoveredTailToggle { hoveredTailToggle = false }
+        if hoveredTrash { hoveredTrash = false }
+        if activeAppDrop != state {
+            activeAppDrop = state
+        }
+        if lastAppDropHapticTarget != state.target {
+            lastAppDropHapticTarget = state.target
+            Haptics.fire(.hoverAppRow, trace: "应用图标拖拽悬停")
+        }
+        return preferredAppDropOperation(for: context.sourceOperationMask)
+    }
+
+    func handleStripFileDragExited() {
+        isFileDragHoveringStrip = false
+        clearTrashDragHighlightOnly()
+        clearAppFileDropState(resetCache: true)
+        if hoveredTailToggle { hoveredTailToggle = false }
+        syncPanelMousePassthrough()
+    }
+
+    func handleStripFileDrop(_ context: DockDragContext) -> Bool {
+        let target = stripHitTarget(at: context.screenPoint)
+        isFileDragHoveringStrip = false
+
+        switch target {
+        case .trash:
+            clearAppFileDropState(resetCache: true)
+            guard isVisible, !isExitingStrip, showsTrashButton else {
+                clearTrashDragHighlightOnly()
+                syncPanelMousePassthrough()
+                return false
+            }
+
+            let (action, _) = trashService.classifyDraggedURLs(context.urls)
+            clearTrashDragHighlightOnly()
+            syncPanelMousePassthrough()
+
+            guard action != .none else { return false }
+
+            trashService.performDrop(urls: context.urls) { [weak self] result in
+                guard let self else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        Haptics.fire(.hoverPreviewThumb, trace: "废纸篓投放")
+                    case .failure(let error):
+                        glog("[程序坞废纸篓] 投放失败: \(error.localizedDescription)")
+                        if self.isVisible {
+                            self.showTrashFeedback("无法完成操作：\(error.localizedDescription)")
+                        } else {
+                            DispatchQueue.main.async {
+                                let alert = NSAlert()
+                                alert.alertStyle = .warning
+                                alert.messageText = "无法完成废纸篓操作"
+                                alert.informativeText = error.localizedDescription
+                                alert.addButton(withTitle: "好")
+                                alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
+                                NSApp.activate(ignoringOtherApps: true)
+                                alert.runModal()
+                            }
+                        }
+                    }
+                }
+            }
+            return true
+
+        case .runningApp(let idx):
+            guard isVisible, !isExitingStrip, let resolved = resolveRunningAppDropTarget(at: idx) else {
+                clearTrashDragHighlightOnly()
+                clearAppFileDropState(resetCache: true)
+                syncPanelMousePassthrough()
+                return false
+            }
+            return performAppDrop(resolved: resolved, context: context)
+
+        case .launchApp(let idx):
+            guard isVisible, !isExitingStrip, let resolved = resolveLaunchableAppDropTarget(at: idx) else {
+                clearTrashDragHighlightOnly()
+                clearAppFileDropState(resetCache: true)
+                syncPanelMousePassthrough()
+                return false
+            }
+            return performAppDrop(resolved: resolved, context: context)
+
+        case .tailToggle, .none:
+            clearTrashDragHighlightOnly()
+            clearAppFileDropState(resetCache: true)
+            if hoveredTailToggle { hoveredTailToggle = false }
+            syncPanelMousePassthrough()
+            return false
+        }
+    }
+
+    private func performAppDrop(
+        resolved: ResolvedAppDropTarget,
+        context: DockDragContext
+    ) -> Bool {
+        let isForceOpen = NSEvent.modifierFlags.contains([.command, .option])
+        let (_, acceptedURLs) = appFileDropService.evaluate(
+            urls: context.urls,
+            dragSessionToken: context.pasteboardChangeCount,
+            targetAppURL: resolved.appURL,
+            isTargetSelf: resolved.isSelf,
+            isForceOpen: isForceOpen
+        )
+        clearTrashDragHighlightOnly()
+        clearAppFileDropState(resetCache: true)
+        syncPanelMousePassthrough()
+
+        guard !acceptedURLs.isEmpty else { return false }
+
+        Haptics.fire(.hoverPreviewThumb, trace: "应用图标文件投放")
+        if resolved.runningPID == nil, let bundleID = resolved.bundleID {
+            notifyUserLaunched(bundleID: bundleID, preferredDisplayID: activeDisplayID)
+        }
+        let appName = resolved.appName
+        appFileDropService.openFiles(acceptedURLs, withApplicationAt: resolved.appURL) { result in
+            if case .failure(let error) = result {
+                glog("[程序坞拖放] 用 \(appName) 打开文件失败: \(error.localizedDescription)")
+                DispatchQueue.main.async {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "无法用「\(appName)」打开项目"
+                    alert.informativeText = error.localizedDescription
+                    alert.addButton(withTitle: "好")
+                    alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
+                    NSApp.activate(ignoringOtherApps: true)
+                    alert.runModal()
+                }
+            }
+        }
+
+        if !isShowingPersistentStrip && isVisible {
+            dismiss(reason: "拖放文件到应用打开")
+        } else if isShowingPersistentStrip {
+            endAlwaysOnInteraction(exitLaunchSegment: true)
+        }
+        return true
     }
 
     // MARK: - Safe-Triangle 防误串（斜向移入托盘不误切隔壁图标）

@@ -62,11 +62,20 @@ final class DockEdgeSensor {
     private var isRunning = false
     private var globalMoveMonitor: Any?
     private var localMoveMonitor: Any?
+    private var globalDragMonitor: Any?
+    private var localDragMonitor: Any?
+    private var cachedDragPasteboardChangeCount: Int = -1
+    private var cachedDragHasFileURL: Bool = false
     private var screenObserver: NSObjectProtocol?
     private var wakeObservers: [NSObjectProtocol] = []
     private var dwellTimer: Timer?
     private var prewarmTimer: Timer?
     private var openPollTimer: Timer?
+
+    /// 当前是否正在拖拽本地文件（按 `NSPasteboard.changeCount` 缓存，零每帧开销）。
+    var isFileDragActive: Bool {
+        currentDragHasFileURL(buttonsPressed: NSEvent.pressedMouseButtons != 0)
+    }
 
     // MARK: - 生命周期与外部同步
 
@@ -120,6 +129,27 @@ final class DockEdgeSensor {
             }
             return event
         }
+
+        // 拖拽文件贴边时系统只派发 `leftMouseDragged` / `leftMouseUp`（不再派发 `mouseMoved`）
+        globalDragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] _ in
+            guard let self else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self.handleMouseMoved() }
+            } else {
+                Task { @MainActor [weak self] in self?.handleMouseMoved() }
+            }
+        }
+
+        localDragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            if let self {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { self.handleMouseMoved() }
+                } else {
+                    Task { @MainActor [weak self] in self?.handleMouseMoved() }
+                }
+            }
+            return event
+        }
     }
 
     func stop() {
@@ -134,6 +164,16 @@ final class DockEdgeSensor {
             NSEvent.removeMonitor(localMoveMonitor)
             self.localMoveMonitor = nil
         }
+        if let globalDragMonitor {
+            NSEvent.removeMonitor(globalDragMonitor)
+            self.globalDragMonitor = nil
+        }
+        if let localDragMonitor {
+            NSEvent.removeMonitor(localDragMonitor)
+            self.localDragMonitor = nil
+        }
+        cachedDragPasteboardChangeCount = -1
+        cachedDragHasFileURL = false
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
             self.screenObserver = nil
@@ -182,10 +222,12 @@ final class DockEdgeSensor {
         let remaining = newDuration - (now - enteredAt)
         if remaining <= 0 {
             _ = machine.edgeExited(displayID: dwellingID, now: now)
+            let buttonsPressed = NSEvent.pressedMouseButtons != 0
             let effect = machine.edgeEntered(
                 displayID: dwellingID,
-                mouseButtonsPressed: NSEvent.pressedMouseButtons != 0,
+                mouseButtonsPressed: buttonsPressed,
                 suppressed: isSuppressed?() ?? false,
+                isFileDrag: currentDragHasFileURL(buttonsPressed: buttonsPressed),
                 now: now
             )
             apply(effect)
@@ -210,6 +252,7 @@ final class DockEdgeSensor {
                 displayID: displayID,
                 mouseButtonsPressed: false,
                 suppressed: false,
+                isFileDrag: false,
                 now: CFAbsoluteTimeGetCurrent()
             )
             machine.dwellDuration = savedDwell
@@ -252,8 +295,32 @@ final class DockEdgeSensor {
         evaluatePointer(at: NSEvent.mouseLocation, now: CFAbsoluteTimeGetCurrent())
     }
 
+    private func currentDragHasFileURL(buttonsPressed: Bool) -> Bool {
+        // 常驻条带占着另一块屏（`ignoredDisplayID != nil`）时不启用 80ms 文件拖拽快唤，
+        // 避免拖文件经过副屏边缘时瞬间抢走主屏常驻程序坞；
+        // 即使关闭废纸篓，自动隐藏模式下拖文件贴边仍应唤出程序坞以支持拖文件到 App 图标打开。
+        guard buttonsPressed, ignoredDisplayID == nil else {
+            return false
+        }
+        let pb = NSPasteboard(name: .drag)
+        let changeCount = pb.changeCount
+        if changeCount != cachedDragPasteboardChangeCount {
+            cachedDragPasteboardChangeCount = changeCount
+            if pb.types?.contains(.fileURL) == true {
+                cachedDragHasFileURL = true
+            } else {
+                cachedDragHasFileURL = pb.canReadObject(
+                    forClasses: [NSURL.self],
+                    options: [.urlReadingFileURLsOnly: true]
+                )
+            }
+        }
+        return cachedDragHasFileURL
+    }
+
     private func evaluatePointer(at point: CGPoint, now: Double) {
         let buttonsPressed = NSEvent.pressedMouseButtons != 0
+        let isFileDrag = currentDragHasFileURL(buttonsPressed: buttonsPressed)
         let suppressed = isSuppressed?() ?? false
 
         // 常驻条带换屏/条带隐藏后,原先那块屏的在途 dwell 立刻作废:
@@ -279,6 +346,7 @@ final class DockEdgeSensor {
                     displayID: displayID,
                     mouseButtonsPressed: buttonsPressed,
                     suppressed: suppressed,
+                    isFileDrag: isFileDrag,
                     now: now
                 )
             }
@@ -289,6 +357,7 @@ final class DockEdgeSensor {
                     displayID: displayID,
                     mouseButtonsPressed: buttonsPressed,
                     suppressed: suppressed,
+                    isFileDrag: isFileDrag,
                     now: now
                 )
             } else {
@@ -303,7 +372,8 @@ final class DockEdgeSensor {
                 point: point,
                 now: now,
                 buttonsPressed: buttonsPressed,
-                suppressed: suppressed
+                suppressed: suppressed,
+                isFileDrag: isFileDrag
             )
         }
     }
@@ -312,6 +382,7 @@ final class DockEdgeSensor {
         displayID: CGDirectDisplayID,
         mouseButtonsPressed: Bool,
         suppressed: Bool,
+        isFileDrag: Bool,
         now: Double
     ) {
         let previousDwellingID: CGDirectDisplayID? = if case .dwelling(let id, _) = machine.state { id } else { nil }
@@ -319,16 +390,17 @@ final class DockEdgeSensor {
             displayID: displayID,
             mouseButtonsPressed: mouseButtonsPressed,
             suppressed: suppressed,
+            isFileDrag: isFileDrag,
             now: now
         )
         if machine.state == .idle {
             stopDwellTimer()
         }
         if case .dwelling(let dwellingID, _) = machine.state, previousDwellingID != dwellingID {
-            // · 短 dwell（50–280ms）：贴边立刻预热；
+            // · 短 dwell（50–280ms）或文件拖拽（80ms）：贴边立刻预热；
             // · 长 dwell（3.0s 跨屏停边）：延后到「到点前 0.5s」（2.5s 时）再预热 ——
             //   路过副屏底边零开销，真停满 3.0s 切过去时图标热启动不空白 ✓
-            if machine.dwellDuration <= Self.prewarmDwellCeiling {
+            if isFileDrag || machine.dwellDuration <= Self.prewarmDwellCeiling {
                 stopPrewarmTimer()
                 onEdgePrewarm?(dwellingID)
             } else {
@@ -344,10 +416,16 @@ final class DockEdgeSensor {
         point: CGPoint,
         now: Double,
         buttonsPressed: Bool,
-        suppressed: Bool
+        suppressed: Bool,
+        isFileDrag: Bool
     ) {
         if suppressed {
-            let effect = machine.tick(now: now, mouseButtonsPressed: buttonsPressed, suppressed: true)
+            let effect = machine.tick(
+                now: now,
+                mouseButtonsPressed: buttonsPressed,
+                suppressed: true,
+                isFileDrag: isFileDrag
+            )
             apply(effect)
             return
         }
@@ -367,6 +445,7 @@ final class DockEdgeSensor {
                         displayID: displayID,
                         mouseButtonsPressed: buttonsPressed,
                         suppressed: false,
+                        isFileDrag: isFileDrag,
                         now: now
                     )
                 }
@@ -380,7 +459,12 @@ final class DockEdgeSensor {
             let effect = machine.pointerLeftSurface(displayID: displayID, now: now)
             apply(effect)
         case .leaving:
-            let effect = machine.tick(now: now, mouseButtonsPressed: buttonsPressed, suppressed: false)
+            let effect = machine.tick(
+                now: now,
+                mouseButtonsPressed: buttonsPressed,
+                suppressed: false,
+                isFileDrag: isFileDrag
+            )
             apply(effect)
         case .idle, .dwelling:
             break
@@ -483,8 +567,14 @@ final class DockEdgeSensor {
         }
 
         let buttonsPressed = NSEvent.pressedMouseButtons != 0
+        let isFileDrag = currentDragHasFileURL(buttonsPressed: buttonsPressed)
         let suppressed = isSuppressed?() ?? false
-        let effect = machine.tick(now: now, mouseButtonsPressed: buttonsPressed, suppressed: suppressed)
+        let effect = machine.tick(
+            now: now,
+            mouseButtonsPressed: buttonsPressed,
+            suppressed: suppressed,
+            isFileDrag: isFileDrag
+        )
         apply(effect)
     }
 
@@ -513,6 +603,7 @@ final class DockEdgeSensor {
         let point = NSEvent.mouseLocation
         let now = CFAbsoluteTimeGetCurrent()
         let buttonsPressed = NSEvent.pressedMouseButtons != 0
+        let isFileDrag = currentDragHasFileURL(buttonsPressed: buttonsPressed)
         let suppressed = isSuppressed?() ?? false
 
         switch machine.state {
@@ -522,7 +613,8 @@ final class DockEdgeSensor {
                 point: point,
                 now: now,
                 buttonsPressed: buttonsPressed,
-                suppressed: suppressed
+                suppressed: suppressed,
+                isFileDrag: isFileDrag
             )
         case .idle, .dwelling:
             stopOpenPollTimer()

@@ -41,10 +41,7 @@ final class NativeDockGuard {
 
     private var isRunning = false
     private var currentGlancePosition: DockPosition = .bottom
-    private var eventTap: CFMachPort?
-    private var tapSource: CFRunLoopSource?
-    private var keyTap: CFMachPort?
-    private var keyTapSource: CFRunLoopSource?
+    private var activeTapSession: TapThreadSession?
     private var screenObserver: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var observerProbeWorkItems: [DispatchWorkItem] = []
@@ -85,11 +82,13 @@ final class NativeDockGuard {
         refreshGeometry(glancePosition: glancePosition)
 
         if isRunning {
-            if eventTap == nil {
-                installEventTap()
-            }
-            if keyTap == nil {
-                installKeyTap()
+            edgeLock.lock()
+            let activeGeneration = guardGeneration
+            edgeLock.unlock()
+            if let session = activeTapSession, session.requestInstallMissingTaps() {
+                // 已有活跃后台 tap 线程，已投递补装检查（例如后续才授予辅助功能权限）
+            } else {
+                startTapThread(generation: activeGeneration)
             }
             probeQueue.async { [weak self] in
                 self?.resetConsecutiveCountOnQueue()
@@ -104,8 +103,7 @@ final class NativeDockGuard {
         let activeGeneration = guardGeneration
         edgeLock.unlock()
 
-        installEventTap()
-        installKeyTap()
+        startTapThread(generation: activeGeneration)
         installObservers()
         startSafetyTimer(generation: activeGeneration)
     }
@@ -128,25 +126,19 @@ final class NativeDockGuard {
         guardGeneration &+= 1
         edgeLock.unlock()
 
-        if let tap = tapToInvalidate ?? eventTap {
+        let sessionToStop = activeTapSession
+        activeTapSession = nil
+
+        if let tap = tapToInvalidate {
+            CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
         }
-        eventTap = nil
-
-        if let tapSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), tapSource, .commonModes)
-            self.tapSource = nil
-        }
-
-        if let kTap = keyTapToInvalidate ?? keyTap {
+        if let kTap = keyTapToInvalidate {
+            CGEvent.tapEnable(tap: kTap, enable: false)
             CFMachPortInvalidate(kTap)
         }
-        keyTap = nil
 
-        if let keyTapSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), keyTapSource, .commonModes)
-            self.keyTapSource = nil
-        }
+        sessionToStop?.requestStop()
 
         removeObservers()
         cancelObserverProbeWorkItems()
@@ -198,10 +190,16 @@ final class NativeDockGuard {
         }
     }
 
-    // MARK: - 子系统 A：CGEventTap 边缘推入抑制
+    // MARK: - 子系统 A：独立后台 CFRunLoop 线程与 CGEventTap 边缘推入抑制
 
-    private func installEventTap() {
-        guard eventTap == nil else { return }
+    private func startTapThread(generation: UInt64) {
+        activeTapSession?.requestStop()
+        let session = TapThreadSession(generation: generation, owner: self)
+        activeTapSession = session
+        session.start()
+    }
+
+    fileprivate nonisolated func makeEventTap() -> CFMachPort? {
         let eventTypes: [CGEventType] = [
             .mouseMoved,
             .leftMouseDragged,
@@ -219,52 +217,57 @@ final class NativeDockGuard {
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
             glog("[Dock守卫] 创建边缘抑制 CGEventTap 失败（可能缺少辅助功能权限）")
-            return
+            return nil
         }
-
-        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
-        if let source {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        CGEvent.tapEnable(tap: tap, enable: true)
-
-        eventTap = tap
-        tapSource = source
-
-        edgeLock.lock()
-        cachedEventTap = tap
-        tapRunning = true
-        edgeLock.unlock()
+        return tap
     }
 
     /// 只读键盘事件 tap（`.listenOnly`）：在 WindowServer 消费系统符号热键前被动观察
     /// `⌥⌘D`（用户主动唤起原生 Dock）与 `⌃↑`/`⌃↓`/`F3`（调度中心快捷键），绝不阻塞或修改任何按键。
-    private func installKeyTap() {
-        guard keyTap == nil else { return }
+    fileprivate nonisolated func makeKeyTap() -> CFMachPort? {
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-        guard let tap = CGEvent.tapCreate(
+        return CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .listenOnly,
             eventsOfInterest: mask,
             callback: nativeDockGuardKeyTapCallback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
-            return
-        }
+        )
+    }
 
-        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
-        if let source {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        CGEvent.tapEnable(tap: tap, enable: true)
-
-        keyTap = tap
-        keyTapSource = source
-
+    fileprivate nonisolated func registerEventTap(_ tap: CFMachPort, generation: UInt64) -> Bool {
         edgeLock.lock()
+        guard isGuardActive, guardGeneration == generation else {
+            edgeLock.unlock()
+            return false
+        }
+        cachedEventTap = tap
+        tapRunning = true
+        edgeLock.unlock()
+        return true
+    }
+
+    fileprivate nonisolated func registerKeyTap(_ tap: CFMachPort, generation: UInt64) -> Bool {
+        edgeLock.lock()
+        guard isGuardActive, guardGeneration == generation else {
+            edgeLock.unlock()
+            return false
+        }
         cachedKeyTap = tap
         keyTapRunning = true
+        edgeLock.unlock()
+        return true
+    }
+
+    fileprivate nonisolated func unregisterTaps(generation: UInt64) {
+        edgeLock.lock()
+        if guardGeneration == generation {
+            cachedEventTap = nil
+            tapRunning = false
+            cachedKeyTap = nil
+            keyTapRunning = false
+        }
         edgeLock.unlock()
     }
 
@@ -499,7 +502,7 @@ final class NativeDockGuard {
         probeQueue.asyncAfter(deadline: .now() + Self.intrusionConfirmDelaySeconds, execute: item)
     }
 
-    private nonisolated func isActiveGeneration(_ generation: UInt64) -> Bool {
+    fileprivate nonisolated func isActiveGeneration(_ generation: UInt64) -> Bool {
         edgeLock.lock()
         let active = isGuardActive && guardGeneration == generation
         edgeLock.unlock()
@@ -878,6 +881,319 @@ private enum HIServicesDockBridge {
         guard let handle, let sym = dlsym(handle, "CoreDockSetAutoHideEnabled") else { return nil }
         return unsafeBitCast(sym, to: SetAutoHideFn.self)
     }()
+}
+
+private final class TapThreadSession: @unchecked Sendable {
+    private static let threadName = "com.glance.dock.nativeGuard.tap"
+
+    let generation: UInt64
+    private weak var owner: NativeDockGuard?
+
+    private let lock = NSLock()
+    private var runLoop: CFRunLoop?
+    private var controlSource: CFRunLoopSource?
+    private var eventTap: CFMachPort?
+    private var tapSource: CFRunLoopSource?
+    private var keyTap: CFMachPort?
+    private var keyTapSource: CFRunLoopSource?
+    private var isStopped = false
+    private var needsInstallCheck = false
+    private var hasExited = false
+
+    private let readySemaphore = DispatchSemaphore(value: 0)
+    private var didSignalReady = false
+
+    init(generation: UInt64, owner: NativeDockGuard) {
+        self.generation = generation
+        self.owner = owner
+    }
+
+    func start() {
+        let thread = Thread { [self] in
+            self.runLoopThreadMain()
+        }
+        thread.name = Self.threadName
+        thread.qualityOfService = .userInteractive
+        thread.start()
+
+        // 仅等待后台 RunLoop 注册好控制源（不等待 CGEvent.tapCreate），避免主线程被 WindowServer 阻塞。
+        _ = readySemaphore.wait(timeout: .now() + .seconds(1))
+    }
+
+    @discardableResult
+    func requestInstallMissingTaps() -> Bool {
+        lock.lock()
+        if isStopped || hasExited {
+            lock.unlock()
+            return false
+        }
+        let hasMissing = (eventTap == nil || keyTap == nil)
+        guard hasMissing else {
+            needsInstallCheck = false
+            lock.unlock()
+            return true
+        }
+        needsInstallCheck = true
+        let rl = runLoop
+        let src = controlSource
+        lock.unlock()
+
+        if let src {
+            CFRunLoopSourceSignal(src)
+        }
+        if let rl {
+            CFRunLoopWakeUp(rl)
+        }
+        return true
+    }
+
+    func requestStop() {
+        lock.lock()
+        isStopped = true
+        let rl = runLoop
+        let src = controlSource
+        lock.unlock()
+
+        if let src {
+            CFRunLoopSourceSignal(src)
+        }
+        if let rl {
+            CFRunLoopWakeUp(rl)
+        }
+    }
+
+    fileprivate func handleControlSourceSignal() {
+        lock.lock()
+        let shouldStop = isStopped
+        let shouldInstall = !shouldStop && needsInstallCheck
+        needsInstallCheck = false
+        lock.unlock()
+
+        if shouldStop {
+            CFRunLoopStop(CFRunLoopGetCurrent())
+            return
+        }
+        if shouldInstall {
+            installMissingTapsIfActive()
+        }
+    }
+
+    private func isStopRequested() -> Bool {
+        lock.lock()
+        let stopped = isStopped
+        lock.unlock()
+        return stopped
+    }
+
+    private func signalReadyIfNeeded() {
+        lock.lock()
+        let shouldSignal = !didSignalReady
+        didSignalReady = true
+        lock.unlock()
+        if shouldSignal {
+            readySemaphore.signal()
+        }
+    }
+
+    private func markExited() {
+        lock.lock()
+        hasExited = true
+        lock.unlock()
+    }
+
+    private func makeControlSource() -> CFRunLoopSource? {
+        var context = CFRunLoopSourceContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil,
+            equal: nil,
+            hash: nil,
+            schedule: nil,
+            cancel: nil,
+            perform: nativeDockGuardTapControlSourcePerform
+        )
+        return CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context)
+    }
+
+    private func runLoopThreadMain() {
+        let currentRunLoop = CFRunLoopGetCurrent()
+        let source = makeControlSource()
+
+        lock.lock()
+        if isStopped {
+            lock.unlock()
+            signalReadyIfNeeded()
+            markExited()
+            return
+        }
+        guard let source else {
+            lock.unlock()
+            signalReadyIfNeeded()
+            markExited()
+            return
+        }
+        runLoop = currentRunLoop
+        controlSource = source
+        CFRunLoopAddSource(currentRunLoop, source, .commonModes)
+        lock.unlock()
+
+        signalReadyIfNeeded()
+
+        installMissingTapsIfActive()
+
+        // 使用持久化的 controlSource 配合 CFRunLoopRunInMode，避免 CFRunLoopStop 发生在进入循环前导致空等。
+        while !isStopRequested() {
+            let result = CFRunLoopRunInMode(.defaultMode, CFTimeInterval.greatestFiniteMagnitude, false)
+            if result == .stopped || result == .finished {
+                break
+            }
+        }
+
+        teardownOnTapThread()
+        markExited()
+    }
+
+    private func installMissingTapsIfActive() {
+        guard !isStopRequested(), let owner, owner.isActiveGeneration(generation) else { return }
+
+        lock.lock()
+        let needEventTap = (eventTap == nil)
+        let needKeyTap = (keyTap == nil)
+        let currentRunLoop = runLoop
+        lock.unlock()
+
+        guard let currentRunLoop else { return }
+
+        if needEventTap, let tap = owner.makeEventTap() {
+            attachTap(
+                tap,
+                to: currentRunLoop,
+                isEventTap: true,
+                owner: owner
+            )
+        }
+
+        guard !isStopRequested(), owner.isActiveGeneration(generation) else { return }
+
+        if needKeyTap, let tap = owner.makeKeyTap() {
+            attachTap(
+                tap,
+                to: currentRunLoop,
+                isEventTap: false,
+                owner: owner
+            )
+        }
+    }
+
+    private func attachTap(
+        _ tap: CFMachPort,
+        to currentRunLoop: CFRunLoop,
+        isEventTap: Bool,
+        owner: NativeDockGuard
+    ) {
+        guard let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            return
+        }
+
+        guard owner.isActiveGeneration(generation) else {
+            CFRunLoopSourceInvalidate(source)
+            CFMachPortInvalidate(tap)
+            return
+        }
+
+        lock.lock()
+        if isStopped {
+            lock.unlock()
+            CFRunLoopSourceInvalidate(source)
+            CFMachPortInvalidate(tap)
+            return
+        }
+        if isEventTap {
+            eventTap = tap
+            tapSource = source
+        } else {
+            keyTap = tap
+            keyTapSource = source
+        }
+        lock.unlock()
+
+        CFRunLoopAddSource(currentRunLoop, source, .commonModes)
+
+        let registered = isEventTap
+            ? owner.registerEventTap(tap, generation: generation)
+            : owner.registerKeyTap(tap, generation: generation)
+        guard registered, !isStopRequested() else {
+            CFRunLoopRemoveSource(currentRunLoop, source, .commonModes)
+            CFRunLoopSourceInvalidate(source)
+            if CFMachPortIsValid(tap) {
+                CGEvent.tapEnable(tap: tap, enable: false)
+                CFMachPortInvalidate(tap)
+            }
+            lock.lock()
+            if isEventTap {
+                eventTap = nil
+                tapSource = nil
+            } else {
+                keyTap = nil
+                keyTapSource = nil
+            }
+            lock.unlock()
+            return
+        }
+
+        CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    private func teardownOnTapThread() {
+        lock.lock()
+        let rl = runLoop
+        let ctrlSource = controlSource
+        let eTap = eventTap
+        let eSource = tapSource
+        let kTap = keyTap
+        let kSource = keyTapSource
+        runLoop = nil
+        controlSource = nil
+        eventTap = nil
+        tapSource = nil
+        keyTap = nil
+        keyTapSource = nil
+        lock.unlock()
+
+        if let rl, let eSource {
+            CFRunLoopRemoveSource(rl, eSource, .commonModes)
+            CFRunLoopSourceInvalidate(eSource)
+        }
+        if let eTap, CFMachPortIsValid(eTap) {
+            CGEvent.tapEnable(tap: eTap, enable: false)
+            CFMachPortInvalidate(eTap)
+        }
+
+        if let rl, let kSource {
+            CFRunLoopRemoveSource(rl, kSource, .commonModes)
+            CFRunLoopSourceInvalidate(kSource)
+        }
+        if let kTap, CFMachPortIsValid(kTap) {
+            CGEvent.tapEnable(tap: kTap, enable: false)
+            CFMachPortInvalidate(kTap)
+        }
+
+        if let rl, let ctrlSource {
+            CFRunLoopRemoveSource(rl, ctrlSource, .commonModes)
+            CFRunLoopSourceInvalidate(ctrlSource)
+        }
+
+        owner?.unregisterTaps(generation: generation)
+    }
+}
+
+private func nativeDockGuardTapControlSourcePerform(_ info: UnsafeMutableRawPointer?) {
+    guard let info else { return }
+    let session = Unmanaged<TapThreadSession>.fromOpaque(info).takeUnretainedValue()
+    session.handleControlSourceSignal()
 }
 
 private func nativeDockGuardTapCallback(

@@ -1545,6 +1545,9 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
     private var lastSelected: CGWindowID?
     private var winCacheAt: CFAbsoluteTime = 0
     private var sweepScheduled = false
+    /// 池队列独占：无流且不在台上时延迟回收保留帧，避免空闲态常驻 CGImage 缓冲
+    private var idleFrameTrimWork: DispatchWorkItem?
+    private static let idleFrameTTL: TimeInterval = 60
 
     /// 把"当前界面上该活的窗口"交给池。池负责开/停到一致(对象池 reconcile)。
     /// - Parameter items: 每扇窗带**卡片盒**(pt,`PanelMetrics.thumbSize(real:aspect:)`,与视图里
@@ -1646,6 +1649,9 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
             activeOwner = nil
         }
         gateLock.unlock()
+        if on {
+            queue.async { [weak self] in self?.cancelIdleFrameTrimOnQueue() }
+        }
     }
 
     /// 面板开着的头这么久**不起流**(快照照常显示;只挡掉"瞄一眼就走"的那些)
@@ -1675,6 +1681,7 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
             guard let self else { return }
             // 面板/程序坞不在台上或非当前租约 ⇒ **一条都不许起**(见 `isAccepting` 的病例)
             guard self.isOwnerAllowed(owner) else { return }
+            self.cancelIdleFrameTrimOnQueue()
             let resolvedScale = scale ?? PanelScreen.scale
             self.activeScale = resolvedScale
             self.lastOwner = owner
@@ -1848,6 +1855,9 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
             self.startedAt.removeAll(); self.firstFrameLogged.removeAll()
             self.idleSince.removeAll(); self.pending.removeAll()
             self.gateRetryScheduled = false
+            if !self.isAccepting && self.handles.isEmpty && self.wanted.isEmpty {
+                self.scheduleIdleFrameTrimOnQueue()
+            }
             if deferStreamTeardown > 0, !streamsToStop.isEmpty {
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + deferStreamTeardown) {
                     Task {
@@ -1861,6 +1871,59 @@ final class LivePreviewPool: ObservableObject, @unchecked Sendable {
                 for stream in streamsToStop { Task { try? await stream.stopCapture() } }
                 glog("[直播] 全部停流(\(reason)) 共 \(n) 条 · 帧保留 \(self.latest.count) 张")
             }
+        }
+    }
+
+    private func cancelIdleFrameTrimOnQueue() {
+        idleFrameTrimWork?.cancel()
+        idleFrameTrimWork = nil
+    }
+
+    private func scheduleIdleFrameTrimOnQueue() {
+        cancelIdleFrameTrimOnQueue()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.idleFrameTrimWork = nil
+            guard !self.isAccepting && self.handles.isEmpty && self.wanted.isEmpty else { return }
+            self.clearRetainedFramesOnQueue(reason: "空闲 60s 自动回收")
+        }
+        idleFrameTrimWork = work
+        queue.asyncAfter(deadline: .now() + Self.idleFrameTTL, execute: work)
+    }
+
+    private func clearRetainedFramesOnQueue(reason: String) {
+        guard !isAccepting && handles.isEmpty && wanted.isEmpty else { return }
+        let count = latest.count
+        let hadLatest = count > 0 || !latestOrder.isEmpty
+        if hadLatest {
+            latest.removeAll(keepingCapacity: false)
+            latestOrder.removeAll(keepingCapacity: false)
+            translucentCache.removeAll(keepingCapacity: false)
+            translucentLogged.removeAll(keepingCapacity: false)
+        }
+        gateLock.lock()
+        let canClearCached = !acceptingFlag
+        let hadCached = canClearCached && !cachedFrames.isEmpty
+        if canClearCached {
+            cachedFrames.removeAll(keepingCapacity: false)
+        }
+        gateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isAccepting, !self.boxes.isEmpty else { return }
+            self.boxes.removeAll(keepingCapacity: false)
+        }
+        if isTraceEnabled && (hadLatest || hadCached) {
+            glog("[直播] 释放保留帧(\(reason)) 共 \(count) 张")
+        }
+    }
+
+    /// 在空闲 / 休眠 / 内存压力下立即回收已停流时保留的帧与主线程盒子。
+    func trimRetainedFrames(reason: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard !self.isAccepting && self.handles.isEmpty && self.wanted.isEmpty else { return }
+            self.cancelIdleFrameTrimOnQueue()
+            self.clearRetainedFramesOnQueue(reason: reason)
         }
     }
 

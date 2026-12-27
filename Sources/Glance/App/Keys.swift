@@ -255,6 +255,8 @@ enum Keys {
     static let dockCenterTray = "dock.centerTray"
     /// `dock.attentionEnabled` —— 程序坞应用启动/新消息提醒微动效（默认开：常驻轻探 2 下后静驻；自动隐藏探头 2.5s 自动收回）
     static let dockAttentionEnabled = "dock.attentionEnabled"
+    /// `dock.showTrash` —— 是否在程序坞末端显示废纸篓（默认开；键名源自 `GlanceCore.DockTrashPolicy.showTrashKey`）
+    static let dockShowTrash = DockTrashPolicy.showTrashKey
     /// `dock.nativeSnapshot` —— 接管前备份的原生 `com.apple.dock` 偏好快照（JSON，不暴露在设置页）
     static let dockSavedSnapshot = "dock.nativeSnapshot"
 
@@ -416,6 +418,11 @@ extension Keys {
         UserDefaults.standard.object(forKey: dockAttentionEnabled) as? Bool ?? KeyDefaults.dockAttentionEnabled
     }
 
+    /// 程序坞是否显示废纸篓（默认开）
+    static var isDockShowTrash: Bool {
+        UserDefaults.standard.object(forKey: dockShowTrash) as? Bool ?? KeyDefaults.dockShowTrash
+    }
+
     /// 老用户免打扰迁移：若从未写过 `app.onboardingCompleted`，但已存在历史运行配置键，
     /// 直接静默标为已完成，避免升级后打扰老用户。
     static func migrateOnboardingForLegacyUserIfNeeded() {
@@ -557,6 +564,8 @@ enum KeyDefaults {
     static let dockCenterTray = true
     /// 程序坞应用提醒微动效默认开启（替代原生无限弹跳）
     static let dockAttentionEnabled = true
+    /// 程序坞默认显示废纸篓（默认值源自 `GlanceCore.DockTrashPolicy.showTrashDefault`）
+    static let dockShowTrash = DockTrashPolicy.showTrashDefault
 
     // MARK: stage —— 上滑自由排窗工作台（Stage 1）
 

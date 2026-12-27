@@ -21,15 +21,19 @@ final class Snapshotter: ObservableObject {
     /// 预览图的保鲜期。超过就重拍 —— 与 `ThumbnailRefresher` 的"激活即重拍"互补:
     /// 那一条管"正在用的 App",这一条兜"没被激活但已经放很久"的窗。
     private static let cacheTTL: CFAbsoluteTime = 60
-    /// 缓存硬上界（字节 + 条数）：常态 48 MB / 80 张，保证多屏大户也有 0ms 热命中；
-    /// 内存压力 `.warning` 收到 16 MB / 24 张，休眠收到 24 MB / 32 张，`.critical` 全清。
-    private static let maxCacheBytes = 48 * 1024 * 1024
-    private static let maxCacheEntries = 80
-    private static let warningCacheBytes = 16 * 1024 * 1024
-    private static let warningCacheEntries = 24
-    private static let sleepCacheBytes = 24 * 1024 * 1024
-    private static let sleepCacheEntries = 32
+    /// 缓存硬上界（字节 + 条数）：常态 28 MB / 48 张，保证多屏大户也有 0ms 热命中；
+    /// 空闲 180s 或休眠收到 12 MB / 20 张，内存压力 `.warning` 收到 8 MB / 16 张，`.critical` 全清。
+    private static let maxCacheBytes = 28 * 1024 * 1024
+    private static let maxCacheEntries = 48
+    private static let warningCacheBytes = 8 * 1024 * 1024
+    private static let warningCacheEntries = 16
+    private static let sleepCacheBytes = 12 * 1024 * 1024
+    private static let sleepCacheEntries = 20
+    private static let idleCacheBytes = 12 * 1024 * 1024
+    private static let idleCacheEntries = 20
+    private static let idleTrimDelay: TimeInterval = 180
     private static let maxEverCaptured = 512
+    private var idleTrimWork: DispatchWorkItem?
 
     /// 会期世代:`clear()` 一次 = 上一局的图全部作废。
     ///
@@ -120,11 +124,34 @@ final class Snapshotter: ObservableObject {
         }
     }
 
+    @MainActor
+    private func cancelIdleTrim() {
+        idleTrimWork?.cancel()
+        idleTrimWork = nil
+    }
+
+    @MainActor
+    private func scheduleIdleTrim() {
+        cancelIdleTrim()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.idleTrimWork = nil
+                self.evictStaleEntries(olderThan: Self.cacheTTL)
+                self.evictIfNeeded(maxBytes: Self.idleCacheBytes, maxEntries: Self.idleCacheEntries)
+                Task { await shareable.clear() }
+            }
+        }
+        idleTrimWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleTrimDelay, execute: work)
+    }
+
     /// 系统内存压力瘦身（主线程调用）
     @MainActor
     func trimForMemoryPressure(critical: Bool) {
         Task { await shareable.clear() }
         if critical {
+            cancelIdleTrim()
             prune(keeping: [])
             everCaptured.removeAll()
         } else {
@@ -136,6 +163,7 @@ final class Snapshotter: ObservableObject {
     /// 休眠 / 熄屏时温和瘦身：清掉过期截图与 `SCShareableContent` 引用，保留热图供唤醒秒开
     @MainActor
     func trimForSleep() {
+        cancelIdleTrim()
         Task { await shareable.clear() }
         evictStaleEntries(olderThan: Self.cacheTTL)
         evictIfNeeded(maxBytes: Self.sleepCacheBytes, maxEntries: Self.sleepCacheEntries)
@@ -379,6 +407,7 @@ final class Snapshotter: ObservableObject {
         everCaptured.insert(wid)
         cacheAt[wid] = CFAbsoluteTimeGetCurrent()
         evictIfNeeded(maxBytes: Self.maxCacheBytes, maxEntries: Self.maxCacheEntries, protecting: wid)
+        scheduleIdleTrim()
         // 首图上屏时刻(相对按键):trace 下单独一行。逐张合并后它量的是
         // 第一张图落地的时刻,比旧的整批合并时刻更贴近用户第一次看见图的那一拍
         if first { SessionMarks.noteFirstThumb(batchSize) }

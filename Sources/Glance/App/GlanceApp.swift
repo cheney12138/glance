@@ -242,6 +242,11 @@ struct GlanceApp: App {
                 onDockConfigChanged: {
                     syncDockSubsystem(permissionsGranted: permissions.allGranted, dismissIfVisible: true)
                 },
+                onDockTrashConfigChanged: {
+                    let enabled = permissions.allGranted && Keys.isDockEnabled && Keys.isDockShowTrash
+                    dockController.setTrashMonitoringEnabled(enabled)
+                    dockController.reloadTrashConfiguration()
+                },
                 onRestoreNativeDock: {
                     restoreNativeDockManually()
                 }
@@ -654,10 +659,14 @@ struct GlanceApp: App {
             NSWorkspace.willSleepNotification,
             NSWorkspace.screensDidSleepNotification,
         ].map { name in
-            wsCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak stageController, weak dockController] _ in
                 Task { @MainActor in
                     guard !PanelStageProbe.isVisible() else { return }
                     Snapshotter.shared.trimForSleep()
+                    LivePreviewPool.shared.trimRetainedFrames(reason: "系统休眠")
+                    ImageCacheRegistry.trimAll(keepingFraction: 0.25)
+                    stageController?.trimForIdleOrSleep(critical: false)
+                    dockController?.reclaimIdleBackingStores(includeAutoHideStrip: true)
                     IconProvider.reapTerminatedPIDs()
                     DockAppsProvider.trimIconCache(keepingActiveCandidates: true)
                 }
@@ -665,12 +674,15 @@ struct GlanceApp: App {
         }
         // 系统内存压力监听：.warning 按热保留瘦身，.critical 全量释放可重建图像与色板缓存
         let pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
-        pressureSource.setEventHandler { [weak pressureSource] in
+        pressureSource.setEventHandler { [weak pressureSource, weak stageController, weak dockController] in
             guard let source = pressureSource else { return }
             let isCritical = source.data.contains(.critical)
             Task { @MainActor in
                 let beforeMB = Double(Snapshotter.shared.cacheMemoryBytes) / 1_048_576.0
                 Snapshotter.shared.trimForMemoryPressure(critical: isCritical)
+                LivePreviewPool.shared.trimRetainedFrames(reason: isCritical ? "内存临界压力" : "内存警告压力")
+                stageController?.trimForIdleOrSleep(critical: isCritical)
+                dockController?.reclaimIdleBackingStores(includeAutoHideStrip: true)
                 if isCritical {
                     ImageCacheRegistry.resetAll()
                     IconTint.reset()
@@ -758,6 +770,7 @@ struct GlanceApp: App {
             dockEdgeSensor.stop()
             dockEdgeSensor.ignoredDisplayID = nil
             NativeDockGuard.shared.stop()
+            dockController.setTrashMonitoringEnabled(false)
             if dockController.isAlwaysOnActive {
                 dockController.setAlwaysOnMode(false)
             } else if dockController.isVisible {
@@ -769,9 +782,15 @@ struct GlanceApp: App {
             NativeDockTakeover.apply(enabled: true, glancePosition: Keys.currentDockPosition)
             NativeDockGuard.shared.start(glancePosition: Keys.currentDockPosition)
             dockController.setAttentionMonitoringEnabled(Keys.isDockAttentionEnabled)
+            dockController.setTrashMonitoringEnabled(Keys.isDockShowTrash)
+            let trashDidRelayoutPersistent = (dockController.showsTrashButton != Keys.isDockShowTrash)
+                && dockController.isShowingPersistentStrip
+            dockController.reloadTrashConfiguration()
             if Keys.isDockAlwaysOn {
                 if dockController.isAlwaysOnActive {
-                    dockController.reloadAlwaysOnLayoutIfNeeded()
+                    if !trashDidRelayoutPersistent {
+                        dockController.reloadAlwaysOnLayoutIfNeeded()
+                    }
                 } else {
                     dockController.setAlwaysOnMode(true)
                 }
@@ -790,6 +809,7 @@ struct GlanceApp: App {
             dockEdgeSensor.ignoredDisplayID = nil
             NativeDockGuard.shared.stop()
             dockController.setAttentionMonitoringEnabled(false)
+            dockController.setTrashMonitoringEnabled(false)
             if dockController.isAlwaysOnActive {
                 dockController.setAlwaysOnMode(false)
             } else if dockController.isVisible {
@@ -804,6 +824,7 @@ struct GlanceApp: App {
         dockEdgeSensor.stop()
         dockEdgeSensor.ignoredDisplayID = nil
         NativeDockGuard.shared.stop()
+        dockController.setTrashMonitoringEnabled(false)
         if dockController.isAlwaysOnActive {
             dockController.setAlwaysOnMode(false)
         } else if dockController.isVisible {

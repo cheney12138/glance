@@ -1,7 +1,352 @@
+import AppKit
+import QuartzCore
 import SwiftUI
 
-/// 滚动视图的命名坐标系(组标题的位置都在这个坐标系里量)
-enum SettingsScrollSpace { static let name = "settingsScroll" }
+/// 仅被左侧 `SettingsTabRail` 观察的轻量导航态。
+///
+/// 为什么不放在根 `SettingsView` 的 `@State` 上（2026-12-26 录屏掉帧根因）：
+/// 滚动跨组改写根视图 `@State` 会触发整扇设置窗（含 `ScrollView` 与全部 19 行控件）同步重建，
+/// 在跨组瞬间阻塞 `NSScrollView` 事务 50–108ms。剥离后跨组仅重绘左侧 192pt 目录，右侧 0 重绘。
+@MainActor
+final class SettingsNavState: ObservableObject {
+    @Published var activeAnchor: String?
+
+    init(initialAnchor: String? = SettingsView.Page.general.anchor(SettingsView.Page.general.groups[0])) {
+        self.activeAnchor = initialAnchor
+    }
+}
+
+/// 零 SwiftUI 重绘的 AppKit `NSScrollView` 滚动监视器（替代 120Hz `GeometryReader + PreferenceKey`）。
+///
+/// 职责：
+/// 1. 挂载在 `ScrollView` 内容内部，直达底层 `NSScrollView`，可靠关闭竖向橡皮筋回弹；
+/// 2. 监听 `NSClipView.boundsDidChangeNotification`，用纯 AppKit 几何换算（~2μs）定位当前组并更新 `navState`；
+/// 3. 监听 `willStartLiveScroll` / `didEndLiveScroll`，滚动期间静音行悬停底色，杜绝滑过 19 行时反复触发 hover 动画。
+@MainActor
+final class SettingsScrollSpy {
+    private struct MarkerBox {
+        let anchor: String
+        weak var view: NSView?
+    }
+
+    private weak var scrollView: NSScrollView?
+    private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var liveEndObserver: NSObjectProtocol?
+    private var markers: [MarkerBox] = []
+
+    private var suppressUntil: CFAbsoluteTime = 0
+    private var currentPageGroups: [String] = SettingsView.Page.general.groups.map {
+        SettingsView.Page.general.anchor($0)
+    }
+    private var defaultTopAnchor: String? = nil
+
+    var onActiveAnchorChanged: ((String) -> Void)?
+
+    deinit {
+        if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
+        if let liveEndObserver { NotificationCenter.default.removeObserver(liveEndObserver) }
+    }
+
+    func configure(page: SettingsView.Page) {
+        currentPageGroups = page.groups.map { page.anchor($0) }
+        defaultTopAnchor = (page == .about) ? page.topAnchor : nil
+    }
+
+    func suppress(for duration: TimeInterval) {
+        suppressUntil = max(suppressUntil, CFAbsoluteTimeGetCurrent() + duration)
+    }
+
+    /// 跨页切换时瞬间无动画归顶（先中止残留惯性/隐式动画，杜绝从旧页底部生硬滚回顶部的卡顿）。
+    func scrollToTopImmediately() {
+        guard let sv = scrollView, let docView = sv.documentView else { return }
+        let clipView = sv.contentView
+        let targetY = topScrollOriginY(clipView: clipView, docView: docView)
+        let origin = NSPoint(x: clipView.bounds.origin.x, y: targetY)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            clipView.animator().setBoundsOrigin(origin)
+        }
+        clipView.setBoundsOrigin(origin)
+        sv.reflectScrolledClipView(clipView)
+    }
+
+    /// 滚动到指定锚点或页顶；返回是否已由底层 `NSScrollView` 原生完成（未命中标桩时可由调用方回退 `ScrollViewProxy`）。
+    @discardableResult
+    func scrollTo(anchor: String, topAnchor: String, animated: Bool) -> Bool {
+        guard let sv = scrollView, let docView = sv.documentView else { return false }
+        let clipView = sv.contentView
+        let targetY: CGFloat
+        if anchor == topAnchor {
+            targetY = topScrollOriginY(clipView: clipView, docView: docView)
+        } else {
+            markers.removeAll { $0.view == nil }
+            guard let markerView = markers.first(where: { $0.anchor == anchor && $0.view?.window === sv.window })?.view else {
+                return false
+            }
+            let rectInDoc = markerView.convert(markerView.bounds, to: docView)
+            targetY = clampedOriginY(forMarkerRectInDoc: rectInDoc, clipView: clipView, docView: docView)
+        }
+
+        let origin = NSPoint(x: clipView.bounds.origin.x, y: targetY)
+        if !animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                clipView.animator().setBoundsOrigin(origin)
+            }
+            clipView.setBoundsOrigin(origin)
+            sv.reflectScrolledClipView(clipView)
+            return true
+        }
+
+        let duration: TimeInterval = MotionPolicy.reduced ? 0.14 : 0.26
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = duration
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            ctx.allowsImplicitAnimation = true
+            clipView.animator().setBoundsOrigin(origin)
+        } completionHandler: { [weak sv] in
+            MainActor.assumeIsolated {
+                guard let sv else { return }
+                sv.reflectScrolledClipView(sv.contentView)
+            }
+        }
+        return true
+    }
+
+    private func topScrollOriginY(clipView: NSClipView, docView: NSView) -> CGFloat {
+        let insets = clipView.contentInsets
+        if clipView.isFlipped {
+            return docView.bounds.minY - insets.top
+        }
+        return max(
+            docView.bounds.minY - insets.bottom,
+            docView.bounds.maxY + insets.top - clipView.bounds.height
+        )
+    }
+
+    private func clampedOriginY(
+        forMarkerRectInDoc rectInDoc: CGRect,
+        clipView: NSClipView,
+        docView: NSView
+    ) -> CGFloat {
+        let insets = clipView.contentInsets
+        if clipView.isFlipped {
+            let minY = docView.bounds.minY - insets.top
+            let maxY = max(minY, docView.bounds.maxY + insets.bottom - clipView.bounds.height)
+            let desired = rectInDoc.minY - insets.top
+            return min(max(desired, minY), maxY)
+        } else {
+            let minY = docView.bounds.minY - insets.bottom
+            let maxY = max(minY, docView.bounds.maxY + insets.top - clipView.bounds.height)
+            let desired = rectInDoc.maxY + insets.top - clipView.bounds.height
+            return min(max(desired, minY), maxY)
+        }
+    }
+
+    func attach(scrollView sv: NSScrollView) {
+        sv.verticalScrollElasticity = .none
+        guard scrollView !== sv else { return }
+        detach()
+        scrollView = sv
+        sv.contentView.postsBoundsChangedNotifications = true
+
+        let center = NotificationCenter.default
+        boundsObserver = center.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: sv.contentView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.evaluateActiveAnchor()
+            }
+        }
+        liveEndObserver = center.addObserver(
+            forName: NSScrollView.didEndLiveScrollNotification,
+            object: sv,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.evaluateActiveAnchor()
+            }
+        }
+    }
+
+    func detach() {
+        let center = NotificationCenter.default
+        if let boundsObserver { center.removeObserver(boundsObserver); self.boundsObserver = nil }
+        if let liveEndObserver { center.removeObserver(liveEndObserver); self.liveEndObserver = nil }
+        scrollView = nil
+    }
+
+    func register(anchor: String, view: NSView) {
+        markers.removeAll { $0.view == nil || $0.view === view }
+        markers.append(MarkerBox(anchor: anchor, view: view))
+    }
+
+    func unregister(view: NSView) {
+        markers.removeAll { $0.view == nil || $0.view === view }
+    }
+
+    func evaluateActiveAnchor() {
+        guard CFAbsoluteTimeGetCurrent() > suppressUntil,
+              let sv = scrollView,
+              let docView = sv.documentView else { return }
+
+        let svBounds = sv.bounds
+        let vh = svBounds.height
+        guard vh > 0 else { return }
+
+        func topDistance(of rectInSV: CGRect) -> CGFloat {
+            sv.isFlipped ? rectInSV.minY : (svBounds.height - rectInSV.maxY)
+        }
+        func bottomDistance(of rectInSV: CGRect) -> CGFloat {
+            sv.isFlipped ? rectInSV.maxY : (svBounds.height - rectInSV.minY)
+        }
+
+        let validSet = Set(currentPageGroups)
+        var offsets: [String: CGFloat] = [:]
+        offsets.reserveCapacity(currentPageGroups.count)
+
+        markers.removeAll { $0.view == nil }
+        for box in markers {
+            guard let view = box.view,
+                  view.window === sv.window,
+                  validSet.contains(box.anchor) else { continue }
+            let rectInSV = view.convert(view.bounds, to: sv)
+            offsets[box.anchor] = topDistance(of: rectInSV)
+        }
+        guard !offsets.isEmpty else { return }
+
+        let docRectInSV = docView.convert(docView.bounds, to: sv)
+        let contentBottom = bottomDistance(of: docRectInSV)
+
+        // 到底规则：内容已向上滚动 + 底部贴进视口 + 最后一组仍未越过 40pt 判定线 ⇒ 高亮最后一组
+        if let lastAnchor = currentPageGroups.last,
+           (offsets.values.min() ?? 0) < -1,
+           contentBottom <= vh + 2,
+           (offsets[lastAnchor] ?? 0) > 40 {
+            onActiveAnchorChanged?(lastAnchor)
+            return
+        }
+
+        let passed = offsets.filter { $0.value <= 40 }
+        let current: String? = passed.max { $0.value < $1.value }?.key
+            ?? defaultTopAnchor
+            ?? offsets.min { $0.value < $1.value }?.key
+        if let current {
+            onActiveAnchorChanged?(current)
+        }
+    }
+}
+
+private struct SettingsScrollSpyKey: EnvironmentKey {
+    static let defaultValue: SettingsScrollSpy? = nil
+}
+
+extension EnvironmentValues {
+    var settingsScrollSpy: SettingsScrollSpy? {
+        get { self[SettingsScrollSpyKey.self] }
+        set { self[SettingsScrollSpyKey.self] = newValue }
+    }
+}
+
+/// 挂在 `ScrollView` 内容 `VStack` 内部的钩子视图：向上回溯必定命中底层 `NSScrollView`，
+/// 负责关掉竖向橡皮筋回弹并接管零重绘的滚动监视。
+struct SettingsScrollViewProbe: NSViewRepresentable {
+    let spy: SettingsScrollSpy
+
+    func makeNSView(context: Context) -> ProbeView {
+        ProbeView(spy: spy)
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.spy = spy
+        nsView.attachIfPossible()
+    }
+
+    final class ProbeView: NSView {
+        weak var spy: SettingsScrollSpy?
+
+        init(spy: SettingsScrollSpy) {
+            self.spy = spy
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            attachIfPossible()
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            attachIfPossible()
+        }
+
+        func attachIfPossible() {
+            guard window != nil, let spy else { return }
+            var cursor: NSView? = superview
+            while let v = cursor {
+                if let sv = v as? NSScrollView {
+                    spy.attach(scrollView: sv)
+                    return
+                }
+                cursor = v.superview
+            }
+        }
+    }
+}
+
+/// 挂在每个 `SettingsGroup` 标题上的零尺寸锚点标桩（纯 AppKit 几何采样，零 SwiftUI Preference 开销）。
+private struct SettingsGroupAnchorProbe: NSViewRepresentable {
+    let anchor: String
+    let spy: SettingsScrollSpy
+
+    func makeNSView(context: Context) -> MarkerView {
+        MarkerView(anchor: anchor, spy: spy)
+    }
+
+    func updateNSView(_ nsView: MarkerView, context: Context) {
+        nsView.update(anchor: anchor, spy: spy)
+    }
+
+    final class MarkerView: NSView {
+        private var anchor: String
+        private weak var spy: SettingsScrollSpy?
+
+        init(anchor: String, spy: SettingsScrollSpy) {
+            self.anchor = anchor
+            self.spy = spy
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func update(anchor: String, spy: SettingsScrollSpy) {
+            self.anchor = anchor
+            self.spy = spy
+            if window != nil {
+                spy.register(anchor: anchor, view: self)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                spy?.register(anchor: anchor, view: self)
+            } else {
+                spy?.unregister(view: self)
+            }
+        }
+    }
+}
 
 /// 设置窗的可复用件(demo 的 `.group` / `.row` / `.switch` / `.key` / `.tabs` 逐一对应)。
 ///
@@ -11,48 +356,12 @@ enum SettingsScrollSpace { static let name = "settingsScroll" }
 
 // MARK: - 组
 
-/// demo `.group` + `.group-label`:一叠行,可选一枚小圆点 + 小标题。
-/// 组间距由父级 `VStack(spacing: SettingsMetrics.groupGap)` 给,组自身不加下边距。
-/// **滚动 → 左侧导航跟着走**(2026-09-22 用户实报「设置面板滑动, 左侧导航不会跟着移动」)。
-///
-/// 原来只有**单向**:点导航 ⇒ `scrollTo` 滚内容 ✓;反过来没人做 ✗
-/// (整个 Settings 目录里没有任何 PreferenceKey/GeometryReader 回写机制 ✓)。
-/// 口径:各组标题把自己在滚动坐标系里的 minY 报上来,外层挑"已越过顶部预留带、且离它最近"的那一组
-/// ⇒ 高亮它 ✓。**汇报用的 id 就是 `SettingsGroup.anchor`**(与导航点击同一个字符串 ✓ 不会对不上)。
-struct GroupOffsetKey: PreferenceKey {
-    static var defaultValue: [String: CGFloat] = [:]
-    static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
-        value.merge(nextValue()) { _, new in new }
-    }
-}
-
-/// **内容底部哨兵**(2026-10-09 用户实报:「我已经滑动到最底部了, 但是导航到不了最后一个」)
-///
-/// 病例(附截图):上面那套"滚动 → 导航跟着走"取的是"**已越过顶部预留带**的组里最靠下的那个" ✓,
-///   可**最后一组永远到不了那条线** —— 它下面没内容了 ✗ ⇒ 滑到底时导航停在**倒数第二组** ✗
-///   (截图里:左侧停在「未启动环」,而右侧内容已经停在「动效」= 最后一组 ✓)。
-/// 口径:把"内容真正的底"报上来,与**视口高度**一比就知道到底没有 ✓
-///   两个哨兵都是零布局成本(`.background` + `Color.clear` ✓)
-struct ContentBottomKey: PreferenceKey {
-    static var defaultValue: CGFloat = .greatestFiniteMagnitude
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = min(value, nextValue())
-    }
-}
-
-/// 视口高度(ScrollView 自己的 frame)—— 与 `ContentBottomKey` 一起判"到底了没有" ✓
-struct ViewportHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
 struct SettingsGroup<Content: View>: View {
     var label: String? = nil
-    /// 组标题旁的可选图标（SF Symbols），增加分组辨识度与呼吸感。
-    var icon: String? = nil
     /// 侧栏子菜单的滚动锚点(锚点 id = "\(页):\(组名)");nil = 不参与定位
     var anchor: String? = nil
     @ViewBuilder var content: Content
+    @Environment(\.settingsScrollSpy) private var scrollSpy
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -62,33 +371,22 @@ struct SettingsGroup<Content: View>: View {
             // 空得突兀。id 挂在**标题**上 ⇒ 导航落点 = 预留带 18pt,与手动滚动的边距同一条
             Color.clear.frame(height: SettingsMetrics.anchorHeadroom)
             if let label {
-                // 组标题 = 一级标题(2026-09-19 三修):**16pt bold + 行首一道墨色短标**,
-                // 与行标题严格同线,层级不靠边框靠字号 + 记号
+                // 组标题 = 一级标题：16pt Bold + 行首 2.5pt 强调色短标，去掉冗余灰图标避免像可点按钮
                 HStack(spacing: 8) {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    RoundedRectangle(cornerRadius: 1.25, style: .continuous)
                         .fill(SettingsTheme.beam)
-                        .frame(width: 3, height: 13)
+                        .frame(width: 2.5, height: 14)
                     Text(label)
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(SettingsTheme.ink)
-                    if let icon {
-                        Image(systemName: icon)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(SettingsTheme.ink2.opacity(0.75))
-                    }
                 }
                 .padding(.bottom, SettingsMetrics.labelGap)
                 .id(anchor)   // 锚点 = 标题本体(无标题的组不参与定位)
-                // 把标题位置报给外层(滚动 → 导航跟手)。量的是**标题本体**,
-                // 与 `.id(anchor)` 同一处 ⇒ 落点/高亮同一条边距 ✓
-                .background(
-                    GeometryReader { geo in
-                        // anchor 是可选:无锚点的组**不汇报**(与"不参与定位"同一口径 ✓)
-                        let y = geo.frame(in: .named(SettingsScrollSpace.name)).minY
-                        Color.clear.preference(key: GroupOffsetKey.self,
-                                               value: anchor.map { [$0: y] } ?? [:])
+                .background {
+                    if let anchor, let scrollSpy {
+                        SettingsGroupAnchorProbe(anchor: anchor, spy: scrollSpy)
                     }
-                )
+                }
             }
             content
         }
@@ -100,22 +398,16 @@ struct SettingsGroup<Content: View>: View {
 
 /// demo `.row`:左一列(标题 + 可选说明)+ 右侧尾部控件,底部一条发丝。
 ///
-/// `hairline` 由调用方给:demo 是 `.group .row:last-child{border-bottom:none}`,
-/// SwiftUI 里没有"我是最后一个子视图"的查询,与其搞一层序号推导,不如显式标注。
+/// 纯配置行自身不可点击，不加整行伪可点击灰底（把 hover 反馈严格留在右侧真实交互控件上）。
 struct SettingsRow<Trailing: View>: View {
     let title: String
     /// 标题前挂一枚键位胶囊(如 ` App 内切换窗口)。
-    ///
-    /// 2026-09-15 病例:原来是裸字符「` 循环窗口」—— 用户实评"可能不知道 ` 是什么,
-    /// 还以为是手抖打多了字符"。裸反引号在正文里没有"这是个按键"的体量,
-    /// 包成胶囊后才和 `← →`、`Tab / ⇧Tab` 那些键位**同一种语言**。
     var key: String? = nil
     /// 一句话说清"关掉会怎样",不解释实现。**别写 Markdown**:它是 `String`,
     /// `Text(_: some StringProtocol)` 不解析,`**加粗**` 会把星号原样印在纸上。
     var desc: String? = nil
     var hairline: Bool = true
     @ViewBuilder var trailing: Trailing
-    @State private var hovered = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -131,8 +423,7 @@ struct SettingsRow<Trailing: View>: View {
                         Text(desc)
                             .font(SettingsFont.rowDesc)
                             .foregroundStyle(SettingsTheme.ink2)
-                            .lineSpacing(4) // demo line-height:1.55 @ 11.5px
-                            // 硬上限两行:设置项不是文档,超了说明该写进代码注释而不是 UI
+                            .lineSpacing(4)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: SettingsMetrics.descMaxW, alignment: .leading)
@@ -142,17 +433,6 @@ struct SettingsRow<Trailing: View>: View {
                 trailing
             }
             .padding(.vertical, SettingsMetrics.rowPadY)
-            .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(hovered ? SettingsTheme.tabRail : .clear)
-                    .padding(.horizontal, -8)
-                    .padding(.vertical, 2)
-            }
-            .onHover { over in
-                // hover 淡底走 `SettingsMotion.hover`(2026-11-25:原来这里是一条裸 `.easeOut(0.14)`,
-                // 绕过 token ⇒ 改 hover 手感时要改两处;收回 `SettingsMotion.hover` 后一处生效 ✓)
-                withAnimation(MotionPolicy.animation(SettingsMotion.hover)) { hovered = over }
-            }
 
             if hairline {
                 Rectangle()
@@ -173,7 +453,6 @@ struct SettingsSubRow<Trailing: View>: View {
     var desc: String? = nil
     var hairline: Bool = true
     @ViewBuilder var trailing: Trailing
-    @State private var hovered = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -209,15 +488,12 @@ struct SettingsSubRow<Trailing: View>: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .background {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(hovered ? SettingsTheme.keyBg : SettingsTheme.tabRail)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(SettingsTheme.tabRail)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(SettingsTheme.hairline, lineWidth: SettingsMetrics.hairline)
                         )
-                }
-                .onHover { over in
-                    withAnimation(MotionPolicy.animation(SettingsMotion.hover)) { hovered = over }
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -502,7 +778,8 @@ struct SettingsWindowChrome: NSViewRepresentable {
 /// 选中态沿用切换器的"滑动玻璃舌头"(`matchedGeometryEffect`)。
 struct SettingsTabRail: View {
     @Binding var page: SettingsView.Page
-    @Binding var selection: String?   // 锚点 id = "\(页):\(组名)"
+    @ObservedObject var navState: SettingsNavState
+    var onSelectAnchor: (String) -> Void
     /// ★ 2026-11-12 二修:舌头(puck)自己的页 —— 与 `page` 分家(见 tab() 里的病例注释)
     @State private var puckPage: SettingsView.Page = .general
     @State private var greetingSeed = 0
@@ -517,39 +794,59 @@ struct SettingsTabRail: View {
         let hour = Calendar.current.component(.hour, from: date)
         let alt = variant % 2 == 1
         switch hour {
-        case 5..<8:    return ("sunrise", alt ? "露水未散,写点顺手的代码。" : "晨光熹微,一日方长。")
-        case 8..<11:   return ("sun.max", alt ? "窗口齐整,万事有序。" : "日色渐明,事可从容。")
-        case 11..<13:  return ("sun.max.fill", alt ? "手边停一停,胃也要照顾。" : "日头正高,先吃口热饭。")
-        case 13..<17:  return ("cup.and.saucer", alt ? "风吹纸页,切窗只需一瞬间。" : "日光渐斜,茶要趁热。")
-        case 17..<19:  return ("sunset", alt ? "收拾好手头几扇窗再走。" : "暮色四合,归途有风。")
-        case 19..<23:  return ("moon.stars", alt ? "玻璃映着灯火,夜色正好。" : "夜色温柔,灯下事慢慢做。")
-        case 23...23:  return ("moon.zzz", alt ? "早点合上盖子吧。" : "夜深了,眼睛也该歇歇。")
-        default:       return ("sparkles", alt ? "星河未落,注意休息。" : "万籁俱寂,好梦。")
+        case 5..<8:    return ("sunrise", alt ? "露水未散，写点顺手的代码。" : "晨光熹微，一日方长。")
+        case 8..<11:   return ("sun.max", alt ? "窗口齐整，万事有序。" : "日色渐明，事可从容。")
+        case 11..<13:  return ("sun.max.fill", alt ? "手边停一停，胃也要照顾。" : "日头正高，先吃口热饭。")
+        case 13..<17:  return ("cup.and.saucer", alt ? "风吹纸页，切窗只需一瞬间。" : "日光渐斜，茶要趁热。")
+        case 17..<19:  return ("sunset", alt ? "收拾好手头几扇窗再走。" : "暮色四合，归途有风。")
+        case 19..<23:  return ("moon.stars", alt ? "玻璃映着灯火，夜色正好。" : "夜色温柔，灯下事慢慢做。")
+        case 23...23:  return ("moon.zzz", alt ? "早点合上盖子吧。" : "夜深了，眼睛也该歇歇。")
+        default:       return ("sparkles", alt ? "星河未落，注意休息。" : "万籁俱寂，好梦。")
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             ForEach(SettingsView.Page.allCases) { p in
                 tab(p)
                 if page == p {
-                    // 子菜单作为父页的从属树枝：左侧连接竖线居中于父图标（x = sidebarRowPadX + 7.5pt），
-                    // 子项文字起于 x = sidebarRowPadX + 15 + 7 = 32pt，与一级标题逐像素左对齐；
-                    // 底部留 8pt 呼吸间隙，遵循格式塔接近原则，与下一个一级目录干净断开。
-                    VStack(alignment: .leading, spacing: 1) {
+                    // 子菜单作为父页的从属树枝：左侧连接竖线居中于父图标（x = sidebarRowPadX + 8pt），
+                    // 整条底轨与子菜单等高、无行间断缝，蓝色高亮段严格按子项数 N 等分（总高 / N）并平滑滑动，
+                    // 确保任意 N 项拼合后恰好构成 100% 完整轨道；子项文字与一级标题逐像素左对齐（x = sidebarRowPadX + 24pt）。
+                    let groupCount = max(p.groups.count, 1)
+                    let activeSubIndex: Int = {
+                        if let sel = navState.activeAnchor,
+                           let idx = p.groups.firstIndex(where: { p.anchor($0) == sel }) {
+                            return idx
+                        }
+                        return 0
+                    }()
+                    VStack(alignment: .leading, spacing: 0) {
                         ForEach(p.groups, id: \.self) { g in
                             subTab(page: p, group: g)
                         }
                     }
-                    .overlay(alignment: .leading) {
-                        Rectangle()
-                            .fill(SettingsTheme.hairline.opacity(0.95))
-                            .frame(width: 1)
-                            .padding(.vertical, 5)
-                            .padding(.leading, SettingsMetrics.sidebarRowPadX + 7)
+                    .background(alignment: .leading) {
+                        GeometryReader { geo in
+                            let totalH = geo.size.height
+                            let segH = totalH / CGFloat(groupCount)
+                            ZStack(alignment: .topLeading) {
+                                Capsule()
+                                    .fill(SettingsTheme.hairline.opacity(0.95))
+                                    .frame(width: 1, height: totalH)
+                                    .offset(x: 0.5)
+                                Capsule()
+                                    .fill(SettingsTheme.beam)
+                                    .frame(width: 2, height: segH)
+                                    .offset(y: CGFloat(activeSubIndex) * segH)
+                                    .animation(MotionPolicy.animation(SettingsMotion.puck), value: activeSubIndex)
+                            }
+                        }
+                        .frame(width: 2)
+                        .padding(.leading, SettingsMetrics.sidebarRowPadX + 7)
                     }
-                    .padding(.top, 2)
-                    .padding(.bottom, 8)
+                    .padding(.top, 4)
+                    .padding(.bottom, 9)
                     .opacity(submenuReveal)
                 }
                 // 四段域间轻分隔：全局 / 三大核心模块 / 操控与快捷键 / 关于
@@ -558,7 +855,7 @@ struct SettingsTabRail: View {
                         .fill(SettingsTheme.hairline.opacity(0.55))
                         .frame(height: SettingsMetrics.hairline)
                         .padding(.horizontal, SettingsMetrics.sidebarRowPadX)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 6)
                 }
             }
             .padding(.horizontal, SettingsMetrics.sidebarInset)   // 选中块内缩,不贴侧栏边
@@ -569,11 +866,11 @@ struct SettingsTabRail: View {
                 let mood = Self.greeting(for: ctx.date, variant: greetingSeed)
                 HStack(spacing: 5) {
                     Image(systemName: mood.icon)
-                        .font(.system(size: 11))
-                        .foregroundStyle(SettingsTheme.ink2.opacity(0.85))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(SettingsTheme.ink2.opacity(0.68))
                     Text(mood.text)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(SettingsTheme.ink2)
+                        .font(.system(size: 11))
+                        .foregroundStyle(SettingsTheme.ink2.opacity(0.76))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -585,12 +882,13 @@ struct SettingsTabRail: View {
                 }
                 .help("点一下换句问候")
             }
+            .padding(.top, 12)
             .padding(.leading, SettingsMetrics.sidebarInset + SettingsMetrics.sidebarRowPadX)
             .padding(.trailing, SettingsMetrics.sidebarInset)
             .padding(.bottom, 10)
 
             Rectangle()
-                .fill(SettingsTheme.hairline)
+                .fill(SettingsTheme.hairline.opacity(0.75))
                 .frame(height: SettingsMetrics.hairline)
                 .padding(.horizontal, SettingsMetrics.sidebarInset)
                 .padding(.bottom, 10)
@@ -620,41 +918,39 @@ struct SettingsTabRail: View {
     private func tab(_ p: SettingsView.Page) -> some View {
         Button {
             // ★★ 2026-11-12 二修(用户实报:「文字和icon不是同步的, icon跑的要慢一点"):
-            //   一修(asymmetric 过渡)只治了叠影,但**布局位移仍在动画事务里** ⇒
-            //   页行(带 icon)还在慢慢滑,新子菜单文字已瞬时就位 ⇒ 两层快慢不一致 ✗
-            //   ⇒ 终案:**布局瞬切、舌头单独滑**:
-            //     ① `page` 走禁用动画的事务(所有行同帧就位,文字/图标天生同步 ✓)
-            //     ② `puckPage` 只驱动背景舌头(matchedGeometry,不参与布局),单独进动画
-            //        ⇒ 舌头从旧行平滑滑到新行,其余一切当帧到位 ✓
+            //   ① `page` 走禁用动画的事务(所有行同帧就位,文字/图标天生同步 ✓)
+            //   ② `puckPage` 只驱动背景舌头(matchedGeometry,不参与布局),单独进动画
+            if page == p {
+                onSelectAnchor(p.topAnchor)
+                return
+            }
             var tx = Transaction()
             tx.disablesAnimations = true
             withTransaction(tx) { page = p }
             withAnimation(MotionPolicy.animation(SettingsMotion.puck)) { puckPage = p }
-            selection = p.topAnchor   // 切页或重点当前页均回到页顶（确保「关于」页完整展示考拉 Logo 头图 ✓）
         } label: {
             let isSelected = page == p
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 Image(systemName: p.icon)
-                    .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
+                    .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
                     .symbolRenderingMode(.hierarchical)
-                    .frame(width: 15)
+                    .frame(width: 16)
                     .foregroundStyle(isSelected ? SettingsTheme.beam : SettingsTheme.ink2.opacity(0.82))
                 Text(p.rawValue)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? SettingsTheme.ink : SettingsTheme.ink.opacity(0.82))
+                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? SettingsTheme.ink : SettingsTheme.ink.opacity(0.84))
                 Spacer(minLength: 0)
             }
             .animation(MotionPolicy.animation(SettingsMotion.tint), value: isSelected)
             .padding(.horizontal, SettingsMetrics.sidebarRowPadX)
-            .padding(.vertical, 5.5)
+            .padding(.vertical, 6.5)
             .background {
                 if puckPage == p {
-                    // 选中块**内缩**(不随行全宽出血):System Settings/DockDoor 的侧栏做法,
-                    // 圆角小一号(7),高度收一档 —— 是"高亮行",不是"黑牌子"
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    // 选中块**内缩**(不随行全宽出血):System Settings/DockDoor 的侧栏做法
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(SettingsTheme.puck)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(
                                     LinearGradient(colors: [SettingsTheme.puckLip, .clear],
                                                    startPoint: .top, endPoint: .center),
@@ -669,34 +965,27 @@ struct SettingsTabRail: View {
         .focusEffectDisabled(!SettingsTheme.showsFocusRing)
     }
 
-    /// 组子菜单：缩进与父页标题文字严格共线（x = sidebarRowPadX + 15 + 7 = 32pt），
-    /// 左侧以 `1pt` 树形连接线 + 当前项 `2pt` 强调色短标呈现从属关系，避免子项字重压过下一级主目录。
+    /// 组子菜单：缩进与父页标题文字严格共线（x = sidebarRowPadX + 16 + 8 = padX + 24pt），
+    /// 左侧等分滑动轨道由外层 `VStack` 统一绘制，此处保持统一单行等高以便 N 等分严格对齐。
     private func subTab(page p: SettingsView.Page, group g: String) -> some View {
         let id = p.anchor(g)
-        let isSelected = selection == id || (selection == p.topAnchor && g == p.groups.first)
-        return ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 1, style: .continuous)
-                .fill(SettingsTheme.beam)
-                .frame(width: 2, height: 12)
-                .opacity(isSelected ? 1 : 0)
-                .padding(.leading, SettingsMetrics.sidebarRowPadX + 6.5)
-
-            Button {
-                selection = id
-            } label: {
-                Text(g)
-                    .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? SettingsTheme.ink.opacity(0.94) : SettingsTheme.ink2.opacity(0.86))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(SettingsButtonStyle(scale: 0.98, hoverTint: true, cornerRadius: 6))
-            .focusEffectDisabled(!SettingsTheme.showsFocusRing)
-            .padding(.leading, SettingsMetrics.sidebarRowPadX + 15)
+        let sel = navState.activeAnchor
+        let isSelected = sel == id || ((sel == nil || sel == p.topAnchor) && g == p.groups.first)
+        return Button {
+            onSelectAnchor(id)
+        } label: {
+            Text(g)
+                .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
+                .foregroundStyle(isSelected ? SettingsTheme.ink.opacity(0.94) : SettingsTheme.ink2.opacity(0.86))
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
         }
-        // 选中/未选之间文字颜色与竖线短标同步柔和过渡
+        .buttonStyle(SettingsButtonStyle(scale: 0.98, hoverTint: true, cornerRadius: 6))
+        .focusEffectDisabled(!SettingsTheme.showsFocusRing)
+        .padding(.leading, SettingsMetrics.sidebarRowPadX + 17)
         .animation(MotionPolicy.animation(SettingsMotion.hover), value: isSelected)
     }
 }
@@ -786,21 +1075,21 @@ private struct SidebarFooterPill: View {
                         .font(.system(size: 9.5, weight: .semibold))
                 }
             }
-            .foregroundStyle(hovering ? SettingsTheme.ink : SettingsTheme.ink2)
+            .foregroundStyle(hovering ? SettingsTheme.ink : SettingsTheme.ink2.opacity(0.86))
             .frame(maxWidth: .infinity)
             .frame(height: 25)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(hovering ? SettingsTheme.puck : SettingsTheme.tabRail)
+                RoundedRectangle(cornerRadius: SettingsMetrics.buttonRadius, style: .continuous)
+                    .fill(hovering ? SettingsTheme.puck : .clear)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(hovering ? SettingsTheme.puckLip : SettingsTheme.hairline,
+                        RoundedRectangle(cornerRadius: SettingsMetrics.buttonRadius, style: .continuous)
+                            .strokeBorder(hovering ? SettingsTheme.puckLip : SettingsTheme.hairline.opacity(0.75),
                                           lineWidth: SettingsMetrics.hairline)
                     )
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: SettingsMetrics.buttonRadius, style: .continuous))
         }
-        .buttonStyle(SettingsButtonStyle(scale: 0.97, hoverTint: false, cornerRadius: 6))
+        .buttonStyle(SettingsButtonStyle(scale: 0.97, hoverTint: false, cornerRadius: SettingsMetrics.buttonRadius))
         .focusEffectDisabled(!SettingsTheme.showsFocusRing)
         .onHover { inside in
             withAnimation(MotionPolicy.animation(SettingsMotion.hover)) {
@@ -880,7 +1169,7 @@ struct BeamSegmented: View {
         }
         .padding(2)
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous).fill(SettingsTheme.tabRail)
+            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(SettingsTheme.tabRail)
         )
     }
 }

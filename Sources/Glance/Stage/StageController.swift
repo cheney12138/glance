@@ -79,6 +79,9 @@ final class StageController: ObservableObject {
         }
     }
     @Published private(set) var glassEpoch: Int = 0
+    /// 全屏工作台显存回收态：置 true 时 `StageWorkbenchView` 卸载为空画布，防止窗口缩成 1×1 时
+    /// `GeometryReader` 把槽位历史坐标记在左上角 (0, 0) 导致下次唤起从左上角飞入。
+    @Published var isOverlayBackingReclaimed: Bool = false
     @Published private(set) var contextScreenName: String = ""
     @Published private(set) var usableFrame: CGRect = .zero
     @Published private(set) var screenAspectRatio: CGFloat = 16.0 / 10.0
@@ -392,6 +395,49 @@ final class StageController: ObservableObject {
         _noticeWindow?.contentView = nil
         _noticeWindow?.orderOut(nil)
         _noticeWindow = nil
+    }
+
+    func trimForIdleOrSleep(critical: Bool) {
+        guard !isVisible,
+              !isInteractiveSwiping,
+              !isDismissing,
+              presentationProgress <= 0.001,
+              !isApplying,
+              !isCommittingFlyIn else {
+            return
+        }
+        let tinyRect = NSRect(x: -10000, y: -10000, width: 1, height: 1)
+        overlayWindow?.reclaimBackingStoreIfHidden()
+        if let win = flyInOverlayWindow, !win.isVisible {
+            if critical {
+                win.cancel()
+                win.contentView = nil
+                flyInOverlayWindow = nil
+            } else if win.frame.size != tinyRect.size {
+                win.setFrame(tinyRect, display: false)
+            }
+        }
+        if let win = undoToastWindow, !win.isVisible {
+            if critical {
+                win.contentView = nil
+                undoToastWindow = nil
+            } else if win.frame.size != tinyRect.size {
+                win.setFrame(tinyRect, display: false)
+            }
+        }
+        if let win = _noticeWindow, !win.isVisible {
+            if critical {
+                win.contentView = nil
+                _noticeWindow = nil
+            } else if win.frame.size != tinyRect.size {
+                win.setFrame(tinyRect, display: false)
+            }
+        }
+        clearExposeState()
+        if critical {
+            cachedVisibleByDisplayKey.removeAll(keepingCapacity: false)
+            cachedMinimizedByDisplayKey.removeAll(keepingCapacity: false)
+        }
     }
 
     // MARK: - 启动预热（消除首次唤起建窗、卡片树构建与液态玻璃着色器冷启动掉帧）

@@ -26,13 +26,13 @@ struct SettingsView: View {
     /// 悬停才展开的解释(常态小字只留一句结论 ✓)
     static var threeFingerTapHelp: String {
         """
-        与系统的「三指拖移」共用同一个手指动作:拖窗/选字的起手那一下，\
+        与系统的「三指拖移」共用同一个手指动作：拖窗或选字的起手那一下，\
         在触控板上和一次轻点无法区分。
 
-        已经做的甄别:只在**全部手指离开**的那一帧才算数(手指还压在板上时不动作)；
-        若这一下其实是拖拽(系统开始拖动)，这次唤起会被自动收起。
+        已经做的甄别：只在全部手指离开的那一帧才算数（手指还压在板上时不动作）；
+        若这一下其实是拖拽（系统开始拖动），这次唤起会被自动收起。
 
-        仍然会看到面板闪一下。若连这一下也不想要:\
+        仍然会看到面板闪一下。若连这一下也不想要：\
         系统设置 → 辅助功能 → 指针控制 → 关闭「使用触控板拖移」，或关掉这个开关。
         """
     }
@@ -42,7 +42,7 @@ struct SettingsView: View {
         //   用户先嫌长(「描述敢再长一点吧」✓)→ 我加了一句警告并把它按"短句 + hover"拆开 ✓
         //   随后判卷修好(拖拽/滑动不再误触 ✓)⇒ 用户:「现在改好了, 就没有这个冲突问题了吧」✓
         //   ⇒ **常态只留一句话** ✓;那层"会和系统手势抢动作"的解释只放在 `.help` hover 里 ✓
-        "三指轻点触控板唤起切换面板,该局不随松手散场。"
+        "三指轻点触控板唤起切换面板，该局不随松手散场。"
     }
 
     @ObservedObject var store: SettingsStore
@@ -52,6 +52,7 @@ struct SettingsView: View {
     var onOpenCheatSheet: (() -> Void)? = nil
     var onOpenOnboarding: (() -> Void)? = nil
     var onDockConfigChanged: (() -> Void)? = nil
+    var onDockTrashConfigChanged: (() -> Void)? = nil
     var onRestoreNativeDock: (() -> Void)? = nil
     @State private var diagnosticsCopied = false
     @State private var dockRestored = false
@@ -82,7 +83,7 @@ struct SettingsView: View {
             switch self {
             case .general: return ["基础", "外观", "动效"]
             case .switcher: return ["窗口与行为", "实时预览", "未启动环"]
-            case .dock: return ["外观与布局", "交互与提示"]
+            case .dock: return ["停靠与接管", "内容与尺寸", "触发与提醒"]
             case .stage: return ["手势呼出", "排布与快捷"]
             case .input: return ["触控手势", "触感反馈"]
             case .shortcut: return ["触发", "自由排窗台", "导航", "窗口操作"]
@@ -94,27 +95,14 @@ struct SettingsView: View {
         var topAnchor: String { "\(rawValue):__top__" }
     }
 
-    /// 内容底哨兵存储盒：只给滚动位置监听回调读，不触发 `SettingsView.body` 重算（避免同帧多次 Preference 回写告警）。
-    private final class ScrollBottomBox { var value: CGFloat? }
-
     @State private var page: Page = .general
     /// 右侧内容页**切页淡入**的两个参数(2026-11-25)。
-    /// 为什么不用 `.transition`:本机开着系统「减弱动态效果」(`reduceMotion = 1`),
-    /// SwiftUI 会把 `.transition(...)` 直接吞掉 ⇒ 切页硬闪。改成**参数驱动**:
-    /// 同一拍把 opacity/位移推到初值(`disablesAnimations`),下一拍再用
-    /// `SettingsMotion.contentSwap` 收回到终值 —— 减少动效时由 `MotionPolicy` 折成短线 easeOut,
-    /// 依然柔和,且永远不依赖 `.transition` ✓
     @State private var pageContentOpacity: Double = 1
     @State private var pageContentOffsetY: CGFloat = 0
-    @State private var scrollBottomBox = ScrollBottomBox()
-    /// 侧栏当前锚点(锚点 id = "\(页):\(组名)")。页行点击 = 切页 + 跳到该页第一组;
-    /// 子菜单点击 = 页内滚动定位。nil = 不定位
-    @State private var navSelection: String? = Page.general.anchor(Page.general.groups[0])
-    /// 程序化滚动(点导航)之后的一小段"静默期":期间不把滚动位置回写成导航高亮(见 onChange 的注释)
-    @State private var suppressNavSpyUntil: CFAbsoluteTime = 0
-    /// 滚动回写高亮时的门卫：记录被 spy 写入的目标值，在异步 `onChange` 到达时精准消费，不反过来触发 `proxy.scrollTo`
-    private final class SpyNavBox { var suppressedSelection: String? }
-    @State private var spyNavBox = SpyNavBox()
+    /// 仅由左侧 `SettingsTabRail` 观察的轻量导航态（`@State` 持引用不订阅，滚动跨组时右侧 `ScrollView` 0 重绘）
+    @State private var navState = SettingsNavState()
+    /// 零 SwiftUI 重绘的 AppKit `NSScrollView` 监视器（关弹性 + 滚动定位 + 滚动期间静音行悬停）
+    @State private var scrollSpy = SettingsScrollSpy()
     /// 跨页直跳目标锚点（如「自由排窗」页的「前往快捷键」按钮）：切页瞬间优先消费，避免被回顶逻辑覆盖
     @State private var pendingJumpAnchor: String?
     /// 打开的未启动环名单编辑器(nil = 关着)。白/黑共用一个编辑器视图
@@ -182,6 +170,7 @@ struct SettingsView: View {
     @AppStorage(Keys.dockPreviewScale) private var dockPreviewScale: Double = KeyDefaults.dockPreviewScale
     @AppStorage(Keys.dockCenterTray) private var dockCenterTray = KeyDefaults.dockCenterTray
     @AppStorage(Keys.dockAttentionEnabled) private var dockAttentionEnabled = KeyDefaults.dockAttentionEnabled
+    @AppStorage(Keys.dockShowTrash) private var dockShowTrash = KeyDefaults.dockShowTrash
     @AppStorage(Keys.stageTakeoverMissionControlSwipe) private var stageTakeoverMissionControlSwipe = KeyDefaults.stageTakeoverMissionControlSwipe
     @State private var stageTakeoverAppExposeSwipe: Bool = StagePolicy.isAppExposeTakeoverEnabled()
     @AppStorage(Keys.stageSwipeFingers) private var stageSwipeFingers = KeyDefaults.stageSwipeFingers
@@ -218,18 +207,30 @@ struct SettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             prismEdge
-            HStack(spacing: 0) {
-                // 左侧目录:页面行 + 当前页的组子菜单(点了直接跳组,不用页内翻找)
-                SettingsTabRail(page: $page, selection: $navSelection)
+            ScrollViewReader { proxy in
+                HStack(spacing: 0) {
+                    // 左侧目录:页面行 + 当前页的组子菜单(点了直接跳组,不用页内翻找)
+                    SettingsTabRail(page: $page, navState: navState) { anchor in
+                        let highlight = (anchor == page.topAnchor && page != .about)
+                            ? page.anchor(page.groups[0])
+                            : anchor
+                        navState.activeAnchor = highlight
+                        scrollSpy.suppress(for: 0.35)
+                        if !scrollSpy.scrollTo(anchor: anchor, topAnchor: page.topAnchor, animated: true) {
+                            withAnimation(MotionPolicy.animation(SettingsMotion.contentSwap)) {
+                                proxy.scrollTo(anchor, anchor: .top)
+                            }
+                        }
+                    }
                     .padding(.top, SettingsMetrics.tabsTop + SettingsMetrics.railTopClear)
                     .padding(.bottom, SettingsMetrics.tabsBottom)
                     .frame(width: SettingsMetrics.sidebarW, alignment: .top)
-                // 目录与内容之间一道发丝(行 hairline 的同款色,不做新语言)
-                Rectangle()
-                    .fill(SettingsTheme.hairline)
-                    .frame(width: SettingsMetrics.hairline)
-                    .padding(.vertical, SettingsMetrics.tabsTop)
-                content
+                    // 目录与内容之间一道发丝，自棱镜边下缘贯通至窗口底缘
+                    Rectangle()
+                        .fill(SettingsTheme.hairline)
+                        .frame(width: SettingsMetrics.hairline)
+                    content(proxy: proxy)
+                }
             }
         }
         .frame(width: SettingsMetrics.windowW, height: SettingsMetrics.contentH)
@@ -249,11 +250,20 @@ struct SettingsView: View {
             LaunchListEditor(kind: kind)
         }
         .onAppear {
+            scrollSpy.configure(page: page)
+            scrollSpy.onActiveAnchorChanged = { [navState] anchor in
+                if navState.activeAnchor != anchor {
+                    navState.activeAnchor = anchor
+                }
+            }
             systemReduced = MotionPolicy.systemReduced
             liveTier = Double(LivePreviewPool.tierFps)
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind
             refreshStageThreeFingerDragState()
             stageTakeoverAppExposeSwipe = StagePolicy.isAppExposeTakeoverEnabled()
+        }
+        .onDisappear {
+            scrollSpy.detach()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind
@@ -277,164 +287,90 @@ struct SettingsView: View {
             .padding(.top, SettingsMetrics.prismTop)
     }
 
-    private var content: some View {
-        // ★ 视口高度不走 preference ✗(2026-10-15 病例:.background 上的 GeometryReader
-        //   在滚动视图上量出了 0 ✗✗,「到底规则」被 vh > 0 卡死,3fc5b7f 起从未生效 ✗)
-        //   ⇒ 包一层 GeometryReader,把 vh 当**布局期常量**传下去 ✓(无 preference 无坑 ✓)
-        GeometryReader { vp in
-        let vh = vp.size.height
-        ScrollViewReader { proxy in
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Color.clear
-                        .frame(height: 0)
-                        .id(page.topAnchor)
-                    VStack(alignment: .leading, spacing: SettingsMetrics.groupGap) {
-                        switch page {
-                        case .general: generalPane
-                        case .switcher: switcherPane
-                        case .dock: dockPane
-                        case .stage: stagePane
-                        case .input: inputPane
-                        case .shortcut: ShortcutPane()
-                        case .about: aboutPane
-                        }
+    private func content(proxy: ScrollViewProxy) -> some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 0) {
+                Color.clear
+                    .frame(height: 0)
+                    .id(page.topAnchor)
+                VStack(alignment: .leading, spacing: SettingsMetrics.groupGap) {
+                    switch page {
+                    case .general: generalPane
+                    case .switcher: switcherPane
+                    case .dock: dockPane
+                    case .stage: stagePane
+                    case .input: inputPane
+                    case .shortcut: ShortcutPane()
+                    case .about: aboutPane
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, SettingsMetrics.contentPadX)
-                .padding(.top, SettingsMetrics.contentPadTop)
-                .padding(.bottom, SettingsMetrics.contentPadBottom)
-                // ★ 切页淡入(参数驱动,见 `pageContentOpacity` 的注释):只影响**右侧内容**,
-                //   侧栏切换本身照旧利落 ✓
-                .opacity(pageContentOpacity)
-                .offset(y: pageContentOffsetY)
-                // ★ 底部哨兵(零布局成本):报出"内容真正的底"在滚动坐标系里的 maxY ✓
-                //   与视口高度一比 ⇒ 到底没有 ✓(病例见 `ContentBottomKey`)
-                .background(
-                    GeometryReader { g in
-                        Color.clear.preference(
-                            key: ContentBottomKey.self,
-                            value: g.frame(in: .named(SettingsScrollSpace.name)).maxY)
-                    })
             }
-            // **关掉到顶回弹**(2026-09-19,用户录屏自诊:「滚到头之后回弹不顺畅,一卡一卡的」):
-            // 帧账证明滚动期主线程很闲(P95 8.4ms@120Hz),磕绊出在系统橡皮筋动画本身的节奏,
-            // App 摸不到它 —— 那就不要回弹:惯性到顶后顺滑减速停住。SwiftUI 没有这个开关,
-            // 借 background 钩子摸到底下的 NSScrollView 关竖向弹性
-            .background(ScrollElasticityHook())
-            // **顶部预留带**(2026-09-19,用户实报「滚动的时候还是到顶了」):视口顶部常驻
-            // 18pt 纸色渐隐 —— 手动滚动时组标题最多走到带下沿才开淡出,不再顶到棱镜边;
-            // 锚点 scrollTo 的落点也在带下方(导航与手动滚动共用同一条边距,spec §2)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                LinearGradient(colors: [SettingsTheme.paper, SettingsTheme.paper.opacity(0)],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: SettingsMetrics.scrollTopPad)
-                    .frame(maxWidth: .infinity)
-                    .allowsHitTesting(false)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, SettingsMetrics.contentPadX)
+            .padding(.top, SettingsMetrics.contentPadTop)
+            .padding(.bottom, SettingsMetrics.contentPadBottom)
+            // ★ 切页淡入(参数驱动):只影响**右侧内容**,侧栏切换本身照旧利落 ✓
+            .opacity(pageContentOpacity)
+            .offset(y: pageContentOffsetY)
+            // 挂载在 ScrollView 内容内部，向上必达底层 NSScrollView（关竖向弹性 + 零重绘滚动定位）
+            .background(SettingsScrollViewProbe(spy: scrollSpy))
+        }
+        .environment(\.settingsScrollSpy, scrollSpy)
+        // **顶部预留带**(2026-09-19,用户实报「滚动的时候还是到顶了」):视口顶部常驻
+        // 18pt 纸色渐隐 —— 手动滚动时组标题最多走到带下沿才开淡出,不再顶到棱镜边;
+        // 锚点 scrollTo 的落点也在带下方(导航与手动滚动共用同一条边距,spec §2)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            LinearGradient(colors: [SettingsTheme.paper, SettingsTheme.paper.opacity(0)],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: SettingsMetrics.scrollTopPad)
+                .frame(maxWidth: .infinity)
+                .allowsHitTesting(false)
+        }
+        // **底部渐隐带**：与顶部对称收口，避免长页滚动时文字或开关在窗口底缘被生硬拦腰裁切
+        .overlay(alignment: .bottom) {
+            LinearGradient(colors: [SettingsTheme.paper.opacity(0), SettingsTheme.paper],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: 16)
+                .frame(maxWidth: .infinity)
+                .allowsHitTesting(false)
+        }
+        // ★ 切页：先无动画隐去并瞬间归顶（或瞬跳跨页目标锚点），零滚动回弹，再柔和淡入新页
+        .onChange(of: page) { _, newPage in
+            var push = Transaction()
+            push.disablesAnimations = true
+            withTransaction(push) {
+                pageContentOpacity = 0
+                pageContentOffsetY = 5
             }
-            // ★ 切页:侧栏选中该页**第一组**,并**下一拍再把滚动位置真的送回去**。
-            //
-            // 病例(2026-09-22 用户实报 + 截图):「从通用切到快捷键之后, 直接定位到了**导航**上,
-            //   不应该选中第一个菜单吗」。真因:
-            //   ① 侧栏点页那一拍是"切页 + `selection = 第一组`"同时发生 ⇒ `onChange(navSelection)`
-            //      里的 `proxy.scrollTo` 也发生在**同一拍** ✗ —— 而那时**新页还没进布局**
-            //      ⇒ scrollTo **落空** ✓(SwiftUI 的经典坑:目标 id 此刻还不在视图树里)
-            //   ② 于是 `ScrollView` 保留着**上一页的滚动偏移** ⇒ 顶部正好停在中段(截图里就是"导航")
-            //   ③ 0.4s 静默期过后,"滚动 → 导航跟着走"的回写把它**确认**成当前项 ✓(看着就像它自己跳过去的)
-            // ⇒ 口径:切页必须①选中第一组 ②**等新页布局好**再滚(下一拍 + 50ms 各试一次),③静默期照旧 ✓
-            .onChange(of: page) { _, newPage in
-                // ★ 右侧内容**柔和切页**:先(无动画)推到半透明 + 下移 4pt,下一拍再收回。
-                //   用 `withTransaction` 的 disablesAnimations 保证第一拍不插值(否则等于没换页),
-                //   第二拍才走 `SettingsMotion.contentSwap` ✓
-                var push = Transaction()
-                push.disablesAnimations = true
-                withTransaction(push) {
-                    pageContentOpacity = 0.25
-                    pageContentOffsetY = 4
-                }
-                DispatchQueue.main.async {
+            scrollSpy.configure(page: newPage)
+            let targetAnchor = pendingJumpAnchor
+            pendingJumpAnchor = nil
+            let initialHighlight = targetAnchor ?? (newPage == .about ? newPage.topAnchor : newPage.anchor(newPage.groups[0]))
+            navState.activeAnchor = initialHighlight
+            scrollSpy.suppress(for: 0.35)
+            if targetAnchor == nil {
+                scrollSpy.scrollToTopImmediately()
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
                     guard page == newPage else { return }
+                    if let targetAnchor {
+                        if !scrollSpy.scrollTo(anchor: targetAnchor, topAnchor: newPage.topAnchor, animated: false) {
+                            var snap = Transaction()
+                            snap.disablesAnimations = true
+                            withTransaction(snap) {
+                                proxy.scrollTo(targetAnchor, anchor: .top)
+                            }
+                        }
+                    } else {
+                        scrollSpy.scrollToTopImmediately()
+                    }
                     withAnimation(MotionPolicy.animation(SettingsMotion.contentSwap)) {
                         pageContentOpacity = 1
                         pageContentOffsetY = 0
                     }
                 }
-                let targetAnchor = pendingJumpAnchor
-                pendingJumpAnchor = nil
-                let scrollTarget = targetAnchor ?? newPage.topAnchor
-                let initialHighlight = targetAnchor ?? (newPage == .about ? newPage.topAnchor : newPage.anchor(newPage.groups[0]))
-                spyNavBox.suppressedSelection = initialHighlight
-                navSelection = initialHighlight
-                func pushScroll() {
-                    suppressNavSpyUntil = CFAbsoluteTimeGetCurrent() + 0.4
-                    withAnimation(MotionPolicy.animation(SettingsMotion.puck)) {
-                        proxy.scrollTo(scrollTarget, anchor: .top)
-                    }
-                }
-                DispatchQueue.main.async(execute: pushScroll)                       // 新页提交之后
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {            // 再补一次(布局晚到的兜底)
-                    guard page == newPage else { return }
-                    pushScroll()
-                }
             }
-            // 侧栏页行/子菜单点了 ⇒ 滚到对应锚点（滚动回写 spy 改写的高亮严禁反过来触发 scrollTo）
-            .onChange(of: navSelection) { _, sel in
-                guard let sel else { return }
-                if spyNavBox.suppressedSelection == sel {
-                    spyNavBox.suppressedSelection = nil
-                    return
-                }
-                spyNavBox.suppressedSelection = nil
-                // ★ 记下"这是程序化滚动":接下来 0.4s 内**不许**回写 navSelection,
-                //   否则回写会再触发本 onChange ⇒ 自己和自己打架(来回抖)✗
-                suppressNavSpyUntil = CFAbsoluteTimeGetCurrent() + 0.4
-                withAnimation(MotionPolicy.animation(SettingsMotion.puck)) {
-                    proxy.scrollTo(sel, anchor: .top)
-                }
-            }
-            // ★ 反向:**滚动 → 左侧导航跟着走**(2026-09-22 用户实报后新增;此前只有单向 ✓→✗)
-            .coordinateSpace(name: SettingsScrollSpace.name)
-            .onPreferenceChange(ContentBottomKey.self) { scrollBottomBox.value = ($0 == .greatestFiniteMagnitude ? nil : $0) }
-            .onPreferenceChange(GroupOffsetKey.self) { offsets in
-                // ⚠️ 临时量尺(2026-10-15,定位完删 ✗):无条件一发,报全量数值 ✗
-                if SpyProbe.count < 3 {
-                    SpyProbe.count += 1
-                    let la = page.groups.last.map { page.anchor($0) }
-                    glog(String(format: "[导航] 采样#%d: bottom=%@ vh=%@ lastOffset=%@ minOffset=%.1f",
-                                SpyProbe.count,
-                                scrollBottomBox.value.map { String(format: "%.1f", $0) } ?? "nil",
-                                String(format: "%.1f", vh),
-                                la.flatMap { offsets[$0] }.map { String(format: "%.1f", $0) } ?? "nil",
-                                offsets.values.min() ?? 0))
-                }
-                guard CFAbsoluteTimeGetCurrent() > suppressNavSpyUntil else { return }   // 程序化滚动期间不回写
-                // ★ **到底规则**(2026-10-09 病例,见 `ContentBottomKey`):最后一组永远到不了那条线 ✗
-                //   三个条件**同时**成立才动手 —— 它们分别挡住三种误伤:
-                //     ① 内容真的在往上走(已有一组跑到视口上方 ✓)⇒ 挡住"内容本来就短、根本不能滚"
-                //     ② 底部哨兵已经进视口(真的到底了 ✓)⇒ 挡住"才滚了一点点"
-                //     ③ 最后一组仍在预留带之下(它确实上不来 ✓)⇒ 挡住"它其实已经到位了"
-                //   (点了倒数第二组但因为到底而滚不动的情形:那次滚动在 `suppressNavSpyUntil` 里 ⇒
-                //    动画跑完就没新变化了 ⇒ 这里不会再把它改成最后一组 ✓)
-                let lastAnchor = page.groups.last.map { page.anchor($0) }
-                if let lastAnchor, let bottom = scrollBottomBox.value, vh > 0,
-                   (offsets.values.min() ?? 0) < -1, bottom <= vh + 2, (offsets[lastAnchor] ?? 0) > 40 {
-                    if navSelection != lastAnchor {
-                        spyNavBox.suppressedSelection = lastAnchor
-                        navSelection = lastAnchor
-                    }
-                    return
-                }
-                // 顶部预留带(scrollTopPad)下方 40pt 视为"已进入这一组"⇒ 在越过的组里取**最靠下**的那个 = 当前组 ✓
-                let passed = offsets.filter { $0.value <= 40 }
-                let current: String? = passed.max { $0.value < $1.value }?.key
-                    ?? (page == .about ? page.topAnchor : offsets.min { $0.value < $1.value }?.key)
-                if let current, navSelection != current {
-                    spyNavBox.suppressedSelection = current
-                    navSelection = current
-                }
-            }
-        }
         }
     }
 
@@ -442,7 +378,7 @@ struct SettingsView: View {
 
     private var generalPane: some View {
         Group {
-            SettingsGroup(label: "基础", icon: "slider.horizontal.3", anchor: Page.general.anchor("基础")) {
+            SettingsGroup(label: "基础", anchor: Page.general.anchor("基础")) {
                 SettingsRow(title: "登录时启动", desc: "关闭后需手动启动。") {
                     BeamSwitch(isOn: $store.launchAtLogin)
                 }
@@ -453,7 +389,7 @@ struct SettingsView: View {
                 }
             }
 
-            SettingsGroup(label: "外观", icon: "paintbrush.pointed", anchor: Page.general.anchor("外观")) {
+            SettingsGroup(label: "外观", anchor: Page.general.anchor("外观")) {
                 SettingsRow(title: "颜色外观", desc: "面板与设置窗口同步生效。") {
                     BeamSegmented(options: [
                         .init(id: AppearancePreference.auto, label: "自动"),
@@ -463,7 +399,7 @@ struct SettingsView: View {
                 }
                 // ★ 2026-09-22 结构整理:"高光效果"是**外观**(指针高光 + 图标明暗),不是动效 ✗
                 //   ⇒ 从"动效"挪进"外观" ✓(它的实现细节请看 SettingsRow 自己的 desc)
-                SettingsRow(title: "高光效果", desc: "选中 App 周围的柔光,以及图标上的明暗对比。") {
+                SettingsRow(title: "高光效果", desc: "选中 App 周围的柔光，以及图标上的明暗对比。") {
                     BeamSwitch(isOn: $sheen)
                 }
                 SettingsRow(title: "App 间距",
@@ -488,7 +424,7 @@ struct SettingsView: View {
             }
             .onChange(of: appearance) { _, _ in AppearancePreference.apply() }
 
-            SettingsGroup(label: "动效", icon: "sparkles", anchor: Page.general.anchor("动效")) {
+            SettingsGroup(label: "动效", anchor: Page.general.anchor("动效")) {
                 SettingsRow(title: "系统减弱动态效果") {
                     RowValue(systemReduced ? "已开启" : "未开启")
                         .contentTransition(.opacity)
@@ -508,9 +444,9 @@ struct SettingsView: View {
 
     private var switcherPane: some View {
         Group {
-            SettingsGroup(label: "窗口与行为", icon: "macwindow", anchor: Page.switcher.anchor("窗口与行为")) {
+            SettingsGroup(label: "窗口与行为", anchor: Page.switcher.anchor("窗口与行为")) {
                 SettingsRow(title: "黑名单",
-                            desc: "在运行的 App 只要在这里,即使有窗也不进切换器。") {
+                            desc: "在运行的 App 只要在这里，即使有窗也不进切换器。") {
                     listCountButton(.ringBlacklist)
                 }
                 SettingsRow(title: "显示最小化窗口",
@@ -540,7 +476,7 @@ struct SettingsView: View {
                     BeamSwitch(isOn: $autoReturnFocus)
                 }
                 SettingsRow(title: "保持面板打开",
-                            desc: "关闭后松开按键即确认,面板随之关闭。",
+                            desc: "关闭后松开按键即确认，面板随之关闭。",
                             hairline: false) {
                     BeamSwitch(isOn: $pinPanel)
                 }
@@ -556,21 +492,16 @@ struct SettingsView: View {
             // ★ 2026-09-22 用户实报「你刚才加的帧率控制,为什么会在外观这一级」✗
             //   —— 实时预览是**行为/性能**档位,不是外观 ⇒ 独立成组 ✓
             //   键名不换(`live.previewTier`,String 型现存值 "0"/"10" 原样继承 ✓)
-            SettingsGroup(label: "实时预览", icon: "rectangle.stack", anchor: Page.switcher.anchor("实时预览")) {
-                // ★ 2026-09-22 用户要求:「现在 live 是开着的吗, 做成设置, 给几个档位,
-                //   用bar控制, 0 代表关闭, 最大 30fps」。
-                //   键名不换(`live.previewTier`,String 型现存值 "0"/"10" 原样继承 ✓)
-                //   档位 = 0(关) / 5 / 10 / 15 / 20 / 25 / 30;选中那一条用这个档位,
-                //   其余窗口恒 5fps(见 LivePreviewPool 的分档)。
+            SettingsGroup(label: "实时预览", anchor: Page.switcher.anchor("实时预览")) {
                 // 组内窗口的呈现方式(ADR-0017)—— 与"看不看实时画面"同一件事的两个面,并在这组里
                 SettingsRow(title: "用「芯片轨道」显示同一 App 的窗口",
-                            desc: "开启后:只有当前选中的窗口显示预览,其余窗口显示成一列标题;窗口多时整列滚动。关闭则沿用现在的多张预览卡。",
+                            desc: "开启后仅当前选中窗口显示预览，其余显示为一列标题；关闭则沿用多张预览卡。",
                             hairline: false) {
                     BeamSwitch(isOn: useChipRail)
                 }
                 TrayLayoutToy(useChipRail: useChipRail, fps: Int(liveTier))
                 SettingsRow(title: "实时预览",
-                            desc: "面板里显示窗口的实时画面。0 = 关闭,改完下一次路过即生效。",
+                            desc: "面板里显示窗口的实时画面。0 = 关闭，改完下一次路过即生效。",
                             hairline: false) {
                     HStack(spacing: 8) {
                         // 范围与步长都从**梯子**推出来(不在两处各写一遍 0…30 step 5 ✗)
@@ -593,14 +524,8 @@ struct SettingsView: View {
 
             // 原"未启动环名单"只装白/黑名单 ⇒ 而"哪些 App 会进环""Tab 能不能跨段"被拆在别的组 ✗
             // ⇒ 合成一组「未启动环」:**关于这个环的一切都在这儿** ✓
-            SettingsGroup(label: "未启动环", icon: "app.dashed", anchor: Page.switcher.anchor("未启动环")) {
-                // ⚠️ 2026-10-19 撤掉「展示 Dock 常驻应用」这一行(用户:「这是个废配置了,删掉吧,也不起作用」):
-                //   键 `panel.showLaunchables` 全仓**没有任何读取点** —— 只有这一行自己在绑 ⇒ 拨了也不影响行为 ✗
-                //   (留着比删掉更坏:用户会以为自己关掉了未启动区,实际什么都没变 ✓)
+            SettingsGroup(label: "未启动环", anchor: Page.switcher.anchor("未启动环")) {
                 SettingsRow(title: "Tab 走到底进入未启动区",
-                            // 2026-09-22 补：原小字只写了“怎么进”，没写“怎么回” ⇒ 用户关掉开关后以为
-                            // “未启动段进不去 / 出不来”（实为 Tab 不再跨段，进出口改由 ↓/↑ 承担）。
-                            // 面向用户的文案纪律：**一个开关把哪条路改掉了，就要把新的进出口写出来**。
                             desc: "关闭后改用 ↓ 进入未启动区、↑ 返回（四指轻点可直接进入）。") {
                     BeamSwitch(isOn: $tabEntersLaunchSection)
                 }
@@ -620,8 +545,9 @@ struct SettingsView: View {
     // MARK: - 程序坞
 
     private var dockPane: some View {
-        Group {
-            SettingsGroup(label: "外观与布局", icon: "dock.rectangle", anchor: Page.dock.anchor("外观与布局")) {
+        let subOpacity: Double = dockEnabled ? 1 : 0.45
+        return Group {
+            SettingsGroup(label: "停靠与接管", anchor: Page.dock.anchor("停靠与接管")) {
                 SettingsRow(title: "替代系统程序坞",
                             desc: "隐藏系统程序坞，鼠标贴边时在当前屏唤起 Glance 面板。按 ⌥⌘D 可临时呼出系统程序坞。") {
                     BeamSwitch(isOn: $dockEnabled)
@@ -632,14 +558,29 @@ struct SettingsView: View {
                         value: $dockPosition
                     )
                 }
+                .disabled(!dockEnabled)
+                .opacity(subOpacity)
                 // ★ 常驻模式（方案 A：悬浮常驻 + 全屏自动避让）的**入口就这一行**。
-                //   常驻 = 条带一直停在屏边，但全屏应用时自动避让（不盖别人的全屏）
                 SettingsRow(title: "显示方式",
-                            desc: "自动隐藏时鼠标贴边浮出；常驻显示时固定停靠在屏边，全屏应用自动避让。") {
+                            desc: "自动隐藏时鼠标贴边浮出；常驻显示时固定停靠在屏边，全屏应用自动避让。",
+                            hairline: false) {
                     BeamSegmented(
                         options: DockDisplayMode.allCases.map { .init(id: $0.rawValue, label: $0.label) },
                         value: $dockDisplayMode
                     )
+                }
+                .disabled(!dockEnabled)
+                .opacity(subOpacity)
+            }
+            .animation(MotionPolicy.animation(SettingsMotion.status), value: dockEnabled)
+            .onChange(of: dockEnabled) { _, _ in onDockConfigChanged?() }
+            .onChange(of: dockPosition) { _, _ in onDockConfigChanged?() }
+            .onChange(of: dockDisplayMode) { _, _ in onDockConfigChanged?() }
+
+            SettingsGroup(label: "内容与尺寸", anchor: Page.dock.anchor("内容与尺寸")) {
+                SettingsRow(title: "显示废纸篓",
+                            desc: "拖入文件丢弃或推出磁盘，右键清倒或打开。") {
+                    BeamSwitch(isOn: $dockShowTrash)
                 }
                 SettingsRow(title: "图标尺寸", desc: "调整程序坞图标大小，超出屏幕时自动缩放。") {
                     HStack(spacing: 8) {
@@ -657,8 +598,7 @@ struct SettingsView: View {
                     }
                 }
                 SettingsRow(title: "预览窗口尺寸",
-                            desc: "独立调整悬停预览卡片与实时画面大小。",
-                            hairline: false) {
+                            desc: "独立调整悬停预览卡片与实时画面大小。") {
                     HStack(spacing: 8) {
                         Slider(value: dockPreviewScaleBinding, in: 80...150)
                             .controlSize(.small)
@@ -673,14 +613,27 @@ struct SettingsView: View {
                             .animation(MotionPolicy.animation(SettingsMotion.status), value: Int(dockPreviewScale))
                     }
                 }
+                SettingsRow(title: "预览卡片居中",
+                            desc: "开启后预览卡片始终相对程序坞居中；关闭则跟随悬停的图标移动。",
+                            hairline: false) {
+                    BeamSwitch(isOn: $dockCenterTray)
+                }
             }
-            .onChange(of: dockEnabled) { _, _ in onDockConfigChanged?() }
-            .onChange(of: dockPosition) { _, _ in onDockConfigChanged?() }
-            .onChange(of: dockDisplayMode) { _, _ in onDockConfigChanged?() }
+            .disabled(!dockEnabled)
+            .opacity(subOpacity)
+            .animation(MotionPolicy.animation(SettingsMotion.status), value: dockEnabled)
+            .onChange(of: dockShowTrash) { _, _ in
+                if let onDockTrashConfigChanged {
+                    onDockTrashConfigChanged()
+                } else {
+                    onDockConfigChanged?()
+                }
+            }
             .onChange(of: dockIconSize) { _, _ in onDockConfigChanged?() }
             .onChange(of: dockPreviewScale) { _, _ in onDockConfigChanged?() }
+            .onChange(of: dockCenterTray) { _, _ in onDockConfigChanged?() }
 
-            SettingsGroup(label: "交互与提示", icon: "cursorarrow.click", anchor: Page.dock.anchor("交互与提示")) {
+            SettingsGroup(label: "触发与提醒", anchor: Page.dock.anchor("触发与提醒")) {
                 // 常驻模式下这个值仍在用（托盘/预览的浮出、以及全屏避让后的召回），
                 // 只是量级上不再主导观感 ⇒ 降透明度提示“次要”，**不禁用**（用户随时可以改）
                 SettingsRow(title: "贴边触发延迟", desc: "自动隐藏或全屏避让时生效。") {
@@ -694,24 +647,23 @@ struct SettingsView: View {
                         value: dockDwellBinding
                     )
                 }
-                .opacity(dockDisplayMode == DockDisplayMode.alwaysOn.rawValue ? 0.6 : 1)
-                // 主从置灰的**参数动画**:开关一拨,从属行柔和暗下去/亮起来,不再硬闪
+                .disabled(!dockEnabled)
+                .opacity(!dockEnabled ? 0.45 : (dockDisplayMode == DockDisplayMode.alwaysOn.rawValue ? 0.6 : 1))
                 .animation(MotionPolicy.animation(SettingsMotion.status),
-                           value: dockDisplayMode == DockDisplayMode.alwaysOn.rawValue)
-                SettingsRow(title: "预览卡片居中",
-                            desc: "开启后预览卡片始终相对程序坞居中；关闭则跟随悬停的图标移动。") {
-                    BeamSwitch(isOn: $dockCenterTray)
-                }
+                           value: [dockEnabled ? 1 : 0, dockDisplayMode == DockDisplayMode.alwaysOn.rawValue ? 1 : 0])
                 SettingsRow(title: "应用提醒微动效",
                             desc: "应用启动或有新消息时，常驻轻探两次后静驻；自动隐藏时单图标探头 2.5 秒自动收回。") {
                     BeamSwitch(isOn: $dockAttentionEnabled)
                 }
+                .disabled(!dockEnabled)
+                .opacity(subOpacity)
+                .animation(MotionPolicy.animation(SettingsMotion.status), value: dockEnabled)
+                // 应急兜底操作沉在页末，且不受总开关禁用限制，任何时候都能一键恢复系统程序坞
                 SettingsRow(title: "还原系统程序坞",
                             desc: "若系统程序坞未自动恢复，可手动还原为系统设置。",
                             hairline: false) {
                     capsuleActionButton(dockRestored ? "已还原" : "还原") {
                         onRestoreNativeDock?()
-                        // 文案翻转走参数动画(不带 .transition —— reduceMotion 会把它吞掉)
                         withAnimation(MotionPolicy.animation(SettingsMotion.status)) { dockRestored = true }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                             withAnimation(MotionPolicy.animation(SettingsMotion.status)) { dockRestored = false }
@@ -720,7 +672,6 @@ struct SettingsView: View {
                 }
             }
             .onChange(of: dockDwellMs) { _, _ in onDockConfigChanged?() }
-            .onChange(of: dockCenterTray) { _, _ in onDockConfigChanged?() }
             .onChange(of: dockAttentionEnabled) { _, _ in onDockConfigChanged?() }
         }
     }
@@ -729,7 +680,7 @@ struct SettingsView: View {
 
     private var stagePane: some View {
         Group {
-            SettingsGroup(label: "手势呼出", icon: "hand.draw", anchor: Page.stage.anchor("手势呼出")) {
+            SettingsGroup(label: "手势呼出", anchor: Page.stage.anchor("手势呼出")) {
                 SettingsRow(title: "接管调度中心上滑手势",
                             desc: "用触控板上滑呼出当前语境屏的自由排窗工作台（副屏不动、绝不弹出原生程序坞）；退出自动恢复系统手势，原生调度中心永久保留 ⌥F3。") {
                     BeamSwitch(isOn: $stageTakeoverMissionControlSwipe)
@@ -749,7 +700,7 @@ struct SettingsView: View {
                                 .foregroundStyle(SettingsTheme.ink2)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(Capsule().fill(SettingsTheme.keyBg))
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(SettingsTheme.keyBg))
                         }
                     } else {
                         SettingsSubRow(title: "手势指型",
@@ -778,7 +729,7 @@ struct SettingsView: View {
                 NotificationCenter.default.post(name: .glanceStageGestureTakeoverDidChange, object: nil)
             }
 
-            SettingsGroup(label: "排布与快捷", icon: "rectangle.3.group", anchor: Page.stage.anchor("排布与快捷")) {
+            SettingsGroup(label: "排布与快捷", anchor: Page.stage.anchor("排布与快捷")) {
                 SettingsRow(title: "排布窗口缝隙",
                             desc: "应用工作台布局到桌面时，相邻窗口之间的留白间距。") {
                     BeamSegmented(
@@ -811,18 +762,11 @@ struct SettingsView: View {
 
     private var inputPane: some View {
         Group {
-            // **手势操控**(2026-09-19,用户:「这次也做成开关吧」):两枚真开关直读既有
-            // defaults 键 —— 此前这两个功能只能 `defaults write` 开,没有 UI(病例:另一台
-            // 机器装完 0.3.2 三指四指"根本唤不起来",真凶是 UserDefaults 每机独立、新机
-            // 全默认关)。键名不换:已装机用户的现网值原样继承;UserDefaults 直读 = 改了
-            // 立即生效,不重启(手势层每次事件都现读)
-            SettingsGroup(label: "触控手势", icon: "hand.point.up.left", anchor: Page.input.anchor("触控手势")) {
+            SettingsGroup(label: "触控手势", anchor: Page.input.anchor("触控手势")) {
                 SettingsRow(title: "三指点按唤起面板",
                             desc: Self.threeFingerTapDesc) {
                     BeamSwitch(isOn: $threeFingerTapPanel)
                 }
-                // ★ 长解释搬进 hover(用户:「如果太长了就做成问号hover的表达吧」✓)
-                //   `.help` = macOS 原生的 tooltip ⇒ 鼠标停上去才展开 ✓ 小字保持一句话 ✓
                 .help(Self.threeFingerTapHelp)
                 SettingsRow(title: "三指双击快速切换",
                             desc: "连续轻点两下三指，直接切回上一个应用（需开启上方三指点按）。") {
@@ -831,7 +775,7 @@ struct SettingsView: View {
                 .disabled(!threeFingerTapPanel)
                 .opacity(threeFingerTapPanel ? 1 : 0.45)
                 SettingsRow(title: "四指点按进未启动环",
-                            desc: "四指轻点触控板,唤起并直接进入未启动环。") {
+                            desc: "四指轻点触控板，唤起并直接进入未启动环。") {
                     BeamSwitch(isOn: $fourFingerTapLaunchRing)
                 }
                 SettingsRow(title: "禁用手势的应用",
@@ -841,28 +785,15 @@ struct SettingsView: View {
                 }
             }
 
-            // ★ 2026-09-22 用户要求:「hover 震动,app 和预览容器都需要, 做成设置开关」。
-            //   策略层**早就写好了**(`GlanceCore.HapticPolicy`:只有 hover 类事件会震,其余事件的反馈
-            //   交给视觉脉冲 —— 2026-09-20 用户自己裁定的 ✓);缺的是"触发点"与"设置里这一行" ✗
-            //   两个面(环上的 App / 托盘里的窗口)共用**一个**开关:对人是同一件事
-            //   ("指针挪到别的东西上了")⇒ 拆成两条只会让人多读一行 ✓(要拆随时说 ✓)
-            SettingsGroup(label: "触感反馈", icon: "waveform", anchor: Page.input.anchor("触感反馈")) {
+            SettingsGroup(label: "触感反馈", anchor: Page.input.anchor("触感反馈")) {
                 SettingsRow(title: "悬停触感",
                             desc: "指针移到切换器、程序坞的 App 或预览窗口上时，触控板触发震动。") {
                     BeamSwitch(isOn: $hapticEnabled)
                 }
                 if !trackpadPerDeviceEnabled {
-                    // ★ 2026-09-22 用户报「没感受到震感, 是不是强度太低了」——
-                    //   实话:触感 API **没有强度参数**,只有三档离散手感;而且**设备差异比档位差异还大**
-                    //   (同一档:外接板很弱、内置板清晰)。所以把档位摆出来,你自己按手感和设备选 ✓
                     SettingsRow(title: "触感强度",
-                                // 小字里**明说**这层父子关系:置灰只表达"不能用",说不清"为什么" ✓
-                                desc: "先打开上面的「悬停触感」才能调。触感只有这三档(没有更细的强度可调);"
-                                    + "设备不同,手感差别很大。") {
-                        // ★ 2026-09-22 用户实报:「视觉上看不出来是需要打开震动才能调整震动的这种父子逻辑,
-                        //   而且我现在关了震动, 震动等级还能勾选」⇒ 照本仓库既有约定
-                        //   (`滚动切换应用` → `切换速度` 滑杆就是这么做的)置灰 + 不可点 ✓
-                        //   注意是**置灰而不是隐藏** —— 隐藏等于把父子关系也藏了 ✗,灰着才看得出来"它得先开上面那个" ✓
+                                desc: "先打开上面的「悬停触感」才能调。触感只有这三档（没有更细的强度可调）；"
+                                    + "设备不同，手感差别很大。") {
                         hapticStrengthSegmented($hapticStrength)
                     }
                 }
@@ -915,7 +846,7 @@ struct SettingsView: View {
                 version: AppBuildIdentity.displayVersion,
                 build: AppBuildIdentity.diagnosticBuildNumber
             )
-            SettingsGroup(label: "权限", icon: "lock.shield", anchor: Page.about.anchor("权限")) {
+            SettingsGroup(label: "权限", anchor: Page.about.anchor("权限")) {
                 SettingsRow(title: "辅助功能", desc: "用于读取与聚焦窗口。缺失时切换器无法工作。") {
                     PermissionBadge(granted: permissions.accessibilityGranted)
                 }
@@ -924,7 +855,7 @@ struct SettingsView: View {
                 }
             }
             if let buildJSON = buildDiagnosticsJSON {
-                SettingsGroup(label: "诊断", icon: "stethoscope", anchor: Page.about.anchor("诊断")) {
+                SettingsGroup(label: "诊断", anchor: Page.about.anchor("诊断")) {
                     SettingsRow(title: "诊断转储",
                                 desc: "导出结构化 JSON（环境、帧账、卡死与崩溃栈摘要；不含窗口标题与用户名）。",
                                 hairline: false) {
@@ -946,7 +877,7 @@ struct SettingsView: View {
                 }
             }
             if onOpenCheatSheet != nil || onOpenOnboarding != nil {
-                SettingsGroup(label: "帮助", icon: "questionmark.circle", anchor: Page.about.anchor("帮助")) {
+                SettingsGroup(label: "帮助", anchor: Page.about.anchor("帮助")) {
                     if let onOpenCheatSheet {
                         SettingsRow(title: "快捷键速查",
                                     desc: "面板开启时按 ? 或 / 也可随时呼出。",
@@ -1062,10 +993,10 @@ struct SettingsView: View {
         return false
     }
 
-    /// 名单行尾部的操作入口:描边胶囊「N 个 ›」—— 之前的裸数字读不出"能点",
-    /// 用户实评「你倒是给我添加操作入口啊」。胶囊 = 这一页"可点"的通用暗示,不另立语言。
+    /// 名单行尾部的操作入口：统一样式圆角按钮「N 个 ›」，与分段控件和键帽共用圆角体系。
     private func listCountButton(_ kind: LaunchListEditor.Kind) -> some View {
-        Button {
+        let shape = RoundedRectangle(cornerRadius: SettingsMetrics.buttonRadius, style: .continuous)
+        return Button {
             launchEditor = kind
         } label: {
             HStack(spacing: 5) {
@@ -1079,32 +1010,29 @@ struct SettingsView: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
             .background(
-                Capsule().strokeBorder(SettingsTheme.hairline, lineWidth: SettingsMetrics.hairline)
+                shape.strokeBorder(SettingsTheme.hairline, lineWidth: SettingsMetrics.hairline)
             )
-            // ★ 描边胶囊内部是透明的,SwiftUI 命中测试只认不透明像素 ——
-            //   不补 contentShape 的话只有文字能点(用户实报「只能点到 4 上面」)
-            .contentShape(Capsule())
+            .contentShape(shape)
         }
-        // 胶囊形:圆角给到 999(等价于 Capsule),按压缩一档 + 悬停淡色由 `SettingsButtonStyle` 统一
-        .buttonStyle(SettingsButtonStyle(cornerRadius: 999))
+        .buttonStyle(SettingsButtonStyle(cornerRadius: SettingsMetrics.buttonRadius))
         .focusEffectDisabled(!SettingsTheme.showsFocusRing)
     }
 
     private func capsuleActionButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let shape = RoundedRectangle(cornerRadius: SettingsMetrics.buttonRadius, style: .continuous)
+        return Button(action: action) {
             Text(title)
                 .font(SettingsFont.rowValue)
                 .foregroundStyle(SettingsTheme.ink)
-                // 文案翻转(「还原」⇄「已还原」、「复制 JSON」⇄「已复制」)柔和浮现/淡出
                 .contentTransition(.opacity)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 5)
                 .background(
-                    Capsule().strokeBorder(SettingsTheme.hairline, lineWidth: SettingsMetrics.hairline)
+                    shape.strokeBorder(SettingsTheme.hairline, lineWidth: SettingsMetrics.hairline)
                 )
-                .contentShape(Capsule())
+                .contentShape(shape)
         }
-        .buttonStyle(SettingsButtonStyle(cornerRadius: 999))
+        .buttonStyle(SettingsButtonStyle(cornerRadius: SettingsMetrics.buttonRadius))
         .animation(MotionPolicy.animation(SettingsMotion.status), value: title)
         .focusEffectDisabled(!SettingsTheme.showsFocusRing)
     }
@@ -1119,31 +1047,6 @@ struct SettingsView: View {
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
             try? json.write(to: url, atomically: true, encoding: .utf8)
-        }
-    }
-}
-
-/// 借 background 钩子摸到 SwiftUI `ScrollView` 底下的 NSScrollView,关掉竖向橡皮筋。
-/// 为什么要摸(2026-09-19,用户录屏自诊):设置窗滚动到顶的回弹"一卡一卡的" —— 帧账
-/// (FrameProbe)证明滚动期主线程很闲,磕绊出在系统弹性动画的节奏本身,SwiftUI 又
-/// 不给关它的开关;`verticalScrollElasticity = .disallowed` 后惯性到顶顺滑减速停住。
-/// 只动竖向(本页没有横向滚动),不动其它 App 的任何滚动行为
-private struct ScrollElasticityHook: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView { HookView() }
-    func updateNSView(_ nsView: NSView, context: Context) {}
-
-    private final class HookView: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard window != nil else { return }
-            var p: NSView? = superview
-            while let v = p {
-                if let sv = v as? NSScrollView {
-                    sv.verticalScrollElasticity = .none
-                    return
-                }
-                p = v.superview
-            }
         }
     }
 }
@@ -1173,7 +1076,7 @@ private struct LaunchListEditor: View {
             switch self {
             case .whitelist: "这些 App 不在 Dock 常驻也会进未启动环。"
             case .blacklist: "这些 App 即使 Dock 常驻也不进未启动环。"
-            case .ringBlacklist: "在运行的 App 只要在这里,即使有窗也不进切换器。"
+            case .ringBlacklist: "在运行的 App 只要在这里，即使有窗也不进切换器。"
             case .gestureBlacklist: "这些 App 在前台时忽略三指/四指点按与上下滑手势，避免与画布、游戏或远程桌面手势冲突。"
             }
         }
@@ -1497,7 +1400,7 @@ struct ShortcutPane: View {
 
     var body: some View {
         Group {
-            SettingsGroup(label: "触发", icon: "bolt", anchor: SettingsView.Page.shortcut.anchor("触发")) {
+            SettingsGroup(label: "触发", anchor: SettingsView.Page.shortcut.anchor("触发")) {
             SettingsRow(title: "双击 ⌥ 指针跳到另一块屏",
                         desc: "指针落在另一块屏正中间，键盘也跟着过去。") {
                 BeamSwitch(isOn: $doubleOptionJumps)
@@ -1505,7 +1408,7 @@ struct ShortcutPane: View {
             SettingsRow(title: "滚动切换应用") {
                 BeamSwitch(isOn: $scrollMovesSelection)
             }
-            SettingsRow(title: "切换速度", hairline: false) {
+            SettingsRow(title: "切换速度") {
                 HStack(spacing: 10) {
                     // 照抄"App 间距"那一行的形状:裸 Slider(不用 step:)—— 带 step 的滑杆
                     // 会在轨道下方画一排刻度点,而本设计里没有任何刻度语言。
@@ -1528,31 +1431,21 @@ struct ShortcutPane: View {
                 }
             }
                 SettingsRow(title: "接管系统 ⌘Tab",
-                            desc: "关闭后使用 ⌥Tab,不改动系统设置,退出时还原。") {
+                            desc: "关闭后使用 ⌥Tab，不改动系统设置，退出时还原。") {
                     BeamSwitch(isOn: takeoverBinding)
                 }
-                // ★ 2026-09-22 用户要求:「能拦截系统的 cmd+`(只在当前屏幕内容的同类型app跳转)」
-                //   「开放到设置面板上,我自己调试」⇒ 两个旋钮都摆在这里 ✓
                 SettingsRow(title: "接管系统 ⌘`",
-                            // 2026-10-23 语义变了(用户:「单独触发的时候,把预览窗口提上来,
-                            // 语义还是当前屏幕下的」)⇒ 小字必须写清"现在是什么",别留旧口径 ✗
-                            desc: "关闭时交给系统(会在所有屏幕的同 App 窗口间跳)。"
-                                + "打开后:⌘` 把预览面板提上来(只看**当前这块屏**),⌘⇧` 反向跳窗口。") {
+                            desc: "关闭时交给系统（会在所有屏幕的同 App 窗口间跳）。"
+                                + "打开后：⌘` 把预览面板提上来（只看当前这块屏），⌘⇧` 反向跳窗口。") {
                     BeamSwitch(isOn: $graveTakeover)
                 }
-                // ★ 2026-09-22:语义**显式写出**「正向 = 最近两个 App 之间来回」✓
-                //   ("轻点不弹面板"那条试过又放弃 ⇒ 文案里不再提它 ✓)
                 SettingsRow(title: "唤起即切换",
                             desc: "唤起时直接切到上一个 App —— 正向即「最近两个 App 之间来回」。"
                                 + "关闭后停留在当前 App。") {
                     BeamSwitch(isOn: $advanceOnOpen)
                 }
-                // ★ 2026-09-22 结构整理:它不是"动效",是**唤起落点**(与上一行同一件事)✗
-                //   ⇒ 从通用页的"动效"挪到快捷键页的"触发",紧挨"唤起即切换" ✓
-                //   ⚠️ 搬运当次把它**嵌进了上一行的尾部控件位** ✗(编译得过,渲染是错的 ——
-                //      行会套在另一行里)。这里改回**兄弟行**,并把发丝线交回来(它后面还有「触发键」)✓
                 SettingsRow(title: "承接上次选中位置",
-                            desc: "关闭后选中标记不再滑动,仅上浮。") {
+                            desc: "关闭后选中标记不再滑动，仅上浮。") {
                     BeamSwitch(isOn: $slideFromLastApp)
                 }
                 // ★ 2026-09-22 用户裁定:这条做成**快捷键**(不是手势),并放在设置面板里 ✓
@@ -1585,8 +1478,8 @@ struct ShortcutPane: View {
                 // 主从档:上面那行的"送过去之后怎么办"(2026-09-25 用户口径:
                 // 「有的窗口不适合全屏…超过 1/2 原显示器占比的才全屏」⇒ 交给用户自己调 ✓)
                 SettingsRow(title: "送过去后撑满屏幕",
-                            desc: "窗口面积占当前屏幕超过这个比例才撑满;"
-                                + "小窗保持原尺寸、落在同样的相对位置。0% = 一律撑满,100% = 一律保持。") {
+                            desc: "窗口面积占当前屏幕超过这个比例才撑满；"
+                                + "小窗保持原尺寸、落在同样的相对位置。0% = 一律撑满，100% = 一律保持。") {
                     HStack(spacing: 10) {
                         // 与「切换速度」同一形状:裸 Slider(带 step 会画刻度点,本设计无刻度语言 ✓)
                         Slider(value: $moveFillMinRatio, in: 0...100)
@@ -1615,7 +1508,7 @@ struct ShortcutPane: View {
                     .help(recording ? "按 Esc 取消录制" : "点一下开始录制新的触发键")
                 }
             }
-            SettingsGroup(label: "自由排窗台", icon: "rectangle.3.group", anchor: SettingsView.Page.shortcut.anchor("自由排窗台")) {
+            SettingsGroup(label: "自由排窗台", anchor: SettingsView.Page.shortcut.anchor("自由排窗台")) {
                 SettingsRow(title: "打开 / 关闭工作台",
                             desc: "在当前语境屏呼出或收起自由排窗工作台。点击右侧可重新录制。") {
                     HStack(spacing: 8) {
@@ -1678,9 +1571,9 @@ struct ShortcutPane: View {
                     KeyCapCluster(spec: "⌥F3 / ⌃↑")
                 }
             }
-            SettingsGroup(label: "导航", icon: "arrow.left.arrow.right", anchor: SettingsView.Page.shortcut.anchor("导航")) {
+            SettingsGroup(label: "导航", anchor: SettingsView.Page.shortcut.anchor("导航")) {
                 SettingsRow(title: "数字键直达 App", key: "1 – 9",
-                            desc: "按数字直接跳到环上第 N 个 App(启动环里选第 N 个未启动 App);⇧+数字选当前 App 的第 N 扇窗。") {
+                            desc: "按数字直接跳到环上第 N 个 App（启动环里选第 N 个未启动 App）；⇧+数字选当前 App 的第 N 扇窗。") {
                     BeamSwitch(isOn: digitPicksAppBinding)
                 }
                 SettingsRow(title: "App 内切换窗口", key: "`", desc: "在同一个 App 的窗口之间移动。") {
@@ -1694,11 +1587,11 @@ struct ShortcutPane: View {
                     KeyCapCluster(spec: "松开 " + config.modifierSymbol + " / Esc")
                 }
             }
-            SettingsGroup(label: "窗口操作", icon: "macwindow.on.rectangle", anchor: SettingsView.Page.shortcut.anchor("窗口操作")) {
+            SettingsGroup(label: "窗口操作", anchor: SettingsView.Page.shortcut.anchor("窗口操作")) {
                 SettingsRow(title: "退出 App / 关窗 / 最小化", desc: "操作完成后面板保持打开；三指唤起需按 ⌘+对应键。") {
                     KeyCapCluster(spec: "⌘Q / ⌘W / ⌘M")
                 }
-                SettingsRow(title: "全屏 / 隐藏 App", desc: "隐藏后应用仍在列表中,但不再显示窗口预览。") {
+                SettingsRow(title: "全屏 / 隐藏 App", desc: "隐藏后应用仍在列表中，但不再显示窗口预览。") {
                     KeyCapCluster(spec: "⌘F / ⌘H")
                 }
                 SettingsRow(title: "移动选中 App 全部窗口",
@@ -1911,10 +1804,4 @@ struct ShortcutPane: View {
         if hasCtrl { return "control" }
         return nil
     }
-}
-
-/// ⚠️ 临时量尺宿主(2026-10-15,定位完删 ✗):到底规则三条件数值,一次会话只报一发 ✓
-@MainActor
-enum SpyProbe {
-    static var count = 0
 }

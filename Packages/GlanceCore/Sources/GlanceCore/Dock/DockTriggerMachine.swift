@@ -22,37 +22,58 @@ public struct DockTriggerMachine: Equatable, Sendable {
     public private(set) var state: DockTriggerState
     public var dwellDuration: Double
     public var leaveGraceDuration: Double
+    public var fileDragDwellDuration: Double
 
+    private var activeDwellIsFileDrag: Bool = false
     private static let timeEpsilon: Double = 1e-9
 
-    public init(dwellDuration: Double = 0.10, leaveGraceDuration: Double = 0.26) {
+    public init(
+        dwellDuration: Double = 0.10,
+        leaveGraceDuration: Double = 0.26,
+        fileDragDwellDuration: Double = DockTrashPolicy.fileDragDwellDuration
+    ) {
         self.state = .idle
         self.dwellDuration = dwellDuration
         self.leaveGraceDuration = leaveGraceDuration
+        self.fileDragDwellDuration = fileDragDwellDuration
     }
 
     public mutating func edgeEntered(
         displayID: UInt32,
         mouseButtonsPressed: Bool,
         suppressed: Bool,
+        isFileDrag: Bool = false,
         now: Double
     ) -> DockTriggerEffect {
-        if mouseButtonsPressed || suppressed {
+        if suppressed || (mouseButtonsPressed && !isFileDrag) {
             if case .dwelling = state {
                 state = .idle
+                activeDwellIsFileDrag = false
             }
             return .none
         }
 
         switch state {
         case .idle:
-            return startDwellOrOpen(displayID: displayID, now: now)
+            return startDwellOrOpen(displayID: displayID, now: now, isFileDrag: isFileDrag)
 
-        case .dwelling(let currentID, _):
+        case .dwelling(let currentID, let enteredAt):
             if currentID == displayID {
+                if isFileDrag && !activeDwellIsFileDrag {
+                    activeDwellIsFileDrag = true
+                    let effective = effectiveDwellDuration(isFileDrag: true)
+                    let elapsed = now - enteredAt
+                    if effective <= 0 || elapsed >= effective - Self.timeEpsilon {
+                        state = .open(displayID: currentID)
+                        activeDwellIsFileDrag = false
+                        return .openDock(displayID: currentID)
+                    }
+                    let remaining = max(0, min(effective, effective - elapsed))
+                    return .scheduleDwellCheck(after: remaining)
+                }
                 return .none
             }
-            return startDwellOrOpen(displayID: displayID, now: now)
+            return startDwellOrOpen(displayID: displayID, now: now, isFileDrag: isFileDrag)
 
         case .open:
             return .none
@@ -68,6 +89,7 @@ public struct DockTriggerMachine: Equatable, Sendable {
     public mutating func edgeExited(displayID: UInt32, now: Double) -> DockTriggerEffect {
         if case .dwelling(let currentID, _) = state, currentID == displayID {
             state = .idle
+            activeDwellIsFileDrag = false
         }
         return .none
     }
@@ -94,28 +116,36 @@ public struct DockTriggerMachine: Equatable, Sendable {
     public mutating func tick(
         now: Double,
         mouseButtonsPressed: Bool,
-        suppressed: Bool
+        suppressed: Bool,
+        isFileDrag: Bool = false
     ) -> DockTriggerEffect {
         switch state {
         case .idle:
             return .none
 
         case .dwelling(let id, let enteredAt):
-            if mouseButtonsPressed || suppressed {
+            if suppressed || (mouseButtonsPressed && !isFileDrag) {
                 state = .idle
+                activeDwellIsFileDrag = false
                 return .none
             }
+            if isFileDrag {
+                activeDwellIsFileDrag = true
+            }
+            let effectiveDwell = effectiveDwellDuration(isFileDrag: isFileDrag || activeDwellIsFileDrag)
             let elapsed = now - enteredAt
-            if elapsed >= dwellDuration - Self.timeEpsilon {
+            if effectiveDwell <= 0 || elapsed >= effectiveDwell - Self.timeEpsilon {
                 state = .open(displayID: id)
+                activeDwellIsFileDrag = false
                 return .openDock(displayID: id)
             }
-            let remaining = max(0, min(dwellDuration, dwellDuration - elapsed))
+            let remaining = max(0, min(effectiveDwell, effectiveDwell - elapsed))
             return .scheduleDwellCheck(after: remaining)
 
         case .open:
             if suppressed {
                 state = .idle
+                activeDwellIsFileDrag = false
                 return .closeDock
             }
             return .none
@@ -123,11 +153,13 @@ public struct DockTriggerMachine: Equatable, Sendable {
         case .leaving(_, let leftAt):
             if suppressed {
                 state = .idle
+                activeDwellIsFileDrag = false
                 return .closeDock
             }
             let elapsed = now - leftAt
             if elapsed >= leaveGraceDuration - Self.timeEpsilon {
                 state = .idle
+                activeDwellIsFileDrag = false
                 return .closeDock
             }
             let remaining = max(0, min(leaveGraceDuration, leaveGraceDuration - elapsed))
@@ -139,21 +171,34 @@ public struct DockTriggerMachine: Equatable, Sendable {
         switch state {
         case .open, .leaving:
             state = .idle
+            activeDwellIsFileDrag = false
             return .closeDock
         case .dwelling:
             state = .idle
+            activeDwellIsFileDrag = false
             return .none
         case .idle:
             return .none
         }
     }
 
-    private mutating func startDwellOrOpen(displayID: UInt32, now: Double) -> DockTriggerEffect {
-        if dwellDuration <= 0 {
+    private func effectiveDwellDuration(isFileDrag: Bool) -> Double {
+        isFileDrag ? min(dwellDuration, fileDragDwellDuration) : dwellDuration
+    }
+
+    private mutating func startDwellOrOpen(
+        displayID: UInt32,
+        now: Double,
+        isFileDrag: Bool
+    ) -> DockTriggerEffect {
+        let effective = effectiveDwellDuration(isFileDrag: isFileDrag)
+        if effective <= 0 {
             state = .open(displayID: displayID)
+            activeDwellIsFileDrag = false
             return .openDock(displayID: displayID)
         }
         state = .dwelling(displayID: displayID, enteredAt: now)
-        return .scheduleDwellCheck(after: dwellDuration)
+        activeDwellIsFileDrag = isFileDrag
+        return .scheduleDwellCheck(after: effective)
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import GlanceCore   // `ScreenMovePolicy.PlannedFrame` / `reconcileAchievedOrigin` / `hasConverged`（落点与约束判据在领域层 ✓）
 import ApplicationServices
+import Carbon
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ADR-0002 圈禁区:全 App 唯一允许出现私有 API 的文件。
@@ -71,6 +72,7 @@ enum WindowFocuser {
     private nonisolated static let moveQueue = DispatchQueue(label: "com.cheney12138.glance.move", qos: .userInteractive)
     private static let focusEpochLock = NSLock()
     private nonisolated(unsafe) static var latestFocusEpoch: UInt64 = 0
+    private nonisolated(unsafe) static var latestCompletedRaiseEpoch: UInt64 = 0
     /// 后台 AX raise 独立超时(秒):覆盖全仓 0.5s 全局短超时,避免 Chrome/Electron 收到激活重绘时被 500ms 一刀切超时
     private static let raiseMessagingTimeout: Float = 1.2
 
@@ -299,6 +301,11 @@ enum WindowFocuser {
             DispatchQueue.global(qos: .userInteractive).async {
                 let t3 = CFAbsoluteTimeGetCurrent()
                 let outcome = raiseWithinApp(pid: pid, wid: wid, timeout: Self.raiseMessagingTimeout)
+                focusEpochLock.lock()
+                if epoch > latestCompletedRaiseEpoch {
+                    latestCompletedRaiseEpoch = epoch
+                }
+                focusEpochLock.unlock()
                 if isTraceEnabled, (CFAbsoluteTimeGetCurrent() - t3) * 1000 >= 20 {
                     glog(String(format: "[T7] AX raise(后台) 用时 %.0fms ok=%@ cache=%@ @%@",
                                 (CFAbsoluteTimeGetCurrent() - t3) * 1000,
@@ -365,6 +372,45 @@ enum WindowFocuser {
     ///      其他进程的普通窗盖着(macOS 26 偶发首轮 raise 落在激活完成前被目标 App 静默吞掉,AltTab #6064)⇒
     ///      60ms 轻量 CG 快检发现即刻重发 SLPS + AX raise;180ms 做最终兜底 ✓
     /// 若期间用户又发了新切换(`epoch != focusEpoch`)或去了第三处(`front != w.pid && front != beforePID`)⇒ 绝不抢 ✓
+    nonisolated private static func isInitialRaiseCompleted(epoch: UInt64) -> Bool {
+        focusEpochLock.lock()
+        let done = latestCompletedRaiseEpoch >= epoch
+        focusEpochLock.unlock()
+        return done
+    }
+
+    private static func recoverOccludedWindowZOrder(
+        _ w: WindowRecord,
+        singleWindowFastPath: Bool
+    ) {
+        guard isWindowOccludedOnScreen(wid: w.wid, pid: w.pid, bounds: w.bounds) else { return }
+        DiagnosticRingBuffer.shared.recordSLPSVerifyFallback()
+        glog("[T7] ⚠️ 窗口 Z 序核验未置顶(wid=\(w.wid)) ⇒ 进程已前台但窗被压住,补发 \(singleWindowFastPath ? "单窗全量" : "单窗隔离") SLPS + activate + AX raise @\(w.ownerName)")
+        var psn = ProcessSerialNumber()
+        if getProcessForPID(w.pid, &psn) == noErr {
+            if let setFront = SLPS.setFrontProcess {
+                if singleWindowFastPath {
+                    if setFront(&psn, 0, modeAllWindows) != .success {
+                        _ = setFront(&psn, w.wid, modeUserGenerated)
+                    }
+                } else {
+                    // ★★ 2026-12-26 病例：多窗 App（如访达 6 窗）若首轮 AX raise 耗时略超 180ms（实测 192ms），
+                    //   严禁在兜底里误发 modeAllWindows / .activateAllWindows，否则会把同 App 所有后台窗一锅端拉到前台 ✗
+                    _ = setFront(&psn, w.wid, modeUserGenerated)
+                }
+            }
+            makeKeyWindow(&psn, wid: w.wid)
+        }
+        if let app = NSRunningApplication(processIdentifier: w.pid) {
+            if app.isHidden { app.unhide() }
+            app.activate(options: singleWindowFastPath ? .activateAllWindows : [])
+        }
+        let pid = w.pid, wid = w.wid
+        DispatchQueue.global(qos: .userInteractive).async {
+            _ = raiseWithinApp(pid: pid, wid: wid, timeout: Self.raiseMessagingTimeout)
+        }
+    }
+
     private static func verifyFronted(
         _ w: WindowRecord,
         beforePID: pid_t?,
@@ -372,10 +418,12 @@ enum WindowFocuser {
         epoch: UInt64,
         singleWindowFastPath: Bool
     ) {
-        // 60ms 快检：仅在进程已前置且窗口仍被别进程普通窗压住时才补发一次 raise（已置顶 = 0 副作用、~0.4ms CG 查询）
+        // 60ms 快检：仅在进程已前置且窗口仍被别进程普通窗压住时补发一次 raise（已置顶 = 0 副作用、~0.4ms CG 查询）；
+        // 多窗 App 首轮 AX raise 仍在途中时不在 60ms 叠发，避免往目标 App 单线程 AX 队列堆重复扫描。
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
             guard epoch == Self.focusEpoch else { return }
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid else { return }
+            guard singleWindowFastPath || isInitialRaiseCompleted(epoch: epoch) else { return }
             guard isWindowOccludedOnScreen(wid: w.wid, pid: w.pid, bounds: w.bounds) else { return }
             if isTraceEnabled {
                 glog("[T7] ⚡ 60ms Z 序快检未置顶(wid=\(w.wid)) ⇒ 补发 SLPS + AX raise @\(w.ownerName)")
@@ -417,26 +465,16 @@ enum WindowFocuser {
             }
 
             // 进程已是目标(MRU 已更新)⇒ 再核验一遍窗口 Z 序,防止"菜单栏变了、窗口还埋在下面"
-            guard isWindowOccludedOnScreen(wid: w.wid, pid: w.pid, bounds: w.bounds) else { return }
-            DiagnosticRingBuffer.shared.recordSLPSVerifyFallback()
-            glog("[T7] ⚠️ 窗口 Z 序核验未置顶(wid=\(w.wid)) ⇒ 进程已前台但窗被压住,补发 SLPS + activate + AX raise @\(w.ownerName)")
-            var psn = ProcessSerialNumber()
-            if getProcessForPID(w.pid, &psn) == noErr {
-                if let setFront = SLPS.setFrontProcess {
-                    if setFront(&psn, 0, modeAllWindows) != .success {
-                        _ = setFront(&psn, w.wid, modeUserGenerated)
-                    }
+            // 多窗 App 首轮 AX raise 仍在途中时（如冷窗 190ms），顺延 0.18s 再复核，不打断首轮抬窗
+            if !singleWindowFastPath && !isInitialRaiseCompleted(epoch: epoch) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                    guard epoch == Self.focusEpoch else { return }
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid else { return }
+                    Self.recoverOccludedWindowZOrder(w, singleWindowFastPath: singleWindowFastPath)
                 }
-                makeKeyWindow(&psn, wid: w.wid)
+                return
             }
-            if let app = NSRunningApplication(processIdentifier: w.pid) {
-                if app.isHidden { app.unhide() }
-                app.activate(options: .activateAllWindows)
-            }
-            let pid = w.pid, wid = w.wid
-            DispatchQueue.global(qos: .userInteractive).async {
-                _ = raiseWithinApp(pid: pid, wid: wid, timeout: Self.raiseMessagingTimeout)
-            }
+            Self.recoverOccludedWindowZOrder(w, singleWindowFastPath: singleWindowFastPath)
         }
     }
 
@@ -1380,5 +1418,400 @@ enum WindowFocuser {
             print("⚠️ [T7] 单窗聚焦降级为整 App 激活(\(reason))。若持续出现请巡检 WindowFocuser")
         }
         print("[T7] 降级聚焦: \(w.ownerName) — \(w.title)(\(reason))")
+    }
+
+    // MARK: - Dock App 右键菜单批量与生命周期操作
+
+    nonisolated private static let finderBundleID = "com.apple.finder"
+    private static let finderAppURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
+
+    /// 批量关闭指定窗口：自家窗口严格在 `@MainActor` 调用 `NSWindow.close()`（规避 2026-12-22 自调用 AX 死锁），
+    /// 外部窗口按 PID 并发派发至 `.userInteractive` 后台队列，优先命中 AX 缓存，未命中时每个 PID 仅做一次
+    /// `kAXWindowsAttribute` 扫描并按下 `kAXCloseButtonAttribute`（保留未保存文档确认框）。忽略 `pid <= 0`。
+    @discardableResult
+    static func closeBatch(_ windows: [WindowRecord]) async -> Set<CGWindowID> {
+        guard !windows.isEmpty else { return [] }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        var succeeded = Set<CGWindowID>()
+        var ownWIDs: [CGWindowID] = []
+        var seenOwn = Set<CGWindowID>()
+        var externalByPID: [pid_t: [CGWindowID]] = [:]
+        var seenExternal = Set<CGWindowID>()
+
+        for w in windows {
+            guard w.pid > 0 else { continue }
+            if w.pid == ownPID {
+                if seenOwn.insert(w.wid).inserted {
+                    ownWIDs.append(w.wid)
+                }
+            } else if seenExternal.insert(w.wid).inserted {
+                externalByPID[w.pid, default: []].append(w.wid)
+            }
+        }
+
+        for wid in ownWIDs {
+            guard let win = ownWindow(wid: wid) else { continue }
+            if win.delegate?.windowShouldClose?(win) ?? true {
+                win.close()
+                succeeded.insert(wid)
+            }
+        }
+
+        guard !externalByPID.isEmpty else { return succeeded }
+
+        await withTaskGroup(of: Set<CGWindowID>.self) { group in
+            for (pid, wids) in externalByPID {
+                group.addTask {
+                    await runCloseBatchForPID(pid: pid, wids: wids)
+                }
+            }
+            for await batchOK in group {
+                succeeded.formUnion(batchOK)
+            }
+        }
+
+        return succeeded
+    }
+
+    /// 关闭指定进程的全部可关闭窗口（跨全部屏幕）。自家进程仅处理可见或最小化的标准可关闭 `NSWindow`
+    /// （跳过 `NSPanel` / 无边框浮层）；外部进程在后台队列单次扫描 `kAXWindowsAttribute` 并逐个按关闭按钮。
+    @discardableResult
+    static func closeAllWindows(pid: pid_t) async -> Set<CGWindowID> {
+        guard pid > 0 else { return [] }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        if pid == ownPID {
+            let candidates = NSApp.windows.filter { win in
+                !(win is NSPanel)
+                    && win.styleMask.contains(.closable)
+                    && (win.isVisible || win.isMiniaturized)
+                    && win.windowNumber > 0
+            }
+            var closed = Set<CGWindowID>()
+            for win in candidates {
+                let wid = CGWindowID(win.windowNumber)
+                if win.delegate?.windowShouldClose?(win) ?? true {
+                    win.close()
+                    closed.insert(wid)
+                }
+            }
+            return closed
+        }
+
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInteractive).async {
+                let ok = closeAllExternalWindows(pid: pid)
+                continuation.resume(returning: ok)
+            }
+        }
+    }
+
+    /// 延迟检查刚发过关闭请求的窗口是否仍有任意一扇仍在屏显示（例如被「是否保存」表单拦下）；
+    /// 仅在目标窗口仍 `kCGWindowIsOnscreen == true` 且 `layer == 0`、`alpha > 0.01` 时唤起该 App，
+    /// 避免访达关闭后短暂残留的离屏/透明幽灵窗触发误抢焦。
+    static func revealSurvivingWindowsIfNeeded(
+        pid: pid_t,
+        closedWIDs: Set<CGWindowID>,
+        delayMs: Int = 350
+    ) {
+        guard pid > 0, !closedWIDs.isEmpty, pid != ProcessInfo.processInfo.processIdentifier else { return }
+        let clampedDelayMs = min(max(delayMs, 150), 800)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(clampedDelayMs)) {
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
+            guard let infos = CGWindowListCopyWindowInfo(
+                [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+            ) as? [[String: Any]] else { return }
+
+            let hasSurvivor = infos.contains { info in
+                guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                      ownerPID == pid,
+                      let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                      layer == 0,
+                      let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                      closedWIDs.contains(wid) else {
+                    return false
+                }
+                let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool)
+                    ?? (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue
+                    ?? false
+                guard isOnscreen else { return false }
+                let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+                return alpha > 0.01
+            }
+
+            if hasSurvivor {
+                Task { @MainActor in
+                    activateApp(pid: pid)
+                }
+            }
+        }
+    }
+
+    /// 显示指定窗口集合（通常为当前屏幕窗口）：先批量还原其中已最小化的窗口，再按倒序抬升使 `windows[0]`
+    /// 位于最前且其余窗口紧随其后，最后对 `windows[0]` 走 `focus(window:)` 获取焦点。
+    /// 若集合为空，退回 `focusWindowlessApp(pid:)`。
+    static func showWindows(_ windows: [WindowRecord], pid: pid_t) async {
+        guard pid > 0 else { return }
+        let targetWindows = windows.filter { $0.pid == pid }
+        guard !targetWindows.isEmpty else {
+            focusWindowlessApp(pid: pid)
+            return
+        }
+
+        let minimized = targetWindows.filter(\.isMinimized)
+        let unminimizedWIDs = minimized.isEmpty ? Set<CGWindowID>() : await unminimizeBatch(minimized)
+
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            for w in targetWindows.reversed() {
+                guard let win = ownWindow(wid: w.wid) else { continue }
+                if win.isMiniaturized {
+                    win.deminiaturize(nil)
+                }
+                win.orderFrontRegardless()
+            }
+            if let top = ownWindow(wid: targetWindows[0].wid) {
+                top.makeKeyAndOrderFront(nil)
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        yieldActivationIfWeAreActive(pid: pid)
+        if let app = NSRunningApplication(processIdentifier: pid), app.isHidden {
+            _ = app.unhide()
+        }
+
+        for w in targetWindows.dropFirst().reversed() {
+            await raiseOnly(window: w)
+        }
+
+        let first = targetWindows[0]
+        let topRecord = WindowRecord(
+            wid: first.wid,
+            pid: first.pid,
+            ownerName: first.ownerName,
+            title: first.title,
+            bounds: first.bounds,
+            isMinimized: first.isMinimized && !unminimizedWIDs.contains(first.wid)
+        )
+        focus(window: topRecord)
+    }
+
+    /// 取消隐藏指定 App。
+    @discardableResult
+    static func unhideApp(pid: pid_t) -> Bool {
+        guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        return app.unhide()
+    }
+
+    /// 隐藏除 `exceptPID` 与 Glance 自身外的全部常规（`.regular`）运行中 App。
+    static func hideOtherApps(exceptPID: pid_t) {
+        guard exceptPID > 0 else { return }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  app.processIdentifier != exceptPID,
+                  app.processIdentifier != ownPID,
+                  !app.isHidden,
+                  !app.isTerminated else { continue }
+            _ = app.hide()
+        }
+    }
+
+    /// 强制退出指定 App（禁止强退 Glance 自身或访达）。
+    @discardableResult
+    static func forceQuitApp(pid: pid_t) -> Bool {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return false }
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        guard app.bundleIdentifier != finderBundleID else { return false }
+        return app.forceTerminate()
+    }
+
+    /// 重新开启访达：发 `terminate()` 交由 launchd 自动重启，1.0s 后若仍无运行中的访达则显式拉起。
+    static func relaunchFinder() {
+        let finders = NSRunningApplication.runningApplications(withBundleIdentifier: finderBundleID)
+        if !finders.isEmpty {
+            for finder in finders {
+                _ = finder.terminate()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                let alive = NSRunningApplication
+                    .runningApplications(withBundleIdentifier: finderBundleID)
+                    .contains { !$0.isTerminated }
+                if !alive {
+                    NSWorkspace.shared.openApplication(
+                        at: finderAppURL,
+                        configuration: NSWorkspace.OpenConfiguration()
+                    )
+                }
+            }
+        } else {
+            NSWorkspace.shared.openApplication(
+                at: finderAppURL,
+                configuration: NSWorkspace.OpenConfiguration()
+            )
+        }
+    }
+
+    /// 零子进程新建访达窗口：后台队列发 `core/crel` (`kocl = 'brow'`) AppleEvent 给访达，
+    /// 失败时回退主线程 `NSWorkspace.shared.open(homeDirectoryForCurrentUser)`。
+    static func openNewFinderWindow() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let openedViaAppleEvent = sendNewFinderWindowAppleEvent()
+            Task { @MainActor in
+                if openedViaAppleEvent {
+                    if let finder = NSRunningApplication
+                        .runningApplications(withBundleIdentifier: finderBundleID)
+                        .first {
+                        if finder.isHidden { _ = finder.unhide() }
+                        finder.activate(options: [])
+                    }
+                } else {
+                    NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func pressCloseButton(on element: AXUIElement) -> Bool {
+        var button: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, kAXCloseButtonAttribute as CFString, &button) == .success,
+              let closeButton = button as! AXUIElement? else { return false }
+        return AXUIElementPerformAction(closeButton, kAXPressAction as CFString) == .success
+    }
+
+    private nonisolated static func runCloseBatchForPID(
+        pid: pid_t,
+        wids: [CGWindowID]
+    ) async -> Set<CGWindowID> {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInteractive).async {
+                let ok = closeBatchForPID(pid: pid, wids: wids)
+                continuation.resume(returning: ok)
+            }
+        }
+    }
+
+    private nonisolated static func closeBatchForPID(
+        pid: pid_t,
+        wids: [CGWindowID]
+    ) -> Set<CGWindowID> {
+        guard pid > 0, pid != getpid() else { return [] }
+        var succeeded = Set<CGWindowID>()
+        var scanTargets = Set<CGWindowID>()
+
+        for wid in wids {
+            if let cached = cachedAXElement(pid: pid, wid: wid) {
+                if pressCloseButton(on: cached) {
+                    succeeded.insert(wid)
+                    evictAXElement(wid: wid)
+                } else {
+                    evictAXElement(wid: wid)
+                    scanTargets.insert(wid)
+                }
+            } else {
+                scanTargets.insert(wid)
+            }
+        }
+
+        if !scanTargets.isEmpty {
+            let appEl = AXUIElementCreateApplication(pid)
+            var windowsRef: CFTypeRef?
+            var scanned: [CGWindowID: AXUIElement] = [:]
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+               let elements = windowsRef as? [AXUIElement] {
+                for element in elements {
+                    var elementWid: CGWindowID = 0
+                    if _AXUIElementGetWindow(element, &elementWid) == .success,
+                       elementWid != 0,
+                       scanTargets.contains(elementWid) {
+                        scanned[elementWid] = element
+                    }
+                }
+            }
+            for wid in wids where scanTargets.contains(wid) {
+                guard let element = scanned[wid] else { continue }
+                if pressCloseButton(on: element) {
+                    succeeded.insert(wid)
+                }
+                evictAXElement(wid: wid)
+            }
+        }
+
+        return succeeded
+    }
+
+    private nonisolated static func closeAllExternalWindows(pid: pid_t) -> Set<CGWindowID> {
+        guard pid > 0, pid != getpid() else { return [] }
+        let appEl = AXUIElementCreateApplication(pid)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let elements = windowsRef as? [AXUIElement] else {
+            return []
+        }
+        var succeeded = Set<CGWindowID>()
+        for element in elements {
+            var elementWid: CGWindowID = 0
+            guard _AXUIElementGetWindow(element, &elementWid) == .success, elementWid != 0 else {
+                continue
+            }
+            if pressCloseButton(on: element) {
+                succeeded.insert(elementWid)
+            }
+            evictAXElement(wid: elementWid)
+        }
+        return succeeded
+    }
+
+    private nonisolated static func sendNewFinderWindowAppleEvent() -> Bool {
+        let coreSuiteCode: OSType = 0x636F7265     // 'core' (kAECoreSuite)
+        let createElementCode: OSType = 0x6372656C // 'crel' (kAECreateElement)
+        let objectClassKey: OSType = 0x6B6F636C    // 'kocl' (keyAEObjectClass)
+        let finderWindowCode: OSType = 0x62726F77  // 'brow' (cFinderWindow)
+
+        let targetDesc = NSAppleEventDescriptor(bundleIdentifier: finderBundleID)
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(coreSuiteCode),
+            eventID: AEEventID(createElementCode),
+            targetDescriptor: targetDesc,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setDescriptor(
+            NSAppleEventDescriptor(typeCode: finderWindowCode),
+            forKeyword: AEKeyword(objectClassKey)
+        )
+        guard let eventAEDesc = event.aeDesc else { return false }
+
+        var reply = AEDesc()
+        // AESendMessage timeout is in 1/60s ticks (120 ticks = 2.0s)
+        let sendErr = AESendMessage(eventAEDesc, &reply, AESendMode(kAEWaitReply), 120)
+        defer {
+            AEDisposeDesc(&reply)
+        }
+
+        var replyErrorCode: Int32 = 0
+        if sendErr == noErr && reply.descriptorType != DescType(typeNull) {
+            var errorNumber: Int32 = 0
+            var actualType: DescType = 0
+            var actualSize: Int = 0
+            let paramErr = AEGetParamPtr(
+                &reply,
+                AEKeyword(keyErrorNumber),
+                DescType(typeSInt32),
+                &actualType,
+                &errorNumber,
+                MemoryLayout<Int32>.size,
+                &actualSize
+            )
+            if paramErr == noErr {
+                replyErrorCode = errorNumber
+            }
+        }
+
+        guard sendErr == noErr, replyErrorCode == 0 else {
+            glog("[T12] AppleEvent 新建访达窗口失败 sendErr=\(sendErr) replyErr=\(replyErrorCode)，回退打开主目录")
+            return false
+        }
+        return true
     }
 }

@@ -118,6 +118,7 @@ extension DockController {
         hoveredAppIndex = nil
         hoveredLaunchIndex = nil
         hoveredTailToggle = false
+        clearTrashInteractionState()
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
         resetDiagonalGuard()
@@ -197,6 +198,7 @@ extension DockController {
         hoveredAppIndex = nil
         hoveredLaunchIndex = nil
         hoveredTailToggle = false
+        clearTrashInteractionState()
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
         showingLaunchSegment = false
@@ -294,6 +296,7 @@ extension DockController {
         hoveredAppIndex = nil
         hoveredLaunchIndex = nil
         hoveredTailToggle = false
+        clearTrashInteractionState()
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
         showingLaunchSegment = false
@@ -835,11 +838,13 @@ extension DockController {
         // c) 目标布局（与 `layoutAndShowStrip` 同一口径：改一处必须改两处）
         let targetItemCount = newGroups.count
         let hasToggle = showsTailToggleButton
+        let hasTrash = showsTrashButton
         let targetMetrics = DockMetrics.fitted(
             visibleSize: screen.visibleFrame.size,
             position: position,
             itemCount: targetItemCount,
             hasToggle: hasToggle,
+            hasTrash: hasTrash,
             trayWindows: activeHoveredGroup?.windows ?? [],
             layout: WindowLayout.current,
             sideStackExpanded: isSideChipStackExpanded
@@ -847,7 +852,8 @@ extension DockController {
         let targetContentSize = targetMetrics.stripContentSize(
             itemCount: targetItemCount,
             position: position,
-            hasToggle: hasToggle
+            hasToggle: hasToggle,
+            hasTrash: hasTrash
         )
         let targetContentRect = DockLayoutGeometry.stripContentRect(
             contentSize: targetContentSize,
@@ -988,6 +994,12 @@ extension DockController {
     private var isInAlwaysOnInteraction: Bool {
         hoverPollTimer != nil
             || trayPanel?.isVisible == true
+            || hoveredTrash
+            || isContextMenuOpen
+            || isFileDragHoveringStrip
+            || trashDropAction != .none
+            || activeAppDrop != nil
+            || isDragHoveringTailToggle
             || showingLaunchSegment
             || segmentFlipTarget
             || segmentFlipAngle != 0
@@ -1256,7 +1268,7 @@ extension DockController {
     private func installAlwaysOnNearFieldMonitors() {
         guard alwaysOnMoveGlobalMonitor == nil, alwaysOnMoveLocalMonitor == nil else { return }
 
-        alwaysOnMoveGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+        alwaysOnMoveGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
             guard let self else { return }
             if Thread.isMainThread {
                 MainActor.assumeIsolated { self.handleAlwaysOnPointerMoved() }
@@ -1265,7 +1277,7 @@ extension DockController {
             }
         }
 
-        alwaysOnMoveLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+        alwaysOnMoveLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
             if let self {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated { self.handleAlwaysOnPointerMoved() }
@@ -1293,6 +1305,9 @@ extension DockController {
     /// 条带只留 8pt（而不是 24pt）：这圈只是「指针快到条带了」的唤醒带 —— 留太宽会让用户
     /// 在条带外面停住也算近场，60Hz 就永远停不下来 ✗（P3 续航）
     private func isPointInAlwaysOnNearField(_ point: CGPoint) -> Bool {
+        if isContextMenuOpen || isFileDragHoveringStrip {
+            return true
+        }
         if let stripRect = currentStripContentRect,
            stripRect.insetBy(dx: -8, dy: -8).contains(point) {
             return true
@@ -1318,6 +1333,8 @@ extension DockController {
         // 交互期间暂存的名单：指针已彻底离开条带（托盘也没开着盖住指针）⇒ **立刻**落地并原地重排。
         // 这一条保证暂存名单一定会生效 —— 不能指望下一次进近场或某个事件把它捞回来（P1）✓
         if pendingAlwaysOnGroups != nil,
+           !isContextMenuOpen,
+           !isFileDragHoveringStrip,
            !(currentStripContentRect?.contains(mouse) ?? false),
            !(trayPanel?.isVisible == true && (currentTrayContentRect?.contains(mouse) ?? false)) {
             flushPendingAlwaysOnGroups()
@@ -1341,6 +1358,7 @@ extension DockController {
         hoveredAppIndex = nil
         hoveredLaunchIndex = nil
         hoveredTailToggle = false
+        clearTrashInteractionState()
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
         stripShrinkKeepAliveRect = nil
@@ -1503,6 +1521,10 @@ extension DockController {
     }
 
     func isPointInInteractiveRegion(_ point: CGPoint, includeShrinkKeepAlive: Bool = true) -> Bool {
+        if isFileDragHoveringStrip { return true }
+        if isContextMenuOpen, let menuRect = currentContextMenuContentRect, menuRect.contains(point) {
+            return true
+        }
         guard isVisible, let stripRect = currentStripContentRect else { return false }
         let trayRect = (trayPanel?.isVisible == true) ? currentTrayContentRect : nil
         return DockLayoutGeometry.isPointInInteractiveRegion(

@@ -27,8 +27,11 @@ final class StageOverlayWindow: NSPanel {
         )
     }
 
+    private weak var controller: StageController?
     private let rootContainer: NSView
     private let hostingView: NSHostingView<StageWorkbenchView>
+    private static let tinyBackingRect = NSRect(x: -10000, y: -10000, width: 1, height: 1)
+    private var idleBackingReclaimWork: DispatchWorkItem?
     private var animationGeneration: UInt64 = 0
     private var displayLink: CADisplayLink?
     private var activeDisplayLinkAnimation: DisplayLinkAnimation?
@@ -39,6 +42,7 @@ final class StageOverlayWindow: NSPanel {
     override var canBecomeMain: Bool { false }
 
     init(controller: StageController) {
+        self.controller = controller
         let container = NSView(frame: .zero)
         container.wantsLayer = true
         container.layer?.masksToBounds = true
@@ -72,10 +76,76 @@ final class StageOverlayWindow: NSPanel {
         contentView = container
     }
 
+    deinit {
+        idleBackingReclaimWork?.cancel()
+    }
+
     override func orderOut(_ sender: Any?) {
         stopDisplayLink()
+        let wasPrewarming = isPrewarming
         isPrewarming = false
         super.orderOut(sender)
+        if !wasPrewarming {
+            scheduleBackingStoreReclaim(after: 30.0)
+        }
+    }
+
+    func cancelBackingStoreReclaim() {
+        idleBackingReclaimWork?.cancel()
+        idleBackingReclaimWork = nil
+    }
+
+    func scheduleBackingStoreReclaim(after delay: TimeInterval) {
+        cancelBackingStoreReclaim()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.reclaimBackingStoreIfHidden()
+            }
+        }
+        idleBackingReclaimWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func reclaimBackingStoreIfHidden() {
+        cancelBackingStoreReclaim()
+        guard !isVisible, !isPrewarming, activeDisplayLinkAnimation == nil else { return }
+        if let controller, !controller.isOverlayBackingReclaimed {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                controller.isOverlayBackingReclaimed = true
+            }
+            hostingView.layoutSubtreeIfNeeded()
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if frame.size != Self.tinyBackingRect.size {
+            setFrame(Self.tinyBackingRect, display: false)
+        }
+        let tinyBounds = NSRect(origin: .zero, size: Self.tinyBackingRect.size)
+        if rootContainer.frame != tinyBounds {
+            rootContainer.frame = tinyBounds
+        }
+        if hostingView.frame != rootContainer.bounds {
+            hostingView.frame = rootContainer.bounds
+        }
+        CATransaction.commit()
+    }
+
+    private func restoreOverlayContentIfReclaimed(for screen: NSScreen) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        syncGeometryIfNeeded(for: screen)
+        CATransaction.commit()
+        if let controller, controller.isOverlayBackingReclaimed {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                controller.isOverlayBackingReclaimed = false
+            }
+            hostingView.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+        }
     }
 
     /// 进程启动静默跨帧预热（消除首次唤起工作台的 Metal `.glassEffect` 编译与显存冷启动卡顿）：
@@ -83,12 +153,13 @@ final class StageOverlayWindow: NSPanel {
     /// + `ignoresMouseEvents = true` 在目标屏真实提交 1~2 帧渲染事务后再静默收起；
     /// 若用户在这 50ms 内唤起工作台，`present(...)` 会递增 `animationGeneration` 并立即接管，绝不误收。
     func prewarm(on screen: NSScreen, completion: (() -> Void)? = nil) {
+        cancelBackingStoreReclaim()
         guard !isVisible else { return }
         stopDisplayLink()
         animationGeneration &+= 1
         let gen = animationGeneration
         isPrewarming = true
-        syncGeometryIfNeeded(for: screen)
+        restoreOverlayContentIfReclaimed(for: screen)
         hostingView.wantsLayer = true
         hostingView.layer?.masksToBounds = false
         ignoresMouseEvents = true
@@ -102,6 +173,7 @@ final class StageOverlayWindow: NSPanel {
             self.orderOut(nil)
             self.applyVisualState(alpha: 0)
             self.ignoresMouseEvents = false
+            self.scheduleBackingStoreReclaim(after: 1.5)
             completion?()
         }
     }
@@ -288,11 +360,12 @@ final class StageOverlayWindow: NSPanel {
         makeKey: Bool = false
     ) {
         _ = initialProgress
+        cancelBackingStoreReclaim()
         stopDisplayLink()
         animationGeneration &+= 1
         isPrewarming = false
         ignoresMouseEvents = false
-        syncGeometryIfNeeded(for: screen)
+        restoreOverlayContentIfReclaimed(for: screen)
         hostingView.wantsLayer = true
         hostingView.layer?.masksToBounds = false
         applyVisualState(alpha: initialAlpha)

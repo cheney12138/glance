@@ -51,6 +51,20 @@ struct RunningStripSlot: Identifiable {
     var id: pid_t { pid }
 }
 
+struct DockAppDropState: Equatable {
+    enum Target: Equatable {
+        case running(pid: pid_t)
+        case launchable(id: String)
+    }
+
+    let target: Target
+    let appName: String
+    let appURL: URL
+    let bundleID: String?
+    let runningPID: pid_t?
+    let decision: DockAppFileDropDecision
+}
+
 /// Dock 替代条带与窗口预览托盘的控制器（与 `PanelController` 完全隔离）。
 @MainActor
 final class DockController: ObservableObject {
@@ -73,6 +87,12 @@ final class DockController: ObservableObject {
     @Published var hoveredAppIndex: Int?
     @Published var hoveredLaunchIndex: Int?
     @Published var hoveredTailToggle: Bool = false
+    @Published var showsTrashButton: Bool = Keys.isDockShowTrash
+    @Published var hoveredTrash: Bool = false
+    @Published var trashDropAction: DockTrashDropAction = .none
+    @Published var trashDropFeedbackMessage: String? = nil
+    @Published var activeAppDrop: DockAppDropState? = nil
+    @Published var isDragHoveringTailToggle: Bool = false
     @Published var selectedWindowIndex: Int = 0
     @Published var isSideChipStackExpanded: Bool = false
     @Published var glassEpoch: Int = 0
@@ -96,6 +116,28 @@ final class DockController: ObservableObject {
 
     let attentionMonitor = DockAttentionMonitor()
     let peekChipController = DockPeekChipController()
+    let trashService = DockTrashService()
+    let appFileDropService = DockAppFileDropService()
+    @Published var contextMenuRunningPID: pid_t? = nil
+    @Published var contextMenuLaunchID: String? = nil
+    var isFileDragHoveringStrip: Bool = false
+    var isContextMenuOpen: Bool = false
+    var stripDropHostView: DockDropHostView?
+    var trashFeedbackDismissWork: DispatchWorkItem?
+    var contextMenuPanel: DockFloatingPanel?
+    var contextMenuHostingView: ClickThroughHostingView<DockContextMenuView>?
+    let contextMenuModel = DockBubbleMenuModel()
+    var currentContextMenuPlacement: DockContextMenuLayout.Placement?
+    var currentContextMenuContentRect: CGRect? { currentContextMenuPlacement?.contentRect }
+    var contextMenuRowHandlers: [Int: (primary: () -> Void, alternate: (() -> Void)?)] = [:]
+    var contextMenuGeneration: Int = 0
+    var optionFlagsLocalMonitor: Any?
+    var optionFlagsGlobalMonitor: Any?
+    var lastTrashDropHapticAction: DockTrashDropAction = .none
+    var lastAppDropHapticTarget: DockAppDropState.Target? = nil
+    var tailToggleSpringLoadWork: DispatchWorkItem? = nil
+    var tailToggleSpringLoadedThisVisit: Bool = false
+    private var trashMonitoringAllowed: Bool = false
     private var attentionMonitoringEnabled = false
     private var preferredPeekDisplayByBundleID: [String: CGDirectDisplayID] = [:]
     private var pendingHandoffBundleID: String? = nil
@@ -103,13 +145,48 @@ final class DockController: ObservableObject {
     private var pendingPeekResolveBundleID: String? = nil
     private var peekSlotFallbackWork: DispatchWorkItem?
 
+    var appDropRunningPID: pid_t? {
+        if case .running(let pid) = activeAppDrop?.target { return pid }
+        return nil
+    }
+
+    var appDropLaunchID: String? {
+        if case .launchable(let id) = activeAppDrop?.target { return id }
+        return nil
+    }
+
+    func appDropCenterAlongAxis(in stripSize: CGSize) -> CGFloat? {
+        _ = stripSize
+        guard let target = activeAppDrop?.target else { return nil }
+        switch target {
+        case .running(let pid):
+            guard let idx = runningSlots.firstIndex(where: { !$0.isExiting && $0.pid == pid }) else {
+                return nil
+            }
+            return metrics.rowPadX
+                + runningSlots.prefix(idx).reduce(CGFloat.zero) { $0 + $1.progress } * metrics.pitch
+                + metrics.icon / 2
+        case .launchable(let id):
+            guard let idx = launchables.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            return metrics.rowPadX + CGFloat(idx) * metrics.pitch + metrics.icon / 2
+        }
+    }
+
+    func tailToggleCenterAlongAxis(in stripSize: CGSize) -> CGFloat {
+        let mainLength = position.isVertical ? stripSize.height : stripSize.width
+        let trashSpan: CGFloat = showsTrashButton ? (metrics.trashAxisSpan(for: position) + metrics.tailItemGap) : 0
+        return mainLength - metrics.rowPadX - trashSpan - metrics.toggleButtonSize / 2
+    }
+
     /// 供 App 层统一判断是否正处于 Dock / 托盘 / 探头交互态（避免关闭窗口焦点归还中途抢焦）。
     var isInteractionActive: Bool {
         if isVisible && !isShowingPersistentStrip { return true }
         if trayPanel?.isVisible == true { return true }
         if peekChipController.isPeekVisible { return true }
         if isShowingPersistentStrip && (
-            hoveredAppIndex != nil || hoveredLaunchIndex != nil || hoveredTailToggle || showingLaunchSegment || segmentFlipTarget || segmentFlipAngle != 0
+            hoveredAppIndex != nil || hoveredLaunchIndex != nil || hoveredTailToggle || hoveredTrash || isContextMenuOpen || isFileDragHoveringStrip || trashDropAction != .none || activeAppDrop != nil || isDragHoveringTailToggle || showingLaunchSegment || segmentFlipTarget || segmentFlipAngle != 0
         ) {
             return true
         }
@@ -185,10 +262,16 @@ final class DockController: ObservableObject {
     /// 常驻态指针离开交互区的宽限（与 `GlanceCore.DockTriggerMachine.leaveGraceDuration` 同口径）。
     static let alwaysOnLeaveGrace: CFAbsoluteTime = 0.26
 
+    /// 空闲/休眠/内存压力下回收隐藏悬浮窗后备缓冲所用的离屏极小矩形（`constrainFrameRect` 原样放行）。
+    static let tinyBackingRect = NSRect(x: -10000, y: -10000, width: 1, height: 1)
+
     var stripPanel: DockFloatingPanel?
     var stripHostingView: ClickThroughHostingView<DockStripView>?
     var trayPanel: DockFloatingPanel?
     var trayHostingView: ClickThroughHostingView<DockTrayView>?
+    var trayIdleReclaimWork: DispatchWorkItem?
+    var stripIdleReclaimWork: DispatchWorkItem?
+    var contextMenuIdleReclaimWork: DispatchWorkItem?
 
     var activeScreen: NSScreen?
     var activeDisplayID: CGDirectDisplayID?
@@ -224,6 +307,7 @@ final class DockController: ObservableObject {
         let stripContentSize: CGSize
         let isDockTrayCentered: Bool
         let showsTailToggleButton: Bool
+        let showsTrashButton: Bool
         let preferredStripScale: CGFloat
         let preferredTrayScale: CGFloat
         let iconClearance: Double?
@@ -346,11 +430,17 @@ final class DockController: ObservableObject {
         segmentFlipFinishWork?.cancel()
         autoHideRefreshWork?.cancel()
         peekSlotFallbackWork?.cancel()
+        trashFeedbackDismissWork?.cancel()
+        trayIdleReclaimWork?.cancel()
+        stripIdleReclaimWork?.cancel()
+        contextMenuIdleReclaimWork?.cancel()
         // 4 枚点击/Esc 监听同理：不移除就永久挂着闭包（P3 deinit 泄漏）✗
         if let monitor = outsideGlobalClickMonitor { NSEvent.removeMonitor(monitor) }
         if let monitor = outsideLocalClickMonitor { NSEvent.removeMonitor(monitor) }
         if let monitor = escGlobalMonitor { NSEvent.removeMonitor(monitor) }
         if let monitor = escLocalMonitor { NSEvent.removeMonitor(monitor) }
+        if let monitor = optionFlagsLocalMonitor { NSEvent.removeMonitor(monitor) }
+        if let monitor = optionFlagsGlobalMonitor { NSEvent.removeMonitor(monitor) }
         if let monitor = alwaysOnMoveGlobalMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -403,6 +493,206 @@ final class DockController: ObservableObject {
             withTransaction(instant) {
                 segmentFlipAngle = 0
             }
+        }
+    }
+
+    // MARK: - 废纸篓配置、监控与交互动作
+
+    func setTrashMonitoringEnabled(_ enabled: Bool) {
+        trashMonitoringAllowed = enabled
+        if enabled && showsTrashButton {
+            trashService.startMonitoring()
+        } else {
+            trashService.stopMonitoring()
+        }
+    }
+
+    func reloadTrashConfiguration() {
+        let next = Keys.isDockShowTrash
+        let changed = (showsTrashButton != next)
+        showsTrashButton = next
+        if trashMonitoringAllowed && next {
+            trashService.startMonitoring()
+        } else {
+            trashService.stopMonitoring()
+        }
+        if !next {
+            hoveredTrash = false
+            trashDropAction = .none
+            if activeAppDrop == nil && !isDragHoveringTailToggle {
+                isFileDragHoveringStrip = false
+            }
+            lastTrashDropHapticAction = .none
+            trashFeedbackDismissWork?.cancel()
+            trashFeedbackDismissWork = nil
+            trashDropFeedbackMessage = nil
+        }
+        if changed {
+            envelopeCache = nil
+            if isShowingPersistentStrip {
+                reloadAlwaysOnLayoutIfNeeded()
+            } else if isVisible,
+                      !isExitingStrip,
+                      let screen = activeScreen ?? activeDisplayID.flatMap(Self.screen(for:)) {
+                layoutAndShowStrip(on: screen)
+            }
+        }
+    }
+
+    func clearContextMenuState() {
+        dismissContextMenu(animated: false, resyncHover: false)
+    }
+
+    func clearAppFileDropState(resetCache: Bool = true) {
+        if activeAppDrop != nil { activeAppDrop = nil }
+        if isDragHoveringTailToggle { isDragHoveringTailToggle = false }
+        lastAppDropHapticTarget = nil
+        tailToggleSpringLoadWork?.cancel()
+        tailToggleSpringLoadWork = nil
+        tailToggleSpringLoadedThisVisit = false
+        if resetCache {
+            appFileDropService.resetSessionCache()
+        }
+    }
+
+    func clearTrashInteractionState() {
+        hoveredTrash = false
+        trashDropAction = .none
+        isFileDragHoveringStrip = false
+        clearAppFileDropState(resetCache: true)
+        clearContextMenuState()
+        lastTrashDropHapticAction = .none
+    }
+
+    func openTrashInFinder() {
+        if !isShowingPersistentStrip && isVisible {
+            dismiss(reason: "在访达中打开废纸篓")
+        }
+        trashService.openInFinder()
+    }
+
+    func emptyTrashFromMenu() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if !self.isShowingPersistentStrip && self.isVisible {
+                self.dismiss(reason: "确认清倒废纸篓")
+            }
+            self.trashService.emptyTrashWithConfirmation()
+        }
+    }
+
+    func hideTrashFromMenu() {
+        UserDefaults.standard.set(false, forKey: Keys.dockShowTrash)
+        reloadTrashConfiguration()
+    }
+
+    func showTrashFeedback(_ message: String) {
+        trashFeedbackDismissWork?.cancel()
+        trashDropFeedbackMessage = message
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.trashFeedbackDismissWork = nil
+            self.trashDropFeedbackMessage = nil
+        }
+        trashFeedbackDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
+    }
+
+    // MARK: - 空闲与休眠后备缓冲回收
+
+    func cancelTrayIdleReclaim() {
+        trayIdleReclaimWork?.cancel()
+        trayIdleReclaimWork = nil
+    }
+
+    func scheduleTrayIdleReclaim(after delay: TimeInterval = 20) {
+        cancelTrayIdleReclaim()
+        let work = DispatchWorkItem { [weak self] in
+            self?.trayIdleReclaimWork = nil
+            self?.reclaimTrayBackingStoreIfHidden()
+        }
+        trayIdleReclaimWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func cancelStripIdleReclaim() {
+        stripIdleReclaimWork?.cancel()
+        stripIdleReclaimWork = nil
+    }
+
+    func scheduleStripIdleReclaim(after delay: TimeInterval = 45) {
+        cancelStripIdleReclaim()
+        let work = DispatchWorkItem { [weak self] in
+            self?.stripIdleReclaimWork = nil
+            self?.reclaimStripBackingStoreIfHidden()
+        }
+        stripIdleReclaimWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func cancelContextMenuIdleReclaim() {
+        contextMenuIdleReclaimWork?.cancel()
+        contextMenuIdleReclaimWork = nil
+    }
+
+    func scheduleContextMenuIdleReclaim(after delay: TimeInterval = 20) {
+        cancelContextMenuIdleReclaim()
+        let work = DispatchWorkItem { [weak self] in
+            self?.contextMenuIdleReclaimWork = nil
+            self?.reclaimContextMenuBackingStoreIfHidden()
+        }
+        contextMenuIdleReclaimWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func reclaimTrayBackingStoreIfHidden() {
+        cancelTrayIdleReclaim()
+        guard trayPanel?.isVisible != true, trayAnimTimer == nil else { return }
+        envelopeCache = nil
+        currentTrayContentRect = nil
+        expandedSideTrayContentRect = nil
+        currentEnvelopeContentRect = nil
+        lastEnvelopePosition = nil
+        lastEnvelopeDisplayID = nil
+        isFluidEnvelopeActive = false
+        trayEnvelopeSize = .zero
+        trayTargetOriginInEnvelope = .zero
+        trayTargetContentSize = .zero
+        trayContentSize = .zero
+        if let panel = trayPanel, panel.frame.size != Self.tinyBackingRect.size {
+            panel.setFrame(Self.tinyBackingRect, display: false)
+        }
+    }
+
+    func reclaimStripBackingStoreIfHidden() {
+        cancelStripIdleReclaim()
+        guard !isVisible, !isShowingPersistentStrip, !isExitingStrip, stripPanel?.isVisible != true else { return }
+        currentStripContentRect = nil
+        stripShrinkKeepAliveRect = nil
+        if let panel = stripPanel, panel.frame.size != Self.tinyBackingRect.size {
+            panel.setFrame(Self.tinyBackingRect, display: false)
+        }
+    }
+
+    func reclaimContextMenuBackingStoreIfHidden() {
+        cancelContextMenuIdleReclaim()
+        guard !isContextMenuOpen, contextMenuPanel?.isVisible != true else { return }
+        var resetTx = Transaction()
+        resetTx.disablesAnimations = true
+        withTransaction(resetTx) {
+            contextMenuModel.rows = []
+            contextMenuModel.menuSize = .zero
+        }
+        if let panel = contextMenuPanel, panel.frame.size != Self.tinyBackingRect.size {
+            panel.setFrame(Self.tinyBackingRect, display: false)
+        }
+    }
+
+    func reclaimIdleBackingStores(includeAutoHideStrip: Bool) {
+        reclaimTrayBackingStoreIfHidden()
+        reclaimContextMenuBackingStoreIfHidden()
+        if includeAutoHideStrip {
+            reclaimStripBackingStoreIfHidden()
         }
     }
 
@@ -920,11 +1210,13 @@ final class DockController: ObservableObject {
             itemCount = targetGroups.count + 1
         }
 
+        let hasTrash = showsTrashButton
         let fittedMetrics = DockMetrics.fitted(
             visibleSize: screen.visibleFrame.size,
             position: position,
             itemCount: itemCount,
             hasToggle: hasToggle,
+            hasTrash: hasTrash,
             trayWindows: [],
             layout: WindowLayout.current,
             sideStackExpanded: false
@@ -932,7 +1224,8 @@ final class DockController: ObservableObject {
         let contentSize = fittedMetrics.stripContentSize(
             itemCount: itemCount,
             position: position,
-            hasToggle: hasToggle
+            hasToggle: hasToggle,
+            hasTrash: hasTrash
         )
         let stripRect = DockLayoutGeometry.stripContentRect(
             contentSize: contentSize,
@@ -1515,6 +1808,7 @@ final class DockController: ObservableObject {
             return
         }
 
+        cancelStripIdleReclaim()
         onWillOpen?()
         cancelPendingPeekSlotResolve()
         let nextPosition = Keys.currentDockPosition
@@ -1558,6 +1852,10 @@ final class DockController: ObservableObject {
         hoveredAppIndex = nil
         hoveredLaunchIndex = nil
         hoveredTailToggle = false
+        clearTrashInteractionState()
+        trashFeedbackDismissWork?.cancel()
+        trashFeedbackDismissWork = nil
+        trashDropFeedbackMessage = nil
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
         stripShrinkKeepAliveRect = nil
@@ -1911,6 +2209,10 @@ final class DockController: ObservableObject {
         stopTrayAnimation()
 
         // 退场动画期间立即释放事件穿透，不挡用户后续点击
+        clearTrashInteractionState()
+        trashFeedbackDismissWork?.cancel()
+        trashFeedbackDismissWork = nil
+        trashDropFeedbackMessage = nil
         stripPanel?.ignoresMouseEvents = true
         trayPanel?.ignoresMouseEvents = true
 
@@ -1943,9 +2245,16 @@ final class DockController: ObservableObject {
             self.stripPanel?.alphaValue = 0
             self.stripPanel?.orderOut(nil)
             self.stripPanel?.ignoresMouseEvents = true
+            if let panel = self.trayPanel, panel.frame.size != Self.tinyBackingRect.size {
+                self.scheduleTrayIdleReclaim(after: 20)
+            }
+            if let panel = self.stripPanel, panel.frame.size != Self.tinyBackingRect.size {
+                self.scheduleStripIdleReclaim(after: 45)
+            }
             self.hoveredAppIndex = nil
             self.hoveredLaunchIndex = nil
             self.hoveredTailToggle = false
+            self.clearTrashInteractionState()
             self.selectedWindowIndex = 0
             self.isSideChipStackExpanded = false
             self.showingLaunchSegment = false
@@ -2013,7 +2322,7 @@ final class DockController: ObservableObject {
     ///
     /// 病例（2026-11-27）：老三段只调了 `prunePIDFromCache`（剪后台缓存），
     /// 屏幕上正在显示的 `groups` 一个字没动 ⇒ 已退出的 App 直到下一次真实枚举才消失 ✗
-    private func prunePIDFromVisibleAutoHideGroups(_ pid: pid_t) {
+    func prunePIDFromVisibleAutoHideGroups(_ pid: pid_t) {
         guard !isAlwaysOnActive, isVisible, !isExitingStrip else { return }
         let inGroups = groups.contains(where: { $0.pid == pid })
         let inLaunchables = launchables.contains(where: { $0.runningPID == pid })
@@ -2043,7 +2352,7 @@ final class DockController: ObservableObject {
         )
     }
 
-    private func prunePIDFromCache(_ pid: pid_t) {
+    func prunePIDFromCache(_ pid: pid_t) {
         cacheEpoch &+= 1
         let now = CFAbsoluteTimeGetCurrent()
         recentlyPrunedPIDs[pid] = now

@@ -85,6 +85,11 @@
 		AA000000000000000000D115 /* DockController+AlwaysOn.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D116 /* DockController+AlwaysOn.swift */; };
 		AA000000000000000000D117 /* DockController+LayoutAndTray.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D118 /* DockController+LayoutAndTray.swift */; };
 		AA000000000000000000D119 /* DockController+HitTestAndMonitors.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D11A /* DockController+HitTestAndMonitors.swift */; };
+		AA000000000000000000D11B /* DockTrashService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D11C /* DockTrashService.swift */; };
+		AA000000000000000000D11D /* DockDropHostView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D11E /* DockDropHostView.swift */; };
+		AA000000000000000000D11F /* DockController+ContextMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D120 /* DockController+ContextMenu.swift */; };
+		AA000000000000000000D121 /* DockContextMenuView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D122 /* DockContextMenuView.swift */; };
+		AA000000000000000000D123 /* DockAppFileDropService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000D124 /* DockAppFileDropService.swift */; };
 		AA000000000000000000E101 /* NativeGestureTakeover.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E102 /* NativeGestureTakeover.swift */; };
 		AA000000000000000000E103 /* StageModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E104 /* StageModels.swift */; };
 		AA000000000000000000E105 /* StageLayoutStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000E106 /* StageLayoutStore.swift */; };
@@ -179,6 +184,11 @@
 		AA000000000000000000D116 /* DockController+AlwaysOn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockController+AlwaysOn.swift"; sourceTree = "<group>"; };
 		AA000000000000000000D118 /* DockController+LayoutAndTray.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockController+LayoutAndTray.swift"; sourceTree = "<group>"; };
 		AA000000000000000000D11A /* DockController+HitTestAndMonitors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockController+HitTestAndMonitors.swift"; sourceTree = "<group>"; };
+		AA000000000000000000D11C /* DockTrashService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockTrashService.swift; sourceTree = "<group>"; };
+		AA000000000000000000D11E /* DockDropHostView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockDropHostView.swift; sourceTree = "<group>"; };
+		AA000000000000000000D120 /* DockController+ContextMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockController+ContextMenu.swift"; sourceTree = "<group>"; };
+		AA000000000000000000D122 /* DockContextMenuView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockContextMenuView.swift; sourceTree = "<group>"; };
+		AA000000000000000000D124 /* DockAppFileDropService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockAppFileDropService.swift; sourceTree = "<group>"; };
 		AA000000000000000000E102 /* NativeGestureTakeover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeGestureTakeover.swift; sourceTree = "<group>"; };
 		AA000000000000000000E104 /* StageModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageModels.swift; sourceTree = "<group>"; };
 		AA000000000000000000E106 /* StageLayoutStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageLayoutStore.swift; sourceTree = "<group>"; };
@@ -312,12 +322,17 @@
 				AA000000000000000000D116 /* DockController+AlwaysOn.swift */,
 				AA000000000000000000D118 /* DockController+LayoutAndTray.swift */,
 				AA000000000000000000D11A /* DockController+HitTestAndMonitors.swift */,
+				AA000000000000000000D120 /* DockController+ContextMenu.swift */,
+				AA000000000000000000D122 /* DockContextMenuView.swift */,
+				AA000000000000000000D124 /* DockAppFileDropService.swift */,
 				AA000000000000000000D10A /* DockStripView.swift */,
 				AA000000000000000000D10C /* DockTrayView.swift */,
 				AA000000000000000000D10E /* DockFullscreenProbe.swift */,
 				AA000000000000000000D110 /* DockWindowReserveGuard.swift */,
 				AA000000000000000000D112 /* DockAttentionMonitor.swift */,
 				AA000000000000000000D114 /* DockPeekChipView.swift */,
+				AA000000000000000000D11C /* DockTrashService.swift */,
+				AA000000000000000000D11E /* DockDropHostView.swift */,
 			);
 			path = Dock;
 			sourceTree = "<group>";
@@ -548,12 +563,17 @@
 				AA000000000000000000D115 /* DockController+AlwaysOn.swift in Sources */,
 				AA000000000000000000D117 /* DockController+LayoutAndTray.swift in Sources */,
 				AA000000000000000000D119 /* DockController+HitTestAndMonitors.swift in Sources */,
+				AA000000000000000000D11F /* DockController+ContextMenu.swift in Sources */,
+				AA000000000000000000D121 /* DockContextMenuView.swift in Sources */,
+				AA000000000000000000D123 /* DockAppFileDropService.swift in Sources */,
 				AA000000000000000000D109 /* DockStripView.swift in Sources */,
 				AA000000000000000000D10B /* DockTrayView.swift in Sources */,
 				AA000000000000000000D10D /* DockFullscreenProbe.swift in Sources */,
 				AA000000000000000000D10F /* DockWindowReserveGuard.swift in Sources */,
 				AA000000000000000000D111 /* DockAttentionMonitor.swift in Sources */,
 				AA000000000000000000D113 /* DockPeekChipView.swift in Sources */,
+				AA000000000000000000D11B /* DockTrashService.swift in Sources */,
+				AA000000000000000000D11D /* DockDropHostView.swift in Sources */,
 				AA000000000000000000E101 /* NativeGestureTakeover.swift in Sources */,
 				AA000000000000000000E103 /* StageModels.swift in Sources */,
 				AA000000000000000000E105 /* StageLayoutStore.swift in Sources */,

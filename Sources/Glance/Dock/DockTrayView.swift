@@ -144,7 +144,7 @@ struct DockTrayView: View {
         let widen: CGFloat = 1
         let cardBoxes = windows.map { w -> CGSize in
             let box = m.thumbSize(real: w.bounds.size, aspect: w.aspect, widen: widen)
-            let itemW = max(box.width, m.sideChipWidth(forMaxCardWidth: box.width))
+            let itemW = max(box.width, m.sideChipWidth(forCardWidth: box.width))
             return CGSize(width: itemW, height: box.height + m.chipGap + m.chipH)
         }
         let grid = m.verticalCardColumns(cardSizes: cardBoxes, maxHeight: controller.trayAvailableSize.height)
@@ -172,7 +172,8 @@ struct DockTrayView: View {
                                 metrics: m,
                                 selected: index == selIndex,
                                 showsChip: true,
-                                chipWidthOverride: m.sideChipWidth(forMaxCardWidth: box.width),
+                                chipWidthOverride: m.sideChipWidth(forCardWidth: box.width),
+                                horizontalAlignment: .center,
                                 sessionToken: controller.glassEpoch,
                                 allowOpticalGhost: windows.count == 1,
                                 opticalAnchor: .bottom
@@ -241,7 +242,8 @@ struct DockTrayView: View {
         }
     }
 
-    /// 侧边程序坞：上大预览卡水平居中 + 下方 macOS 通知式芯片叠卡（悬停叠卡区向下展开，移回预览卡不收起）。
+    /// 侧边程序坞：上大预览卡与下方芯片叠卡统一贴近程序坞边缘对齐（右侧靠右、左侧靠左），
+    /// 保证宽窗/窄窗与多窗切换时贴边间距恒定不飘移。
     private var sideRailLayout: some View {
         let expanded = controller.isSideChipStackExpanded
         let geom = m.sideRailGeometry(
@@ -251,6 +253,9 @@ struct DockTrayView: View {
         )
         let selectedWindow = windows[selIndex]
         let selectedBox = geom.cardSizes[selIndex]
+        let chipW = m.sideChipWidth(forCardWidth: selectedBox.width)
+        let pairW = max(selectedBox.width, chipW)
+        let isRight = (controller.position == .right)
 
         return VStack(alignment: .center, spacing: geom.sectionGap) {
             DockThumbCard(
@@ -267,7 +272,11 @@ struct DockTrayView: View {
                 allowOpticalGhost: true,
                 opticalAnchor: .bottom
             )
-            .frame(width: geom.columnWidth, height: geom.slotHeight, alignment: .bottom)
+            .frame(
+                width: pairW,
+                height: geom.slotHeight,
+                alignment: .bottom
+            )
             .contentShape(Rectangle())
             .onTapGesture {
                 controller.confirmWindow(selectedWindow)
@@ -278,6 +287,7 @@ struct DockTrayView: View {
                 bundleID: group?.bundleID,
                 selectedIndex: selIndex,
                 geom: geom,
+                chipWidthOverride: chipW,
                 metrics: m,
                 expanded: expanded,
                 onExpand: { controller.expandSideChipStack() },
@@ -289,7 +299,7 @@ struct DockTrayView: View {
                 onTapSelected: { controller.confirmWindow(selectedWindow) }
             )
         }
-        .frame(width: geom.columnWidth, alignment: .top)
+        .frame(width: geom.columnWidth, alignment: isRight ? .topTrailing : .topLeading)
     }
 }
 
@@ -374,7 +384,7 @@ private struct DockBottomFluidRailHost: View {
                             window: activeWin,
                             bundleID: activeBundleID,
                             metrics: m,
-                            width: selBox.width,
+                            width: nil,
                             isActive: true,
                             includesShadow: !isRailEmpty
                         )
@@ -514,10 +524,11 @@ private struct DockBottomFluidTrayContainer<SoloChip: View, Card: View, Rail: Vi
                 targetOpacity: multi ? 0 : 1,
                 isInteractive: !multi && !isHidden,
                 animate: animateSlide,
-                snapEpoch: snapEpoch
+                snapEpoch: snapEpoch,
+                horizontalAnchor: .center,
+                morphsWidth: true
             ) {
                 soloChip()
-                    .frame(width: selBox.width, height: metrics.chipH)
             }
             .frame(width: envelopeSize.width, height: envelopeSize.height)
 
@@ -595,9 +606,9 @@ private struct DockSideFluidRailHost: View {
                     : nil
                 let selBox = multiGeom?.cardSizes[activeSelIndex]
                     ?? m.thumbSize(real: activeWin.bounds.size, aspect: activeWin.aspect)
-                let maxGroupCardW = multiGeom?.cardSizes.map(\.width).max() ?? selBox.width
+                // 芯片宽始终跟随当前选中窗口卡宽自适应（单窗/多窗同口径），避免窄窗下挂着整组最宽芯片向左凸出
                 let liveSideChipW = DockTraySlideGeometry.sideChipWidth(
-                    forMaxCardWidth: maxGroupCardW,
+                    forCardWidth: selBox.width,
                     trayScale: m.trayScale
                 )
                 let liveSlotH = multiGeom?.slotHeight ?? selBox.height
@@ -614,6 +625,7 @@ private struct DockSideFluidRailHost: View {
                     trayTopY: liveTopY,
                     selBox: selBox,
                     sideChipWidth: liveSideChipW,
+                    expandedHitWidth: (multi && expanded) ? multiGeom?.chipWidth : nil,
                     chipSectionHeight: chipSectionH,
                     cardSlotHeight: liveSlotH,
                     columnWidth: liveColW,
@@ -642,7 +654,7 @@ private struct DockSideFluidRailHost: View {
                             onTap: { controller.confirmWindow(activeWin) }
                         )
                     },
-                    chipSection: { curSideChipWidth in
+                    chipSection: {
                         ZStack(alignment: .top) {
                             if let geom = multiGeom, multi {
                                 DockSideChipStack(
@@ -650,7 +662,7 @@ private struct DockSideFluidRailHost: View {
                                     bundleID: activeBundleID,
                                     selectedIndex: activeSelIndex,
                                     geom: geom,
-                                    chipWidthOverride: curSideChipWidth,
+                                    fillAvailableWidth: true,
                                     metrics: m,
                                     expanded: expanded,
                                     onExpand: { controller.expandSideChipStack() },
@@ -667,7 +679,7 @@ private struct DockSideFluidRailHost: View {
                                     window: activeWin,
                                     bundleID: activeBundleID,
                                     metrics: m,
-                                    width: curSideChipWidth,
+                                    width: nil,
                                     isActive: true
                                 )
                                 .contentShape(Rectangle())
@@ -713,6 +725,7 @@ private struct DockSideFluidTrayContainer<Card: View, ChipSection: View>: View {
     let trayTopY: CGFloat
     let selBox: CGSize
     let sideChipWidth: CGFloat
+    let expandedHitWidth: CGFloat?
     let chipSectionHeight: CGFloat
     let cardSlotHeight: CGFloat
     let columnWidth: CGFloat
@@ -723,15 +736,18 @@ private struct DockSideFluidTrayContainer<Card: View, ChipSection: View>: View {
     let animateSlide: Bool
     let snapEpoch: Int
     @ViewBuilder let card: (_ cardRect: CGRect) -> Card
-    @ViewBuilder let chipSection: (_ sideChipWidth: CGFloat) -> ChipSection
+    @ViewBuilder let chipSection: () -> ChipSection
 
     var body: some View {
         let curSideChipWidth = max(sideChipWidth, 1)
-        let curColumnWidth = max(columnWidth, curSideChipWidth)
         let isRight = (position == .right)
         let cardBottomY = trayTopY + metrics.trayPadTop + max(cardSlotHeight, 1)
-        let cardEdgeInset = metrics.trayPadX + (curColumnWidth - selBox.width) / 2
-        let cardMinX = isRight ? (envelopeSize.width - cardEdgeInset - selBox.width) : cardEdgeInset
+        // 外包络贴齐程序坞基准边（右侧靠右、左侧靠左），内部预览卡与芯片严格水平互居中：
+        // 正常窗口与常见竖窗（如微信登录窗）卡宽与芯片宽 1:1 相等，同时贴边且严丝合缝；
+        // 极窄细条窗触发最小芯片宽保底时，预览卡也居中落在芯片正上方，绝不偏边凸出。
+        let pairWidth = max(selBox.width, curSideChipWidth)
+        let pairMinX = isRight ? (envelopeSize.width - metrics.trayPadX - pairWidth) : metrics.trayPadX
+        let cardMinX = pairMinX + (pairWidth - selBox.width) / 2
         let cardRect = CGRect(
             x: cardMinX,
             y: cardBottomY - selBox.height,
@@ -740,8 +756,7 @@ private struct DockSideFluidTrayContainer<Card: View, ChipSection: View>: View {
         )
 
         let chipTopY = cardBottomY + metrics.chipGap
-        let chipEdgeInset = metrics.trayPadX + (curColumnWidth - curSideChipWidth) / 2
-        let chipMinX = isRight ? (envelopeSize.width - chipEdgeInset - curSideChipWidth) : chipEdgeInset
+        let chipMinX = pairMinX + (pairWidth - curSideChipWidth) / 2
         let chipRect = CGRect(
             x: chipMinX,
             y: chipTopY,
@@ -761,9 +776,12 @@ private struct DockSideFluidTrayContainer<Card: View, ChipSection: View>: View {
                 isInteractive: !isHidden,
                 animate: animateSlide,
                 snapEpoch: snapEpoch,
-                canvasAnchorTop: true
+                canvasAnchorTop: true,
+                horizontalAnchor: isRight ? .trailing : .leading,
+                morphsWidth: true,
+                hitWidth: expandedHitWidth
             ) {
-                chipSection(curSideChipWidth)
+                chipSection()
             }
             .frame(width: envelopeSize.width, height: envelopeSize.height)
 
@@ -891,6 +909,8 @@ private struct DockThumbCard: View {
     let showsChip: Bool
     /// 侧边程序坞单窗芯片与多窗叠卡芯片共用同一自适应宽度；底部模式传 nil 维持与卡片等宽。
     var chipWidthOverride: CGFloat? = nil
+    /// 卡片与下方芯片的水平对齐方式：底部模式居中，侧边程序坞贴近程序坞边缘对齐。
+    var horizontalAlignment: HorizontalAlignment = .center
     var isHidden: Bool = false
     var sessionToken: Int = 0
     var allowOpticalGhost: Bool = true
@@ -910,7 +930,7 @@ private struct DockThumbCard: View {
     }
 
     var body: some View {
-        VStack(spacing: metrics.chipGap) {
+        VStack(alignment: horizontalAlignment, spacing: metrics.chipGap) {
             previewSurface
             if showsChip {
                 DockWindowChipView(
@@ -1039,7 +1059,7 @@ private struct DockWindowChipView: View {
     let window: WindowRecord
     let bundleID: String?
     let metrics: DockMetrics
-    let width: CGFloat
+    let width: CGFloat?
     let isActive: Bool
     var includesShadow: Bool = true
 
@@ -1065,6 +1085,7 @@ private struct DockWindowChipView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .transaction { $0.animation = nil }
 
             if window.isMinimized {
                 Image(systemName: "minus.circle")
@@ -1084,7 +1105,12 @@ private struct DockWindowChipView: View {
         .padding(.leading, 6)
         .padding(.trailing, 10)
         .padding(.vertical, 3)
-        .frame(width: width, height: metrics.chipH)
+        .frame(
+            minWidth: width,
+            maxWidth: width ?? .infinity,
+            minHeight: metrics.chipH,
+            maxHeight: metrics.chipH
+        )
         .background(Capsule(style: .continuous).fill(PanelColors.chipBg))
         .shadow(color: .black.opacity(includesShadow && isActive ? 0.10 : 0), radius: 3, y: 1)
         .overlay(
@@ -1233,7 +1259,7 @@ private struct DockRailChipView: View {
     let window: WindowRecord
     let bundleID: String?
     let smallIcon: NSImage
-    let width: CGFloat
+    let width: CGFloat?
     let metrics: DockMetrics
     let em: CGFloat
     var contentOpacity: CGFloat = 1
@@ -1271,6 +1297,7 @@ private struct DockRailChipView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .transaction { $0.animation = nil }
 
             if window.isMinimized {
                 Image(systemName: "minus.circle")
@@ -1289,7 +1316,13 @@ private struct DockRailChipView: View {
         .opacity(contentOpacity)
         .padding(.leading, 5)
         .padding(.trailing, 8)
-        .frame(width: width, height: metrics.chipH, alignment: .center)
+        .frame(
+            minWidth: width,
+            maxWidth: width ?? .infinity,
+            minHeight: metrics.chipH,
+            maxHeight: metrics.chipH,
+            alignment: .center
+        )
         .background {
             ZStack {
                 // 阴影只挂在纯色几何 Capsule 上，CoreAnimation 直走硬件 shadowPath（零离屏子树模糊）✓
@@ -1339,6 +1372,7 @@ private struct DockSideChipStack: View {
     let selectedIndex: Int
     let geom: DockMetrics.SideRailGeometry
     var chipWidthOverride: CGFloat? = nil
+    var fillAvailableWidth: Bool = false
     let metrics: DockMetrics
     let expanded: Bool
     let onExpand: () -> Void
@@ -1372,15 +1406,28 @@ private struct DockSideChipStack: View {
     var body: some View {
         let smallIcon = windows.first.map { IconProvider.art(for: $0.pid, bundleID: bundleID).smallImage }
         let chipW = effectiveChipWidth
+        let targetW: CGFloat? = fillAvailableWidth ? nil : chipW
+        let scrollActive = needsScroll
         let deck = ZStack(alignment: .top) {
             ForEach(Array(windows.enumerated()), id: \.element.wid) { index, window in
-                stackedChip(window: window, index: index, smallIcon: smallIcon, chipWidth: chipW)
-                    .transition(.identity)
+                stackedChip(
+                    window: window,
+                    index: index,
+                    smallIcon: smallIcon,
+                    chipWidth: targetW,
+                    enableSwiftUIHover: scrollActive
+                )
+                .transition(.identity)
             }
 
             // 常驻命中罩层（不走 `if !expanded` 增删视图树），展开瞬间只切 `allowsHitTesting` ✓
             Color.clear
-                .frame(width: chipW, height: geom.collapsedListHeight)
+                .frame(
+                    minWidth: targetW,
+                    maxWidth: targetW ?? .infinity,
+                    minHeight: geom.collapsedListHeight,
+                    maxHeight: geom.collapsedListHeight
+                )
                 .contentShape(Rectangle())
                 .onHover { inside in
                     if !expanded, inside {
@@ -1396,18 +1443,26 @@ private struct DockSideChipStack: View {
         }
         // 高度恒定在展开目标高度（外层托盘 `NSPanel` 已预分配），展开瞬间零布局重算 ✓
         .frame(
-            width: chipW,
-            height: needsScroll ? naturalListHeight : geom.expandedListHeight,
+            minWidth: targetW,
+            maxWidth: targetW ?? .infinity,
+            minHeight: scrollActive ? naturalListHeight : geom.expandedListHeight,
+            maxHeight: scrollActive ? naturalListHeight : geom.expandedListHeight,
             alignment: .top
         )
 
         Group {
-            if needsScroll {
+            if scrollActive {
                 ScrollView(.vertical, showsIndicators: false) {
                     deck
                 }
                 .scrollDisabled(!expanded)
-                .frame(width: chipW, height: geom.expandedListHeight, alignment: .top)
+                .frame(
+                    minWidth: targetW,
+                    maxWidth: targetW ?? .infinity,
+                    minHeight: geom.expandedListHeight,
+                    maxHeight: geom.expandedListHeight,
+                    alignment: .top
+                )
             } else {
                 deck
             }
@@ -1461,7 +1516,13 @@ private struct DockSideChipStack: View {
         }
     }
 
-    private func stackedChip(window: WindowRecord, index: Int, smallIcon: NSImage?, chipWidth: CGFloat) -> some View {
+    private func stackedChip(
+        window: WindowRecord,
+        index: Int,
+        smallIcon: NSImage?,
+        chipWidth: CGFloat?,
+        enableSwiftUIHover: Bool
+    ) -> some View {
         let rank = stackRank(for: index)
         let clampedRank = min(rank, geom.peekLayers)
 
@@ -1498,7 +1559,7 @@ private struct DockSideChipStack: View {
         )
         let selSpring = MotionPolicy.animation(.spring(response: 0.28, dampingFraction: 1.0))
 
-        return DockRailChipView(
+        let baseChip = DockRailChipView(
             window: window,
             bundleID: bundleID,
             smallIcon: smallIcon ?? IconProvider.art(for: window.pid, bundleID: bundleID).smallImage,
@@ -1511,9 +1572,18 @@ private struct DockSideChipStack: View {
         )
         // 命中层必须挂在 `.scaleEffect` / `.offset` **之前**（2026-11-25 修）
         .contentShape(Rectangle())
-        .onHover { inside in
-            if expanded, inside {
-                onHoverChip(index)
+
+        return Group {
+            if enableSwiftUIHover {
+                baseChip
+                    .onHover { inside in
+                        if expanded, inside {
+                            onHoverChip(index)
+                        }
+                    }
+            } else {
+                // 非滚动场景由 60Hz `expandedSideChipHitIndex` 统一接管 hover，避免宽度形变期重建 `NSTrackingArea`
+                baseChip
             }
         }
         .onTapGesture {

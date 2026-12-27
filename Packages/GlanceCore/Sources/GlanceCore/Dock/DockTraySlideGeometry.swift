@@ -96,11 +96,13 @@ public enum DockTraySlideGeometry {
         )
     }
 
-    /// 侧边程序坞单窗/多窗共用的芯片宽度公式：`min(max(maxCardW, 136 * trayScale), 204 * trayScale)`。
-    public static func sideChipWidth(forMaxCardWidth maxCardW: CGFloat, trayScale: CGFloat) -> CGFloat {
+    /// 侧边程序坞单窗/多窗共用的芯片宽度公式：`min(max(cardW, 68 * trayScale), 264 * trayScale)`。
+    /// 按当前选中预览卡的实际宽度 1:1 自适应（对齐 ⌘Tab 与底部单窗，覆盖微信登录窗等竖窗至 21:9 宽窗），
+    /// 仅对极窄细条窗保底图标+标题+蓝点最小可读宽度。
+    public static func sideChipWidth(forCardWidth cardWidth: CGFloat, trayScale: CGFloat) -> CGFloat {
         let scale = trayScale.isFinite ? max(0, trayScale) : 1
-        let cardW = maxCardW.isFinite ? maxCardW : 0
-        return min(max(cardW, 136 * scale), 204 * scale)
+        let cardW = cardWidth.isFinite ? cardWidth : 0
+        return min(max(cardW, 68 * scale), 264 * scale)
     }
 
     private static func isValidNonEmptyRect(_ rect: CGRect) -> Bool {

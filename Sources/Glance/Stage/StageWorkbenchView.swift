@@ -12,6 +12,16 @@ struct StageWorkbenchView: View {
     @State private var iconEpoch: Int = 0
 
     var body: some View {
+        if controller.isOverlayBackingReclaimed {
+            Color.clear
+                .ignoresSafeArea()
+        } else {
+            workbenchBody
+        }
+    }
+
+    @ViewBuilder
+    private var workbenchBody: some View {
         let isCommitting = controller.isCommittingFlyIn
         let chromeOpacity = isCommitting ? 0.0 : 1.0
         let chromeFade = Animation.easeOut(duration: MotionPolicy.reduced ? 0.06 : 0.09)

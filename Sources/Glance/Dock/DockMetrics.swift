@@ -76,7 +76,39 @@ struct DockMetrics: Equatable, Sendable {
     var toggleDividerLength: CGFloat { icon * 0.56 }
 
     var toggleSectionAxisSpan: CGFloat {
-        toggleGap + toggleDividerThickness + toggleGap + toggleButtonSize
+        tailSectionAxisSpan(hasToggle: true, hasTrash: false)
+    }
+
+    /// 废纸篓无底纯符号槽位尺寸（方案 C）：
+    /// 竖排程序坞收成更轻盈的 0.82×0.72 槽位，底部横排保持 0.76×0.76 均衡方槽，
+    /// 去掉厚重方砖存在感的同时保留充足点击与拖拽命中区。
+    func trashTileSize(for position: DockPosition) -> CGSize {
+        if position.isVertical {
+            return CGSize(width: icon * 0.82, height: icon * 0.72)
+        }
+        return CGSize(width: icon * 0.76, height: icon * 0.76)
+    }
+
+    func trashAxisSpan(for position: DockPosition) -> CGFloat {
+        let size = trashTileSize(for: position)
+        return position.isVertical ? size.height : size.width
+    }
+
+    /// 尾段 2×2 入口与无底废纸篓之间的紧凑光学间距（无外框符号自带内留白，无需整倍 `iconGap`）
+    var tailItemGap: CGFloat { max(iconGap * 0.62, 6 * scale) }
+
+    func tailSectionAxisSpan(
+        hasToggle: Bool,
+        hasTrash: Bool,
+        position: DockPosition = .bottom
+    ) -> CGFloat {
+        guard hasToggle || hasTrash else { return 0 }
+        let dividerAndGaps = toggleGap + toggleDividerThickness + toggleGap
+        let trashSpan = trashAxisSpan(for: position)
+        if hasToggle && hasTrash {
+            return dividerAndGaps + toggleButtonSize + tailItemGap + trashSpan
+        }
+        return dividerAndGaps + (hasToggle ? toggleButtonSize : trashSpan)
     }
 
     var emptyStripBodySpan: CGFloat { 156 * scale }
@@ -135,11 +167,20 @@ struct DockMetrics: Equatable, Sendable {
     // MARK: - 条带几何
 
     /// 条带玻璃内容尺寸（`bottom` 为水平展开，`left`/`right` 为垂直展开）。
-    func stripContentSize(itemCount: Int, position: DockPosition, hasToggle: Bool) -> CGSize {
+    func stripContentSize(
+        itemCount: Int,
+        position: DockPosition,
+        hasToggle: Bool,
+        hasTrash: Bool = false
+    ) -> CGSize {
         let itemsSpan: CGFloat = itemCount > 0
             ? CGFloat(itemCount) * icon + CGFloat(max(itemCount - 1, 0)) * iconGap
             : emptyStripBodySpan
-        let tailSpan: CGFloat = hasToggle ? toggleSectionAxisSpan : 0
+        let tailSpan: CGFloat = tailSectionAxisSpan(
+            hasToggle: hasToggle,
+            hasTrash: hasTrash,
+            position: position
+        )
         let mainLength = rowPadX * 2 + itemsSpan + tailSpan
         let crossThickness = rowPadY * 2 + icon
         return position.isVertical
@@ -199,9 +240,9 @@ struct DockMetrics: Equatable, Sendable {
         let contentSize: CGSize
     }
 
-    /// 侧边程序坞单窗/多窗共用的芯片宽度（窄竖窗不缩成蚂蚁、宽窗封顶 204*trayScale，单/多窗视觉完全一致）。
-    func sideChipWidth(forMaxCardWidth maxCardW: CGFloat) -> CGFloat {
-        DockTraySlideGeometry.sideChipWidth(forMaxCardWidth: maxCardW, trayScale: trayScale)
+    /// 侧边程序坞单窗/多窗共用的芯片宽度（随当前选中预览卡宽度 1:1 自适应，极窄细条窗保底 68*trayScale）。
+    func sideChipWidth(forCardWidth cardWidth: CGFloat) -> CGFloat {
+        DockTraySlideGeometry.sideChipWidth(forCardWidth: cardWidth, trayScale: trayScale)
     }
 
     /// 底部 `.rail` 多窗托盘为「单窗 ↔ 多窗」形变预留的最小高度余量（容纳单窗底芯片高度，避免形变期竖向裁切）。
@@ -230,8 +271,8 @@ struct DockMetrics: Equatable, Sendable {
         let sizes = windows.map { thumbSize(real: $0.bounds.size, aspect: $0.aspect) }
         let maxCardW = sizes.map(\.width).max() ?? PanelMetrics.thumbMinW
         let slotH = sizes.map(\.height).max() ?? shotH
-        // 自适应芯片宽：与侧边单窗芯片同口径，单/多窗切换零宽跳与视觉割裂
-        let chipW = sideChipWidth(forMaxCardWidth: maxCardW)
+        // 包络列宽按同组最宽窗的自适应芯片宽预分配，保证组内切窗形变时永不裁切
+        let chipW = sideChipWidth(forCardWidth: maxCardW)
         let colW = max(maxCardW, chipW)
         // 与单窗 `DockThumbCard` 的 `chipGap` 保持严格一致，消除单/多窗卡片到芯片的间距位移
         let gap = chipGap
@@ -361,7 +402,7 @@ struct DockMetrics: Equatable, Sendable {
             : 1
         let cardBoxSizes = windows.map { w in
             let box = thumbSize(real: w.bounds.size, aspect: w.aspect, widen: widen)
-            let itemW = position.isVertical ? max(box.width, sideChipWidth(forMaxCardWidth: box.width)) : box.width
+            let itemW = position.isVertical ? max(box.width, sideChipWidth(forCardWidth: box.width)) : box.width
             return CGSize(width: itemW, height: box.height + chipGap + chipH)
         }
         if position.isVertical {
@@ -387,6 +428,7 @@ struct DockMetrics: Equatable, Sendable {
         position: DockPosition,
         itemCount: Int,
         hasToggle: Bool,
+        hasTrash: Bool = false,
         trayWindows: [WindowRecord] = [],
         layout: WindowLayout = WindowLayout.current,
         sideStackExpanded: Bool = false
@@ -398,13 +440,15 @@ struct DockMetrics: Equatable, Sendable {
             position: position,
             itemCount: itemCount,
             hasToggle: hasToggle,
+            hasTrash: hasTrash,
             preferredScale: targetStripScale
         )
         let stripMetrics = DockMetrics(scale: stripScale, trayScale: targetTrayScale)
         let stripSize = stripMetrics.stripContentSize(
             itemCount: itemCount,
             position: position,
-            hasToggle: hasToggle
+            hasToggle: hasToggle,
+            hasTrash: hasTrash
         )
         let trayAvail = stripMetrics.trayMaxAvailableSize(
             visibleSize: visibleSize,
@@ -427,13 +471,15 @@ struct DockMetrics: Equatable, Sendable {
         position: DockPosition,
         itemCount: Int,
         hasToggle: Bool,
+        hasTrash: Bool = false,
         preferredScale: CGFloat = DockMetrics.preferredStripScale
     ) -> CGFloat {
         let base = DockMetrics(scale: 1, trayScale: 1)
         let baseStrip = base.stripContentSize(
             itemCount: itemCount,
             position: position,
-            hasToggle: hasToggle
+            hasToggle: hasToggle,
+            hasTrash: hasTrash
         )
         let maxLen: CGFloat
         let maxThick: CGFloat

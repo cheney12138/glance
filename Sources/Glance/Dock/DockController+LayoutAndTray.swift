@@ -109,6 +109,12 @@ extension DockController {
         hoveredAppIndex = nil
         hoveredLaunchIndex = nil
         hoveredTailToggle = false
+        hoveredTrash = false
+        if activeAppDrop != nil { activeAppDrop = nil }
+        lastAppDropHapticTarget = nil
+        if isDragHoveringTailToggle { isDragHoveringTailToggle = false }
+        tailToggleSpringLoadWork?.cancel()
+        tailToggleSpringLoadWork = nil
         selectedWindowIndex = 0
         isSideChipStackExpanded = false
         hideTray()
@@ -163,11 +169,13 @@ extension DockController {
 
         let targetItemCount = toLaunch ? launchables.count : groups.count
         let hasToggle = !launchables.isEmpty || toLaunch
+        let hasTrash = showsTrashButton
         let targetMetrics = DockMetrics.fitted(
             visibleSize: screen.visibleFrame.size,
             position: position,
             itemCount: targetItemCount,
             hasToggle: hasToggle,
+            hasTrash: hasTrash,
             trayWindows: activeHoveredGroup?.windows ?? [],
             layout: WindowLayout.current,
             sideStackExpanded: isSideChipStackExpanded
@@ -175,7 +183,8 @@ extension DockController {
         let targetContentSize = targetMetrics.stripContentSize(
             itemCount: targetItemCount,
             position: position,
-            hasToggle: hasToggle
+            hasToggle: hasToggle,
+            hasTrash: hasTrash
         )
         let targetContentRect = DockLayoutGeometry.stripContentRect(
             contentSize: targetContentSize,
@@ -438,10 +447,31 @@ extension DockController {
         let hosting = ClickThroughHostingView(rootView: DockStripView(controller: self))
         hosting.pad = metrics.shadowPadStrip
         hosting.autoresizingMask = [.width, .height]
-        panel.contentView = hosting
+        let dropHost = DockDropHostView(contentView: hosting)
+        dropHost.autoresizingMask = [.width, .height]
+        dropHost.onDragUpdated = { [weak self] context in
+            guard let self else { return [] }
+            return MainActor.assumeIsolated {
+                self.handleStripFileDragUpdated(context)
+            }
+        }
+        dropHost.onDragExited = { [weak self] in
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                self.handleStripFileDragExited()
+            }
+        }
+        dropHost.onPerformDrop = { [weak self] context in
+            guard let self else { return false }
+            return MainActor.assumeIsolated {
+                self.handleStripFileDrop(context)
+            }
+        }
+        panel.contentView = dropHost
         panel.contentMinSize = .zero
         stripPanel = panel
         stripHostingView = hosting
+        stripDropHostView = dropHost
     }
 
     private func buildTrayPanelIfNeeded() {
@@ -458,18 +488,21 @@ extension DockController {
     }
 
     func layoutAndShowStrip(on screen: NSScreen) {
+        cancelStripIdleReclaim()
         buildStripPanelIfNeeded()
         // 常驻/老行为的窗口层级与 Space 归属在这里统一切换（两种运行态的唯一分叉点）✓
         applyPanelChrome()
         let effectiveLaunch = (segmentFlipMidWork != nil) ? segmentFlipTarget : showingLaunchSegment
         let itemCount = effectiveLaunch ? launchables.count : groups.count
         let hasToggle = !launchables.isEmpty || effectiveLaunch
+        let hasTrash = showsTrashButton
         let trayWindows = activeHoveredGroup?.windows ?? []
         let updatedMetrics = DockMetrics.fitted(
             visibleSize: screen.visibleFrame.size,
             position: position,
             itemCount: itemCount,
             hasToggle: hasToggle,
+            hasTrash: hasTrash,
             trayWindows: trayWindows,
             layout: WindowLayout.current,
             sideStackExpanded: isSideChipStackExpanded
@@ -478,7 +511,8 @@ extension DockController {
         let contentSize = updatedMetrics.stripContentSize(
             itemCount: itemCount,
             position: position,
-            hasToggle: hasToggle
+            hasToggle: hasToggle,
+            hasTrash: hasTrash
         )
 
         let contentRect = DockLayoutGeometry.stripContentRect(
@@ -614,6 +648,7 @@ extension DockController {
             stripContentSize: stripContentSize,
             isDockTrayCentered: Keys.isDockTrayCentered,
             showsTailToggleButton: showsTailToggleButton,
+            showsTrashButton: showsTrashButton,
             preferredStripScale: DockMetrics.preferredStripScale,
             preferredTrayScale: DockMetrics.preferredTrayScale,
             iconClearance: UserDefaults.standard.object(forKey: Keys.panelIconClearance) as? Double,
@@ -731,6 +766,7 @@ extension DockController {
             position: position,
             itemCount: itemCount,
             hasToggle: showsTailToggleButton,
+            hasTrash: showsTrashButton,
             trayWindows: group.windows,
             layout: layout,
             sideStackExpanded: isSideMultiRail ? true : sideStackExpanded
@@ -872,6 +908,7 @@ extension DockController {
             return
         }
 
+        cancelTrayIdleReclaim()
         let wasVisible = (trayPanel?.isVisible == true)
             && (currentTrayContentRect != nil)
             && !isExitingStrip
@@ -1088,6 +1125,9 @@ extension DockController {
         syncPanelMousePassthrough()
         // 托盘不在了 ⇒ 斜向移入的宽限态一并作废（`toggleLaunchSegment` 也经由此处清理）
         resetDiagonalGuard()
+        if let panel = trayPanel, panel.frame.size != Self.tinyBackingRect.size {
+            scheduleTrayIdleReclaim(after: 20)
+        }
     }
 
     // MARK: - 120Hz 登/退场动画（无边框 NSPanel 不走 NSAnimationContext.animator）
