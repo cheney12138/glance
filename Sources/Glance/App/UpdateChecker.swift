@@ -13,10 +13,11 @@ import Sparkle
 /// 自动检查默认开(`SUEnableAutomaticChecks`),周期 24h(Sparkle 默认);关掉它的入口留给设置页,
 /// 现在先只暴露"手动检查"这一项 —— 有开关才谈得上打扰,没开关就不必先教用户。
 enum UpdateChecker {
+    private static let updaterDelegate = UpdaterLifecycleDelegate()
     private static let userDriverDelegate = GentleUpdateReminderDelegate()
     private static let controller = SPUStandardUpdaterController(
         startingUpdater: true,
-        updaterDelegate: nil,
+        updaterDelegate: updaterDelegate,
         userDriverDelegate: userDriverDelegate
     )
 
@@ -43,6 +44,15 @@ enum UpdateChecker {
                 }
             }
         }
+    }
+}
+
+/// Sparkle 更新生命周期代理：
+/// 在自动更新完成校验并即将终止旧实例、拉起新版本前，标记为自重启无缝交接，
+/// 避免旧版退出还原 + 新版启动接管在半秒内连续两次 `killall Dock` 触发多屏壁纸丢失。
+private final class UpdaterLifecycleDelegate: NSObject, SPUUpdaterDelegate {
+    func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        NativeDockTakeover.markSelfRelaunching()
     }
 }
 

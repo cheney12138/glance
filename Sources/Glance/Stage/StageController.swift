@@ -15,23 +15,32 @@ enum StageDepthPhase: Equatable {
     case exiting
 }
 
+/// 带单调令牌与动画开关的景深跃迁描述，供 Core Animation 层精确区分「瞬时预置 / 动画播放 / 静默复位」。
+struct StageDepthTransition: Equatable {
+    let phase: StageDepthPhase
+    let animated: Bool
+    let token: UInt64
+}
+
 /// 独立景深动效观察器：仅由中间窗口/徽标叶子视图订阅，
 /// 翻转时绝不触发 `StageController.objectWillChange`，顶栏、底栏与背景幕零重绘零位移。
 @MainActor
 final class StageEntranceAnimator: ObservableObject {
-    @Published private(set) var phase: StageDepthPhase = .presented
+    @Published private(set) var transition = StageDepthTransition(phase: .presented, animated: false, token: 0)
 
-    var settled: Bool { phase == .presented }
+    var phase: StageDepthPhase { transition.phase }
+    var settled: Bool { transition.phase == .presented }
 
     func setPhase(_ next: StageDepthPhase, animated: Bool) {
-        guard phase != next else { return }
+        guard transition.phase != next else { return }
+        let nextToken = transition.token &+ 1
         if animated {
-            phase = next
+            transition = StageDepthTransition(phase: next, animated: true, token: nextToken)
         } else {
             var tx = Transaction()
             tx.disablesAnimations = true
             withTransaction(tx) {
-                phase = next
+                transition = StageDepthTransition(phase: next, animated: false, token: nextToken)
             }
         }
     }
@@ -65,7 +74,9 @@ final class StageExposeHiResStore: ObservableObject {
 final class StageController: ObservableObject {
     // MARK: - 公开状态（与 Stage UI 契约严格对齐）
 
-    @Published private(set) var isVisible: Bool = false {
+    /// 仅由 AppKit 协调层和按键门禁同步读取，视图层无任何订阅；去掉 `@Published` 避免
+    /// `commitOpen` 抬手瞬间触发 8 个工作台 SwiftUI 视图全树重算并打断 App 徽标景深弹簧。
+    private(set) var isVisible: Bool = false {
         didSet { syncInteractiveOverlayVisibleFlag() }
     }
     @Published private(set) var overlayMode: StageOverlayMode = .none {
@@ -79,6 +90,7 @@ final class StageController: ObservableObject {
         }
     }
     @Published private(set) var glassEpoch: Int = 0
+    @Published private(set) var sessionPresentationEpoch: UInt64 = 0
     /// 全屏工作台显存回收态：置 true 时 `StageWorkbenchView` 卸载为空画布，防止窗口缩成 1×1 时
     /// `GeometryReader` 把槽位历史坐标记在左上角 (0, 0) 导致下次唤起从左上角飞入。
     @Published var isOverlayBackingReclaimed: Bool = false
@@ -323,6 +335,10 @@ final class StageController: ObservableObject {
         screen: NSScreen
     )?
     private var hasEntranceAnimationSettledForSnapshots = false
+    private var scheduledEntranceMorphGeneration: UInt64 = 0
+    private var isFadeInCompletedForSession = false
+    private var isEntranceMorphCompletedForSession = false
+    private var entranceSettleWorkItem: DispatchWorkItem?
     private var sessionUsedExposeFallback = false
     /// 按屏幕缓存最近一次正常态可见窗口（45s 有效），供 App Exposé 退出动画缩窗期首帧兜底合并，消除 1→9 / 3→9 延迟跳变。
     private var cachedVisibleByDisplayKey: [String: (capturedAt: CFAbsoluteTime, items: [StageWindowItem])] = [:]
@@ -561,31 +577,24 @@ final class StageController: ObservableObject {
 
         let window = ensureOverlayWindow()
         let openGen = sessionGeneration
-        window.present(on: screen, initialAlpha: shouldAnimateOpen ? 0.02 : clamped, makeKey: isVisible)
+        let wasReclaimed = window.present(on: screen, initialAlpha: shouldAnimateOpen ? 0.02 : clamped, makeKey: isVisible)
         syncInteractiveOverlayVisibleFlag()
 
         if shouldAnimateOpen {
+            scheduleEntranceMorph(generation: openGen, on: window, waitFrames: wasReclaimed ? 2 : 1)
             window.animateFadeIn(duration: 0.22) { [weak self] in
-                guard let self, self.sessionGeneration == openGen, self.isVisible, !self.isDismissing else { return }
-                if !self.entranceAnimator.settled {
-                    self.entranceAnimator.setSettled(true, animated: true)
-                }
-                self.hasEntranceAnimationSettledForSnapshots = true
-                self.applyPendingEnrichedWindowsIfNeeded(on: screen)
-                self.scheduleMissingSnapshots(for: self.poolWindows)
+                self?.markFadeInCompleted(generation: openGen)
             }
         } else {
             if !entranceAnimator.settled {
                 entranceAnimator.setSettled(true, animated: false)
             }
-            hasEntranceAnimationSettledForSnapshots = true
-            applyPendingEnrichedWindowsIfNeeded(on: screen)
-            scheduleMissingSnapshots(for: poolWindows)
+            isEntranceMorphCompletedForSession = true
+            markFadeInCompleted(generation: openGen)
         }
         if isVisible {
             window.makeKeyWindowIfNeeded()
         }
-        scheduleEntranceMorph(generation: openGen)
     }
 
     func openAppExpose(initialProgress: CGFloat = 1.0) {
@@ -606,32 +615,25 @@ final class StageController: ObservableObject {
 
         let window = ensureOverlayWindow()
         let openGen = sessionGeneration
-        window.present(on: screen, initialAlpha: shouldAnimateOpen ? 0.02 : clamped, makeKey: isVisible)
+        let wasReclaimed = window.present(on: screen, initialAlpha: shouldAnimateOpen ? 0.02 : clamped, makeKey: isVisible)
         syncInteractiveOverlayVisibleFlag()
 
         if shouldAnimateOpen {
             scheduleExposeSnapshots(for: displayedExposeWindows)
+            scheduleEntranceMorph(generation: openGen, on: window, waitFrames: wasReclaimed ? 2 : 1)
             window.animateFadeIn(duration: 0.22) { [weak self] in
-                guard let self, self.sessionGeneration == openGen, self.isVisible, !self.isDismissing else { return }
-                if !self.entranceAnimator.settled {
-                    self.entranceAnimator.setSettled(true, animated: true)
-                }
-                self.hasEntranceAnimationSettledForSnapshots = true
-                self.applyPendingExposeEnrichmentIfNeeded(on: screen)
-                self.scheduleExposeSnapshots(for: self.displayedExposeWindows)
+                self?.markFadeInCompleted(generation: openGen)
             }
         } else {
             if !entranceAnimator.settled {
                 entranceAnimator.setSettled(true, animated: false)
             }
-            hasEntranceAnimationSettledForSnapshots = true
-            applyPendingExposeEnrichmentIfNeeded(on: screen)
-            scheduleExposeSnapshots(for: displayedExposeWindows)
+            isEntranceMorphCompletedForSession = true
+            markFadeInCompleted(generation: openGen)
         }
         if isVisible {
             window.makeKeyWindowIfNeeded()
         }
-        scheduleEntranceMorph(generation: openGen)
     }
 
     func dismiss(fastForCommit: Bool = false) {
@@ -763,9 +765,9 @@ final class StageController: ObservableObject {
                 // 跟手未提交阶段保持 `makeKey: false`，避免轻划取消时抢走用户正在输入窗口的焦点；
                 // 待松手 `.commitOpen` 时再调用 `makeKeyWindowIfNeeded()` 升级为 key window。
                 // 首帧透明度兜底 ≥ 0.02，避免 WindowServer 将 `0.0` 窗口判为不可见并跳过首帧布局。
-                window.present(on: screen, initialAlpha: max(0.02, progress), initialProgress: progress, makeKey: false)
+                let wasReclaimed = window.present(on: screen, initialAlpha: max(0.02, progress), initialProgress: progress, makeKey: false)
                 syncInteractiveOverlayVisibleFlag()
-                scheduleEntranceMorph(generation: swipeGen)
+                scheduleEntranceMorph(generation: swipeGen, on: window, waitFrames: wasReclaimed ? 2 : 1)
             } else {
                 if isCommittingFlyIn || flyInOverlayWindow?.isVisible == true {
                     flyInOverlayWindow?.cancel()
@@ -798,30 +800,24 @@ final class StageController: ObservableObject {
             let commitGen = sessionGeneration
             glog("[Stage] commitOpen (\(targetScreen.localizedName) · 窗数=\(poolWindows.count))")
             if let overlayWindow {
+                var wasReclaimed = false
                 if !overlayWindow.isVisible {
-                    overlayWindow.present(on: targetScreen, initialAlpha: max(0.02, overlayWindow.alphaValue), makeKey: true)
+                    wasReclaimed = overlayWindow.present(on: targetScreen, initialAlpha: max(0.02, overlayWindow.alphaValue), makeKey: true)
                 } else {
                     overlayWindow.makeKeyWindowIfNeeded()
                 }
-                if !entranceAnimator.settled {
-                    scheduleEntranceMorph(generation: commitGen)
+                if !entranceAnimator.settled && scheduledEntranceMorphGeneration != commitGen {
+                    scheduleEntranceMorph(generation: commitGen, on: overlayWindow, waitFrames: wasReclaimed ? 2 : 1)
                 }
                 overlayWindow.animateFadeIn(duration: 0.20) { [weak self] in
-                    guard let self, self.sessionGeneration == commitGen, self.isVisible, !self.isDismissing else { return }
-                    if !self.entranceAnimator.settled {
-                        self.entranceAnimator.setSettled(true, animated: true)
-                    }
-                    self.hasEntranceAnimationSettledForSnapshots = true
-                    self.applyPendingEnrichedWindowsIfNeeded(on: targetScreen)
-                    self.scheduleMissingSnapshots(for: self.poolWindows)
+                    self?.markFadeInCompleted(generation: commitGen)
                 }
             } else {
                 if !entranceAnimator.settled {
                     entranceAnimator.setSettled(true, animated: true)
                 }
-                hasEntranceAnimationSettledForSnapshots = true
-                applyPendingEnrichedWindowsIfNeeded(on: targetScreen)
-                scheduleMissingSnapshots(for: poolWindows)
+                isEntranceMorphCompletedForSession = true
+                markFadeInCompleted(generation: commitGen)
             }
             syncInteractiveOverlayVisibleFlag()
 
@@ -859,9 +855,9 @@ final class StageController: ObservableObject {
                 presentationProgress = progress
                 let window = ensureOverlayWindow()
                 let swipeGen = sessionGeneration
-                window.present(on: screen, initialAlpha: max(0.02, progress), initialProgress: progress, makeKey: false)
+                let wasReclaimed = window.present(on: screen, initialAlpha: max(0.02, progress), initialProgress: progress, makeKey: false)
                 syncInteractiveOverlayVisibleFlag()
-                scheduleEntranceMorph(generation: swipeGen)
+                scheduleEntranceMorph(generation: swipeGen, on: window, waitFrames: wasReclaimed ? 2 : 1)
             } else {
                 if isCommittingFlyIn || flyInOverlayWindow?.isVisible == true {
                     flyInOverlayWindow?.cancel()
@@ -894,31 +890,25 @@ final class StageController: ObservableObject {
             let commitGen = sessionGeneration
             glog("[Stage] commitOpenExpose (\(targetScreen.localizedName) · app=\(exposeAppName) · 窗数=\(displayedExposeWindows.count))")
             if let overlayWindow {
+                var wasReclaimed = false
                 if !overlayWindow.isVisible {
-                    overlayWindow.present(on: targetScreen, initialAlpha: max(0.02, overlayWindow.alphaValue), makeKey: true)
+                    wasReclaimed = overlayWindow.present(on: targetScreen, initialAlpha: max(0.02, overlayWindow.alphaValue), makeKey: true)
                 } else {
                     overlayWindow.makeKeyWindowIfNeeded()
                 }
-                if !entranceAnimator.settled {
-                    scheduleEntranceMorph(generation: commitGen)
+                if !entranceAnimator.settled && scheduledEntranceMorphGeneration != commitGen {
+                    scheduleEntranceMorph(generation: commitGen, on: overlayWindow, waitFrames: wasReclaimed ? 2 : 1)
                 }
                 scheduleExposeSnapshots(for: displayedExposeWindows)
                 overlayWindow.animateFadeIn(duration: 0.20) { [weak self] in
-                    guard let self, self.sessionGeneration == commitGen, self.isVisible, !self.isDismissing else { return }
-                    if !self.entranceAnimator.settled {
-                        self.entranceAnimator.setSettled(true, animated: true)
-                    }
-                    self.hasEntranceAnimationSettledForSnapshots = true
-                    self.applyPendingExposeEnrichmentIfNeeded(on: targetScreen)
-                    self.scheduleExposeSnapshots(for: self.displayedExposeWindows)
+                    self?.markFadeInCompleted(generation: commitGen)
                 }
             } else {
                 if !entranceAnimator.settled {
                     entranceAnimator.setSettled(true, animated: false)
                 }
-                hasEntranceAnimationSettledForSnapshots = true
-                applyPendingExposeEnrichmentIfNeeded(on: targetScreen)
-                scheduleExposeSnapshots(for: displayedExposeWindows)
+                isEntranceMorphCompletedForSession = true
+                markFadeInCompleted(generation: commitGen)
             }
             syncInteractiveOverlayVisibleFlag()
 
@@ -1797,7 +1787,9 @@ final class StageController: ObservableObject {
         case 51, 117: // Delete / Forward Delete
             if let selectedSlotID {
                 if hasShift {
-                    deleteSlot(selectedSlotID)
+                    withAnimation(StageMetrics.slideAnimation) {
+                        deleteSlot(selectedSlotID)
+                    }
                 } else {
                     clearSlot(selectedSlotID)
                 }
@@ -1814,39 +1806,53 @@ final class StageController: ObservableObject {
 
         case 9: // V
             if hasShift {
-                wrapRoot(edge: .right)
+                withAnimation(StageMetrics.slideAnimation) {
+                    wrapRoot(edge: .right)
+                }
                 return true
             }
             if let selectedSlotID {
-                splitSlot(selectedSlotID, axis: .vertical)
+                withAnimation(StageMetrics.slideAnimation) {
+                    splitSlot(selectedSlotID, axis: .vertical)
+                }
                 return true
             }
             return false
 
         case 4: // H
             if hasShift {
-                wrapRoot(edge: .bottom)
+                withAnimation(StageMetrics.slideAnimation) {
+                    wrapRoot(edge: .bottom)
+                }
                 return true
             }
             if let selectedSlotID {
-                splitSlot(selectedSlotID, axis: .horizontal)
+                withAnimation(StageMetrics.slideAnimation) {
+                    splitSlot(selectedSlotID, axis: .horizontal)
+                }
                 return true
             }
             return false
 
         case 7: // X
             if canMergeSelected {
-                mergeSelectedSlots()
+                withAnimation(StageMetrics.slideAnimation) {
+                    mergeSelectedSlots()
+                }
                 return true
             }
             return false
 
         case 33: // [
-            nudgeSelectedDivider(delta: -0.05)
+            withAnimation(StageMetrics.slideAnimation) {
+                nudgeSelectedDivider(delta: -0.05)
+            }
             return true
 
         case 30: // ]
-            nudgeSelectedDivider(delta: 0.05)
+            withAnimation(StageMetrics.slideAnimation) {
+                nudgeSelectedDivider(delta: 0.05)
+            }
             return true
 
         default:
@@ -1884,41 +1890,14 @@ final class StageController: ObservableObject {
 
         onWillOpen?()
         let tWill = CFAbsoluteTimeGetCurrent()
-        if overlayMode != .workbench {
-            overlayMode = .workbench
-        }
-        clearExposeState()
-        contextScreen = screen
         let screenName = screen.localizedName
-        if contextScreenName != screenName {
-            contextScreenName = screenName
-        }
         let multiScreens = NSScreen.screens.count > 1
-        if hasMultipleScreens != multiScreens {
-            hasMultipleScreens = multiScreens
-        }
-
         let frame = resolvedUsableFrame(for: screen)
-        if usableFrame != frame {
-            usableFrame = frame
-        }
         let aspect = screen.frame.width / max(screen.frame.height, 1)
-        if abs(screenAspectRatio - aspect) > 0.0001 {
-            screenAspectRatio = aspect
-        }
-
         let key = StageLayoutStore.profileKey(for: screen)
-        contextProfileKey = key
         let nextBuiltIn = StageBuiltInPresets.presets(forAspectRatio: Double(aspect))
-        if builtInTemplates != nextBuiltIn {
-            builtInTemplates = nextBuiltIn
-        }
         let nextCustom = store.customTemplates(for: key)
-        if customTemplates != nextCustom {
-            customTemplates = nextCustom
-        }
-
-        let all = builtInTemplates + customTemplates
+        let all = nextBuiltIn + nextCustom
         let chosen: StageLayoutTemplate
         if let lastID = store.lastSelectedID(for: key),
            let matched = all.first(where: { $0.id == lastID }) {
@@ -1926,22 +1905,8 @@ final class StageController: ObservableObject {
         } else {
             chosen = StageBuiltInPresets.defaultPreset(forAspectRatio: Double(aspect))
         }
-
         let latestUndoShortcut = TriggerConfig.loadStageUndoClear().display
-        if latestUndoShortcut != undoClearShortcutDisplay {
-            undoClearShortcutDisplay = latestUndoShortcut
-        }
-
-        if activeTemplateID != chosen.id {
-            activeTemplateID = chosen.id
-        }
         let nextGap = chosen.gapOverride ?? StagePolicy.gapPreset()
-        if gapPreset != nextGap {
-            gapPreset = nextGap
-        }
-        if tree != chosen.tree {
-            tree = chosen.tree
-        }
         let hasAnyCache = cachedVisibleByDisplayKey[key.id] != nil || cachedMinimizedByDisplayKey[key.id] != nil
         let alivePIDs: Set<pid_t>? = hasAnyCache ? fastSnapshot.alivePIDs : nil
         let (mergedVisible, usedExposeFallback) = mergeExposeFallbackVisibleWindows(
@@ -1950,21 +1915,63 @@ final class StageController: ObservableObject {
             forDisplayKey: key.id,
             alivePIDs: alivePIDs
         )
-        sessionUsedExposeFallback = usedExposeFallback
         let optimisticMinimized = optimisticMinimizedWindows(
             forDisplayKey: key.id,
             excludingVisible: mergedVisible,
             alivePIDs: alivePIDs
         )
         let nextPool = mergedVisible + optimisticMinimized
-        if poolWindows != nextPool {
-            poolWindows = nextPool
+
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            sessionPresentationEpoch &+= 1
+            if overlayMode != .workbench {
+                overlayMode = .workbench
+            }
+            clearExposeState()
+            contextScreen = screen
+            if contextScreenName != screenName {
+                contextScreenName = screenName
+            }
+            if hasMultipleScreens != multiScreens {
+                hasMultipleScreens = multiScreens
+            }
+            if usableFrame != frame {
+                usableFrame = frame
+            }
+            if abs(screenAspectRatio - aspect) > 0.0001 {
+                screenAspectRatio = aspect
+            }
+            contextProfileKey = key
+            if builtInTemplates != nextBuiltIn {
+                builtInTemplates = nextBuiltIn
+            }
+            if customTemplates != nextCustom {
+                customTemplates = nextCustom
+            }
+            if latestUndoShortcut != undoClearShortcutDisplay {
+                undoClearShortcutDisplay = latestUndoShortcut
+            }
+            if activeTemplateID != chosen.id {
+                activeTemplateID = chosen.id
+            }
+            if gapPreset != nextGap {
+                gapPreset = nextGap
+            }
+            if tree != chosen.tree {
+                tree = chosen.tree
+            }
+            sessionUsedExposeFallback = usedExposeFallback
+            if poolWindows != nextPool {
+                poolWindows = nextPool
+            }
+            recomputeGeometry()
+            autoAssignVisibleWindows()
+            clampSelection()
+            resetTransientInteractionState()
+            prepareEntranceMorphStartState()
         }
-        recomputeGeometry()
-        autoAssignVisibleWindows()
-        clampSelection()
-        resetTransientInteractionState()
-        prepareEntranceMorphStartState()
 
         // 已有缓存缩略图 0ms 直接展示；缺失冷窗截屏延后到开场动画落地后补拍，避免抢占首帧 GPU/主线程。
         baselineOverlayWIDs = fastSnapshot.highLayerWIDs
@@ -1988,21 +1995,78 @@ final class StageController: ObservableObject {
     }
 
     private func prepareEntranceMorphStartState() {
+        scheduledEntranceMorphGeneration = 0
+        isFadeInCompletedForSession = false
+        isEntranceMorphCompletedForSession = MotionPolicy.reduced
+        entranceSettleWorkItem?.cancel()
+        entranceSettleWorkItem = nil
         entranceAnimator.setSettled(MotionPolicy.reduced, animated: false)
     }
 
-    private func scheduleEntranceMorph(generation gen: UInt64) {
+    private func scheduleEntranceMorph(
+        generation gen: UInt64,
+        on window: StageOverlayWindow,
+        waitFrames: Int = 1
+    ) {
         guard !MotionPolicy.reduced else {
             entranceAnimator.setSettled(true, animated: false)
+            isEntranceMorphCompletedForSession = true
+            tryFlushPostEntranceWorkIfReady(generation: gen)
             return
         }
-        // StageOverlayWindow.present 已在显示前同步提交 .preEnter 布局，下个 RunLoop tick 立即启动景深弹簧，消除盲等延迟。
-        DispatchQueue.main.async { [weak self] in
+        guard scheduledEntranceMorphGeneration != gen else { return }
+        scheduledEntranceMorphGeneration = gen
+
+        window.scheduleAfterVSyncFrames(waitFrames) { [weak self] in
             guard let self,
                   self.sessionGeneration == gen,
                   !self.isDismissing,
                   self.contextScreen != nil else { return }
             self.entranceAnimator.setSettled(true, animated: true)
+
+            self.entranceSettleWorkItem?.cancel()
+            let settleWork = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.sessionGeneration == gen, !self.isDismissing else { return }
+                    self.entranceSettleWorkItem = nil
+                    self.isEntranceMorphCompletedForSession = true
+                    self.tryFlushPostEntranceWorkIfReady(generation: gen)
+                }
+            }
+            self.entranceSettleWorkItem = settleWork
+            // 保护 0.34s 景深弹簧 + 最多 60ms 错峰完全落定，避免中途回填 poolWindows / 补拍快照打断动画
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: settleWork)
+        }
+    }
+
+    private func markFadeInCompleted(generation gen: UInt64) {
+        guard sessionGeneration == gen, !isDismissing else { return }
+        isFadeInCompletedForSession = true
+        if !entranceAnimator.settled && scheduledEntranceMorphGeneration != gen {
+            entranceAnimator.setSettled(true, animated: !MotionPolicy.reduced)
+            isEntranceMorphCompletedForSession = true
+        }
+        tryFlushPostEntranceWorkIfReady(generation: gen)
+    }
+
+    private func tryFlushPostEntranceWorkIfReady(generation gen: UInt64) {
+        guard sessionGeneration == gen,
+              isVisible,
+              !isDismissing,
+              isFadeInCompletedForSession,
+              isEntranceMorphCompletedForSession,
+              !hasEntranceAnimationSettledForSnapshots,
+              let screen = contextScreen else { return }
+        hasEntranceAnimationSettledForSnapshots = true
+        switch overlayMode {
+        case .workbench:
+            applyPendingEnrichedWindowsIfNeeded(on: screen)
+            scheduleMissingSnapshots(for: poolWindows)
+        case .appExpose:
+            applyPendingExposeEnrichmentIfNeeded(on: screen)
+            scheduleExposeSnapshots(for: displayedExposeWindows)
+        case .none:
+            break
         }
     }
 
@@ -2081,6 +2145,11 @@ final class StageController: ObservableObject {
         sessionEnrichmentTask = nil
         exposeFollowupTask?.cancel()
         exposeFollowupTask = nil
+        entranceSettleWorkItem?.cancel()
+        entranceSettleWorkItem = nil
+        scheduledEntranceMorphGeneration = 0
+        isFadeInCompletedForSession = false
+        isEntranceMorphCompletedForSession = false
         cancelExposeHiResTasks()
         exposeHiResStore.clear()
         pendingEnrichedWindows = nil
@@ -2488,27 +2557,10 @@ final class StageController: ObservableObject {
         sessionUsedExposeFallback = false
 
         onWillOpen?()
-        if overlayMode != .appExpose {
-            overlayMode = .appExpose
-        }
-        contextScreen = screen
-        if contextScreenName != screenName {
-            contextScreenName = screenName
-        }
         let multiScreens = NSScreen.screens.count > 1
-        if hasMultipleScreens != multiScreens {
-            hasMultipleScreens = multiScreens
-        }
         let frame = resolvedUsableFrame(for: screen)
-        if usableFrame != frame {
-            usableFrame = frame
-        }
         let aspect = screen.frame.width / max(screen.frame.height, 1)
-        if abs(screenAspectRatio - aspect) > 0.0001 {
-            screenAspectRatio = aspect
-        }
         let key = StageLayoutStore.profileKey(for: screen)
-        contextProfileKey = key
 
         let hasAnyCache = cachedVisibleByDisplayKey[key.id] != nil || cachedMinimizedByDisplayKey[key.id] != nil
         let alivePIDs: Set<pid_t>? = hasAnyCache ? fastSnapshot.alivePIDs : nil
@@ -2518,7 +2570,6 @@ final class StageController: ObservableObject {
             forDisplayKey: key.id,
             alivePIDs: alivePIDs
         )
-        sessionUsedExposeFallback = usedExposeFallback
         let optimisticMinimized = optimisticMinimizedWindows(
             forDisplayKey: key.id,
             excludingVisible: mergedVisible,
@@ -2553,25 +2604,51 @@ final class StageController: ObservableObject {
             targetWindows = []
         }
 
-        exposeAppPID = targetPID
+        let nextExposeAppName: String
+        let nextExposeAppBundleID: String?
         if let first = targetWindows.first {
-            exposeAppName = first.appName
-            exposeAppBundleID = first.bundleID
+            nextExposeAppName = first.appName
+            nextExposeAppBundleID = first.bundleID
         } else if let targetPID, let app = NSRunningApplication(processIdentifier: targetPID) {
-            exposeAppName = app.localizedName ?? "当前应用"
-            exposeAppBundleID = app.bundleIdentifier
+            nextExposeAppName = app.localizedName ?? "当前应用"
+            nextExposeAppBundleID = app.bundleIdentifier
         } else {
-            exposeAppName = "当前应用"
-            exposeAppBundleID = nil
+            nextExposeAppName = "当前应用"
+            nextExposeAppBundleID = nil
         }
 
-        exposeWindows = targetWindows
-        exposeOtherScreenWindows = []
-        exposeIncludeAllScreens = false
-        exposeSelectedWID = targetWindows.first?.wid
-
-        resetTransientInteractionState()
-        prepareEntranceMorphStartState()
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            sessionPresentationEpoch &+= 1
+            if overlayMode != .appExpose {
+                overlayMode = .appExpose
+            }
+            contextScreen = screen
+            if contextScreenName != screenName {
+                contextScreenName = screenName
+            }
+            if hasMultipleScreens != multiScreens {
+                hasMultipleScreens = multiScreens
+            }
+            if usableFrame != frame {
+                usableFrame = frame
+            }
+            if abs(screenAspectRatio - aspect) > 0.0001 {
+                screenAspectRatio = aspect
+            }
+            contextProfileKey = key
+            sessionUsedExposeFallback = usedExposeFallback
+            exposeAppPID = targetPID
+            exposeAppName = nextExposeAppName
+            exposeAppBundleID = nextExposeAppBundleID
+            exposeWindows = targetWindows
+            exposeOtherScreenWindows = []
+            exposeIncludeAllScreens = false
+            exposeSelectedWID = targetWindows.first?.wid
+            resetTransientInteractionState()
+            prepareEntranceMorphStartState()
+        }
         baselineOverlayWIDs = fastSnapshot.highLayerWIDs
         syncInteractiveOverlayVisibleFlag()
         startBackgroundExposeEnrichment(for: targetPID, on: screen, generation: gen)
@@ -3195,6 +3272,8 @@ final class StageController: ObservableObject {
         clearExposeState()
         overlayMode = .workbench
         hasEntranceAnimationSettledForSnapshots = true
+        isFadeInCompletedForSession = true
+        isEntranceMorphCompletedForSession = true
         entranceAnimator.setSettled(true, animated: !MotionPolicy.reduced)
         startBackgroundSessionEnrichment(for: screen, generation: gen)
     }

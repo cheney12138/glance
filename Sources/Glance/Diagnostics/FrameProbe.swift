@@ -365,6 +365,7 @@ final class MainThreadWatchdog {
         ticking = true
         // ① 主线程心跳:1s 一次(主线程一卡,这个定时器就停 ⇒ 心跳停 = 信号 ✓)
         let t = Timer(timeInterval: 1, repeats: true) { _ in heartbeat &+= 1 }
+        t.tolerance = 0.25
         RunLoop.main.add(t, forMode: .common)
         glog("[诊断] 主线程看门狗:开(每秒一次心跳、不落盘;连续 \(Int(stallSeconds))s 没心跳才写一行 ✓)")
         // ② 看门狗线程:自己跑,主线程卡死也与它无关 ✓

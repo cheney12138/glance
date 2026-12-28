@@ -660,6 +660,9 @@ struct StageLiquidSlidingPill: View {
     var fillOpacity: Double = 0.15
     var borderOpacity: Double = 0.44
     var showShadow: Bool = true
+    /// 新会话呈现令牌：每次变化时在短窗口内瞬定就位，覆盖跨屏/回收恢复后 `PreferenceKey` 延迟 1 帧落地的坐标变化，
+    /// 避免开场横向飞入，同时绝不吞掉用户随后主动点击时的液态弹性动画。
+    var snapToken: UInt64 = 0
 
     @State private var renderedRect: CGRect = .zero
     @State private var isVisible: Bool = false
@@ -667,6 +670,8 @@ struct StageLiquidSlidingPill: View {
     @State private var stretchY: CGFloat = 1.0
     @State private var sheenBoost: Double = 0.0
     @State private var morphGeneration: UInt64 = 0
+    @State private var lastSnappedToken: UInt64 = 0
+    @State private var snapDeadline: CFAbsoluteTime = 0
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -716,7 +721,19 @@ struct StageLiquidSlidingPill: View {
         }
         .allowsHitTesting(false)
         .onAppear {
+            lastSnappedToken = snapToken
+            snapDeadline = 0
             syncInitial(targetRect)
+        }
+        .onChange(of: snapToken) { _, newToken in
+            guard newToken != lastSnappedToken else { return }
+            lastSnappedToken = newToken
+            // 保留短窗口（~120ms）覆盖 PreferenceKey 跨屏/回收恢复延迟 1 帧落地的坐标更新；
+            // 不提前清空 deadline，以免先对旧帧坐标瞬定导致下一帧新坐标又触发横向滑行。
+            snapDeadline = CFAbsoluteTimeGetCurrent() + 0.12
+            if let rect = targetRect, rect.width > 0.5, rect.height > 0.5 {
+                snapImmediately(to: rect)
+            }
         }
         .onChange(of: targetRect) { _, newRect in
             applyTarget(newRect)
@@ -732,7 +749,29 @@ struct StageLiquidSlidingPill: View {
         isVisible = true
     }
 
+    private func snapImmediately(to rect: CGRect?) {
+        morphGeneration &+= 1
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            stretchX = 1.0
+            stretchY = 1.0
+            sheenBoost = 0.0
+            if let rect, rect.width > 0.5, rect.height > 0.5 {
+                renderedRect = rect
+                isVisible = true
+            } else {
+                isVisible = false
+            }
+        }
+    }
+
     private func applyTarget(_ newRect: CGRect?) {
+        if CFAbsoluteTimeGetCurrent() < snapDeadline {
+            snapImmediately(to: newRect)
+            return
+        }
+
         guard let newRect, newRect.width > 0.5, newRect.height > 0.5 else {
             morphGeneration &+= 1
             withAnimation(StageMetrics.quickFade) {

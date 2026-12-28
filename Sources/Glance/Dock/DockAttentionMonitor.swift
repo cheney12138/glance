@@ -18,7 +18,7 @@ private func _AXUIElementGetWindow(
 ///   切回目标应用即刻清零，空闲时衰减定时器自动卸载（0Hz）。
 @MainActor
 final class DockAttentionMonitor {
-    private static let pollInterval: TimeInterval = 1.0
+    private static let pollInterval: TimeInterval = 2.0
     private static let decayTickInterval: TimeInterval = 0.35
     private nonisolated static let appAXTimeout: Float = 0.12
     /// 刚从某应用切走后的宽限期（秒），防切走瞬间还没关/开完的窗口误判成后台弹窗。
@@ -32,6 +32,7 @@ final class DockAttentionMonitor {
     private let pollQueue = DispatchQueue(label: "glance.dock.attention", qos: .utility)
     private var tracker = DockAttentionTracker()
     private var running = false
+    private var pausedForSleep = false
     private var pollInFlight = false
     private var launchWindowCheckInFlight = false
     private var pollTimer: Timer?
@@ -52,6 +53,8 @@ final class DockAttentionMonitor {
     private nonisolated(unsafe) var knownWindowIDsByBundleID: [String: Set<CGWindowID>] = [:]
     /// 触发后台弹窗提醒的具体窗口 ID（仅在 `pollQueue` 上读写）：弹窗全部关闭后自动收口提醒。
     private nonisolated(unsafe) var attentionTriggerWindowIDsByBundleID: [String: Set<CGWindowID>] = [:]
+    /// 上一轮在屏候选窗指纹（仅在 `pollQueue` 上读写）：窗口集合完全没变时直接短路，避免每秒全量枚举 `runningApplications` 与跨 Space IPC。
+    private nonisolated(unsafe) var lastRawWindowSignature: Set<UInt64>?
     private nonisolated(unsafe) var windowBaselinePrimed = false
 
     var states: [String: DockAppAttention] { tracker.states }
@@ -78,6 +81,7 @@ final class DockAttentionMonitor {
     func start() {
         guard !running else { return }
         running = true
+        pausedForSleep = false
         needsWindowBaselineResync = true
         if let frontBid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
             lastActiveAtByBundleID[frontBid] = CFAbsoluteTimeGetCurrent()
@@ -90,6 +94,7 @@ final class DockAttentionMonitor {
     func stop() {
         guard running else { return }
         running = false
+        pausedForSleep = false
         launchWindowCheckInFlight = false
         pollTimer?.invalidate()
         pollTimer = nil
@@ -110,6 +115,7 @@ final class DockAttentionMonitor {
         pollQueue.async { [weak self] in
             self?.knownWindowIDsByBundleID.removeAll()
             self?.attentionTriggerWindowIDsByBundleID.removeAll()
+            self?.lastRawWindowSignature = nil
             self?.windowBaselinePrimed = false
         }
         let hadState = !tracker.states.isEmpty
@@ -214,8 +220,13 @@ final class DockAttentionMonitor {
                 guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                       let bid = app.bundleIdentifier else { return }
                 Task { @MainActor [weak self] in
-                    self?.lastActiveAtByBundleID.removeValue(forKey: bid)
-                    self?.dismiss(bundleID: bid)
+                    guard let self else { return }
+                    self.lastActiveAtByBundleID.removeValue(forKey: bid)
+                    self.pollQueue.async { [weak self] in
+                        self?.knownWindowIDsByBundleID.removeValue(forKey: bid)
+                        self?.lastRawWindowSignature = nil
+                    }
+                    self.dismiss(bundleID: bid)
                 }
             }
         )
@@ -228,11 +239,21 @@ final class DockAttentionMonitor {
             }
         )
 
+        for sleepName in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
+            workspaceObservers.append(
+                nc.addObserver(forName: sleepName, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.pauseForSleep()
+                    }
+                }
+            )
+        }
+
         for wakeName in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
             workspaceObservers.append(
                 nc.addObserver(forName: wakeName, object: nil, queue: .main) { [weak self] _ in
                     Task { @MainActor [weak self] in
-                        self?.scheduleBaselineResync()
+                        self?.resumeFromSleep()
                     }
                 }
             )
@@ -254,6 +275,23 @@ final class DockAttentionMonitor {
     private func scheduleBaselineResync() {
         lastSpaceChangeAt = CFAbsoluteTimeGetCurrent()
         needsWindowBaselineResync = true
+    }
+
+    private func pauseForSleep() {
+        guard running, !pausedForSleep else { return }
+        pausedForSleep = true
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    private func resumeFromSleep() {
+        guard running else { return }
+        let wasPaused = pausedForSleep
+        pausedForSleep = false
+        scheduleBaselineResync()
+        if wasPaused || pollTimer == nil {
+            startPolling()
+        }
     }
 
     private func handleWillLaunch(bundleID: String, launchedPID: pid_t) {
@@ -476,22 +514,27 @@ final class DockAttentionMonitor {
 
     private func startPolling() {
         pollTimer?.invalidate()
+        guard running, !pausedForSleep else {
+            pollTimer = nil
+            return
+        }
         let timer = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.pollSignalsNow()
             }
         }
-        timer.tolerance = 0.25
+        timer.tolerance = 0.5
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }
 
     private func pollSignalsNow() {
-        guard running, !pollInFlight, AXIsProcessTrusted() else { return }
+        guard running, !pausedForSleep, !pollInFlight, AXIsProcessTrusted() else { return }
         pollInFlight = true
         let now = CFAbsoluteTimeGetCurrent()
         let activeBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let ownBundleID = Bundle.main.bundleIdentifier
+        let ownPID = ProcessInfo.processInfo.processIdentifier
         let recentActiveSnapshot = lastActiveAtByBundleID
         let launchingBundleIDs = Set(tracker.states.values.filter { $0.kind == .launching }.map(\.bundleID))
         let shouldResyncBaseline = needsWindowBaselineResync || (now - lastSpaceChangeAt < Self.spaceResyncGraceSeconds)
@@ -504,6 +547,7 @@ final class DockAttentionMonitor {
             let result = self.detectBackgroundAttentionPopups(
                 activeBundleID: activeBundleID,
                 ownBundleID: ownBundleID,
+                ownPID: ownPID,
                 recentActiveAt: recentActiveSnapshot,
                 launchingBundleIDs: launchingBundleIDs,
                 resyncBaselineOnly: shouldResyncBaseline,
@@ -513,6 +557,12 @@ final class DockAttentionMonitor {
             DispatchQueue.main.async {
                 self.pollInFlight = false
                 guard self.running else { return }
+                if result.alerted.isEmpty,
+                   result.dismissed.isEmpty,
+                   result.launchingVisibleBundleIDs.isEmpty,
+                   self.tracker.states.isEmpty {
+                    return
+                }
                 let oldStates = self.tracker.states
                 let eventNow = CFAbsoluteTimeGetCurrent()
                 var newlyPulsed: [String] = []
@@ -580,6 +630,7 @@ final class DockAttentionMonitor {
     private nonisolated func detectBackgroundAttentionPopups(
         activeBundleID: String?,
         ownBundleID: String?,
+        ownPID: pid_t,
         recentActiveAt: [String: CFAbsoluteTime],
         launchingBundleIDs: Set<String>,
         resyncBaselineOnly: Bool,
@@ -591,6 +642,47 @@ final class DockAttentionMonitor {
         ) as? [[String: Any]] else {
             return ([], [], [])
         }
+
+        struct RawWindowInfo {
+            let pid: pid_t
+            let wid: CGWindowID
+            let layer: Int
+            let bounds: CGRect
+        }
+        var rawWindows: [RawWindowInfo] = []
+        rawWindows.reserveCapacity(allInfos.count)
+        var rawSignature = Set<UInt64>()
+        rawSignature.reserveCapacity(allInfos.count)
+
+        for info in allInfos {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  pid != ownPID,
+                  let wid = info[kCGWindowNumber as String] as? CGWindowID,
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  (layer == 0 || layer == 8),
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= 120, bounds.height >= 60 else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            if alpha <= 0.05 { continue }
+
+            let meetsAttentionSize: UInt64 = (bounds.width >= 150 && bounds.height >= 70) ? 1 : 0
+            let key = (UInt64(UInt32(bitPattern: pid)) << 33) | (UInt64(wid) << 1) | meetsAttentionSize
+            rawSignature.insert(key)
+            rawWindows.append(RawWindowInfo(pid: pid, wid: wid, layer: layer, bounds: bounds))
+        }
+
+        // ★ 快路径（常态 99% 命中）：在屏候选窗集合零变化、且无待收敛启动/提醒窗时，
+        //   直接短路，跳过 `NSWorkspace.shared.runningApplications`（数百进程 LaunchServices IPC）
+        //   与 `WindowFocuser.anyWindowHasLiveSpace` 跨 Space 查询，把空载 CPU 压到近 0% ✓
+        if windowBaselinePrimed,
+           !resyncBaselineOnly,
+           launchingBundleIDs.isEmpty,
+           attentionTriggerWindowIDsByBundleID.isEmpty,
+           lastRawWindowSignature == rawSignature {
+            return ([], [], [])
+        }
+        lastRawWindowSignature = rawSignature
 
         let runningApps = NSWorkspace.shared.runningApplications
         var appByPID: [pid_t: NSRunningApplication] = [:]
@@ -613,25 +705,17 @@ final class DockAttentionMonitor {
         var currentByBundle: [String: (pid: pid_t, app: NSRunningApplication, windows: [WindowEntry])] = [:]
         var launchingVisibleBundleIDs = Set<String>()
 
-        for info in allInfos {
-            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-                  let app = appByPID[pid],
-                  let bid = app.bundleIdentifier,
-                  let wid = info[kCGWindowNumber as String] as? CGWindowID,
-                  let layer = info[kCGWindowLayer as String] as? Int,
-                  (layer == 0 || layer == 8),
-                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else { continue }
-            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-            if alpha <= 0.05 { continue }
+        for win in rawWindows {
+            guard let app = appByPID[win.pid],
+                  let bid = app.bundleIdentifier else { continue }
 
-            if layer == 0, launchingBundleIDs.contains(bid), bounds.width >= 120, bounds.height >= 60 {
+            if win.layer == 0, launchingBundleIDs.contains(bid) {
                 launchingVisibleBundleIDs.insert(bid)
             }
 
-            guard bounds.width >= 150, bounds.height >= 70 else { continue }
-            var entry = currentByBundle[bid] ?? (pid: pid, app: app, windows: [])
-            entry.windows.append(WindowEntry(wid: wid, layer: layer, bounds: bounds))
+            guard win.bounds.width >= 150, win.bounds.height >= 70 else { continue }
+            var entry = currentByBundle[bid] ?? (pid: win.pid, app: app, windows: [])
+            entry.windows.append(WindowEntry(wid: win.wid, layer: win.layer, bounds: win.bounds))
             currentByBundle[bid] = entry
         }
 

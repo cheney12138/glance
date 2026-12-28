@@ -31,10 +31,15 @@ final class StageOverlayWindow: NSPanel {
     private let rootContainer: NSView
     private let hostingView: NSHostingView<StageWorkbenchView>
     private static let tinyBackingRect = NSRect(x: -10000, y: -10000, width: 1, height: 1)
+    /// 长时闲置才主动回收全屏显存（休眠/熄屏/内存压力仍立即回收），避免日常高频上滑每 30 秒反复冷建视图树与金属玻璃管线。
+    private static let idleBackingReclaimDelay: TimeInterval = 600.0
     private var idleBackingReclaimWork: DispatchWorkItem?
     private var animationGeneration: UInt64 = 0
     private var displayLink: CADisplayLink?
     private var activeDisplayLinkAnimation: DisplayLinkAnimation?
+    private var morphDisplayLink: CADisplayLink?
+    private var morphRemainingFrames: Int = 0
+    private var morphCallback: (() -> Void)?
     /// 启动静默跨帧预热进行中标记：防止 `syncInteractiveOverlayVisibleFlag` 将预热误判为真实可见。
     private(set) var isPrewarming: Bool = false
 
@@ -82,11 +87,12 @@ final class StageOverlayWindow: NSPanel {
 
     override func orderOut(_ sender: Any?) {
         stopDisplayLink()
+        stopMorphDisplayLink()
         let wasPrewarming = isPrewarming
         isPrewarming = false
         super.orderOut(sender)
         if !wasPrewarming {
-            scheduleBackingStoreReclaim(after: 30.0)
+            scheduleBackingStoreReclaim(after: Self.idleBackingReclaimDelay)
         }
     }
 
@@ -132,7 +138,8 @@ final class StageOverlayWindow: NSPanel {
         CATransaction.commit()
     }
 
-    private func restoreOverlayContentIfReclaimed(for screen: NSScreen) {
+    @discardableResult
+    private func restoreOverlayContentIfReclaimed(for screen: NSScreen) -> Bool {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         syncGeometryIfNeeded(for: screen)
@@ -145,7 +152,9 @@ final class StageOverlayWindow: NSPanel {
             }
             hostingView.layoutSubtreeIfNeeded()
             CATransaction.flush()
+            return true
         }
+        return false
     }
 
     /// 进程启动静默跨帧预热（消除首次唤起工作台的 Metal `.glassEffect` 编译与显存冷启动卡顿）：
@@ -156,15 +165,18 @@ final class StageOverlayWindow: NSPanel {
         cancelBackingStoreReclaim()
         guard !isVisible else { return }
         stopDisplayLink()
+        stopMorphDisplayLink()
         animationGeneration &+= 1
         let gen = animationGeneration
         isPrewarming = true
-        restoreOverlayContentIfReclaimed(for: screen)
+        let wasReclaimed = restoreOverlayContentIfReclaimed(for: screen)
         hostingView.wantsLayer = true
         hostingView.layer?.masksToBounds = false
         ignoresMouseEvents = true
         applyVisualState(alpha: 0.0005)
-        hostingView.layoutSubtreeIfNeeded()
+        if !wasReclaimed {
+            hostingView.layoutSubtreeIfNeeded()
+        }
         orderFrontRegardless()
         displayIfNeeded()
 
@@ -173,7 +185,8 @@ final class StageOverlayWindow: NSPanel {
             self.orderOut(nil)
             self.applyVisualState(alpha: 0)
             self.ignoresMouseEvents = false
-            self.scheduleBackingStoreReclaim(after: 1.5)
+            // 保持预热后的视图树与金属玻璃管线温热，仅在长时闲置（或休眠/内存压力）时再回收
+            self.scheduleBackingStoreReclaim(after: Self.idleBackingReclaimDelay)
             completion?()
         }
     }
@@ -214,6 +227,48 @@ final class StageOverlayWindow: NSPanel {
         displayLink?.invalidate()
         displayLink = nil
         activeDisplayLinkAnimation = nil
+    }
+
+    private func stopMorphDisplayLink() {
+        morphDisplayLink?.invalidate()
+        morphDisplayLink = nil
+        morphRemainingFrames = 0
+        morphCallback = nil
+    }
+
+    /// 在硬件 VSync 边界后延迟 `frameCount` 帧触发回调：
+    /// 确保首帧 `.preEnter` 已真实提交给 WindowServer（冷恢复后留足 2 帧消化显存/玻璃管线建帧），
+    /// 避免 `DispatchQueue.main.async` 抢跑吞掉 App 徽标景深弹簧的起始帧。
+    func scheduleAfterVSyncFrames(_ frameCount: Int, action: @escaping @MainActor () -> Void) {
+        stopMorphDisplayLink()
+        let count = max(1, frameCount)
+        guard rootContainer.window != nil else {
+            Task { @MainActor in
+                action()
+            }
+            return
+        }
+        morphRemainingFrames = count
+        morphCallback = action
+        let link = rootContainer.displayLink(target: self, selector: #selector(handleMorphDisplayLinkTick(_:)))
+        link.add(to: .main, forMode: .common)
+        morphDisplayLink = link
+    }
+
+    @objc private nonisolated func handleMorphDisplayLinkTick(_ link: CADisplayLink) {
+        MainActor.assumeIsolated {
+            guard morphDisplayLink === link else {
+                link.invalidate()
+                return
+            }
+            if morphRemainingFrames > 1 {
+                morphRemainingFrames -= 1
+                return
+            }
+            let callback = morphCallback
+            stopMorphDisplayLink()
+            callback?()
+        }
     }
 
     private func syncGeometryIfNeeded(for screen: NSScreen) {
@@ -353,27 +408,32 @@ final class StageOverlayWindow: NSPanel {
         alphaValue = clampedAlpha
     }
 
+    @discardableResult
     func present(
         on screen: NSScreen,
         initialAlpha: CGFloat = 1.0,
         initialProgress: CGFloat? = nil,
         makeKey: Bool = false
-    ) {
+    ) -> Bool {
         _ = initialProgress
         cancelBackingStoreReclaim()
         stopDisplayLink()
+        stopMorphDisplayLink()
         animationGeneration &+= 1
         isPrewarming = false
         ignoresMouseEvents = false
-        restoreOverlayContentIfReclaimed(for: screen)
+        let wasReclaimed = restoreOverlayContentIfReclaimed(for: screen)
         hostingView.wantsLayer = true
         hostingView.layer?.masksToBounds = false
         applyVisualState(alpha: initialAlpha)
-        hostingView.layoutSubtreeIfNeeded()
+        if !wasReclaimed {
+            hostingView.layoutSubtreeIfNeeded()
+        }
         orderFrontRegardless()
         if makeKey {
             makeKeyWindowIfNeeded()
         }
+        return wasReclaimed
     }
 
     func makeKeyWindowIfNeeded() {
@@ -435,6 +495,7 @@ final class StageOverlayWindow: NSPanel {
         _ = slideDown
         let shouldAnimate = willAnimateDismiss
         stopDisplayLink()
+        stopMorphDisplayLink()
         animationGeneration &+= 1
         let gen = animationGeneration
         let resolvedDuration = max(0.016, duration ?? (MotionPolicy.reduced ? 0.07 : 0.16))

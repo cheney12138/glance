@@ -12,12 +12,15 @@ final class ZombieAppReaper {
 
     private static let launchGraceSeconds: TimeInterval = 3.0
     private static let zeroWindowConfirmDelay: TimeInterval = 0.5
-    private static let periodicSweepInterval: TimeInterval = 3.0
+    private static let periodicSweepInterval: TimeInterval = 4.0
 
     private var started = false
     private var firstZeroSeenAt: [pid_t: CFAbsoluteTime] = [:]
     private var pendingChecks: [pid_t: DispatchWorkItem] = [:]
     private var inFlightChecks: Set<pid_t> = []
+    private var watchedPIDs: Set<pid_t> = []
+    private var lastKnownTargets: Set<String> = []
+    private var lastAutoQuitEnabled: Bool = true
     private var sweepTimer: Timer?
 
     private init() {}
@@ -27,13 +30,26 @@ final class ZombieAppReaper {
         started = true
 
         let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let pid = app.processIdentifier
+            let bid = app.bundleIdentifier
+            Task { @MainActor [weak self] in
+                guard let self, let bid, Keys.zombieViewerBundleIDs.contains(bid) else { return }
+                self.watchedPIDs.insert(pid)
+                self.syncSweepTimer()
+            }
+        }
         nc.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             let pid = app.processIdentifier
             let bid = app.bundleIdentifier
             Task { @MainActor [weak self] in
-                guard let self, Keys.autoQuitZombies,
+                guard let self,
                       let bid, Keys.zombieViewerBundleIDs.contains(bid) else { return }
+                self.watchedPIDs.insert(pid)
+                self.syncSweepTimer()
+                guard Keys.autoQuitZombies else { return }
                 // 切走后 0.1s 做首次采集、+0.5s 复查，总计 ~0.6s 内干净收尾（不再拖 5–10 秒）✓
                 self.scheduleCheck(for: pid, delay: 0.1)
             }
@@ -46,17 +62,69 @@ final class ZombieAppReaper {
         nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             let pid = app.processIdentifier
-            Task { @MainActor [weak self] in self?.resetTracking(for: pid) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.watchedPIDs.remove(pid)
+                self.resetTracking(for: pid)
+                self.syncSweepTimer()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handlePreferencesChanged() }
         }
 
-        sweepTimer = Timer.scheduledTimer(withTimeInterval: Self.periodicSweepInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.sweepBackgroundZombies() }
+        reseedWatchedPIDs()
+    }
+
+    private func handlePreferencesChanged() {
+        let targets = Keys.zombieViewerBundleIDs
+        let enabled = Keys.autoQuitZombies
+        if targets != lastKnownTargets {
+            reseedWatchedPIDs()
+        } else if enabled != lastAutoQuitEnabled {
+            lastAutoQuitEnabled = enabled
+            if !enabled {
+                firstZeroSeenAt.removeAll()
+            }
+            syncSweepTimer()
         }
-        sweepTimer?.tolerance = 0.5
+    }
+
+    private func reseedWatchedPIDs() {
+        let targets = Keys.zombieViewerBundleIDs
+        lastKnownTargets = targets
+        lastAutoQuitEnabled = Keys.autoQuitZombies
+        watchedPIDs = Set(
+            NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
+                guard app.activationPolicy == .regular,
+                      !app.isTerminated,
+                      let bid = app.bundleIdentifier,
+                      targets.contains(bid) else { return nil }
+                return app.processIdentifier
+            }
+        )
+        syncSweepTimer()
+    }
+
+    /// 仅当存在正在运行的目标查看器且开关开启时才挂载周期定时器，常态 0Hz 零唤醒。
+    private func syncSweepTimer() {
+        let shouldRun = Keys.autoQuitZombies && !watchedPIDs.isEmpty
+        if shouldRun {
+            guard sweepTimer == nil else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: Self.periodicSweepInterval, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.sweepBackgroundZombies() }
+            }
+            timer.tolerance = 1.0
+            sweepTimer = timer
+        } else {
+            sweepTimer?.invalidate()
+            sweepTimer = nil
+        }
     }
 
     /// 面板收场或切焦后顺带快扫一次，缩短跨 App 关窗后的停留窗口。
     func sweepSoon(delay: TimeInterval = 0.25) {
+        guard Keys.autoQuitZombies, !watchedPIDs.isEmpty else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             self?.sweepBackgroundZombies()
         }
@@ -74,7 +142,9 @@ final class ZombieAppReaper {
             guard let self else { return }
             self.pendingChecks.removeValue(forKey: pid)
             guard let app = NSRunningApplication(processIdentifier: pid) else {
+                self.watchedPIDs.remove(pid)
                 self.firstZeroSeenAt.removeValue(forKey: pid)
+                self.syncSweepTimer()
                 return
             }
             self.evaluate(app)
@@ -86,17 +156,34 @@ final class ZombieAppReaper {
     private func sweepBackgroundZombies() {
         guard Keys.autoQuitZombies else {
             firstZeroSeenAt.removeAll()
+            syncSweepTimer()
+            return
+        }
+        guard !watchedPIDs.isEmpty else {
+            syncSweepTimer()
             return
         }
         let targets = Keys.zombieViewerBundleIDs
-        for app in NSWorkspace.shared.runningApplications {
+        var stalePIDs: [pid_t] = []
+        for pid in watchedPIDs {
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  !app.isTerminated,
+                  let bid = app.bundleIdentifier,
+                  targets.contains(bid) else {
+                stalePIDs.append(pid)
+                continue
+            }
             guard app.activationPolicy == .regular,
                   app.isFinishedLaunching,
-                  !app.isTerminated,
-                  !app.isActive,
-                  let bid = app.bundleIdentifier,
-                  targets.contains(bid) else { continue }
+                  !app.isActive else { continue }
             evaluate(app)
+        }
+        if !stalePIDs.isEmpty {
+            for pid in stalePIDs {
+                watchedPIDs.remove(pid)
+                resetTracking(for: pid)
+            }
+            syncSweepTimer()
         }
     }
 

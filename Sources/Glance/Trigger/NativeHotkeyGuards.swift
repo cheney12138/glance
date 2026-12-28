@@ -24,8 +24,11 @@ enum NativeHotkeyGuards {
         ) { _ in
             print("[T13] 正常退出:归还原生切换器热键")
             NativeHotkeys.restoreAll()
-            NativeGestureTakeover.restoreIfNeeded()
-            NativeDockTakeover.restoreIfNeeded()
+            let gestureNeedsDockReload = NativeGestureTakeover.restoreIfNeeded(reloadDock: false)
+            let dockDidReload = NativeDockTakeover.restoreIfNeeded()
+            if gestureNeedsDockReload && !dockDidReload {
+                NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: true)
+            }
         }
 
         NSSetUncaughtExceptionHandler(emergencyRestoreAfterException)
@@ -36,8 +39,11 @@ enum NativeHotkeyGuards {
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler {
                 NativeHotkeys.restoreAll()
-                NativeGestureTakeover.restoreIfNeeded()
-                NativeDockTakeover.restoreIfNeeded()
+                let gestureNeedsDockReload = NativeGestureTakeover.restoreIfNeeded(reloadDock: false)
+                let dockDidReload = NativeDockTakeover.restoreIfNeeded()
+                if gestureNeedsDockReload && !dockDidReload {
+                    NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: true)
+                }
                 print("[T13] 收到信号 \(sig),已归还原生热键后退出")
                 exit(0)
             }
@@ -55,7 +61,10 @@ enum NativeHotkeyGuards {
 private func emergencyRestoreAfterException(_ exception: NSException) {
     NativeHotkeys.restoreAll()
     // 崩溃路径专用：绝不阻塞（进程可能崩在持锁那一瞬，`restoreIfNeeded()` 会死锁在 `lock.lock()`）
-    NativeGestureTakeover.emergencyRestoreOnCrash()
-    NativeDockTakeover.emergencyRestoreOnCrash()
+    let gestureNeedsDockReload = NativeGestureTakeover.emergencyRestoreOnCrash(reloadDock: false)
+    let dockDidReload = NativeDockTakeover.emergencyRestoreOnCrash()
+    if gestureNeedsDockReload && !dockDidReload {
+        NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: false, bypassCooldown: true)
+    }
     print("[T13] 未捕获异常,已归还原生热键:\(exception)")
 }

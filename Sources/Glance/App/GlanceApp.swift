@@ -198,9 +198,10 @@ struct GlanceApp: App {
         //   · 运行中删权：拆 tap + 拒重开（防 2026-11-05 死机病例）并弹权限窗；
         //   · 冷启动真缺权由下方 launchGuideNeeded 驱动，不靠 initial:true 读未刷新初值。
         .onChange(of: permissions.allGranted) { _, granted in
+            let gestureNeedsDockReload: Bool
             if granted {
                 hotkeys.start(); scheduleWarmup()
-                syncStageGestureTakeover(permissionsGranted: true)
+                gestureNeedsDockReload = syncStageGestureTakeover(permissionsGranted: true, reloadDock: false)
                 ThreeFingerTap.shared.start()
                 if self.permissionWindowShown && Keys.onboardingCompleted {
                     dismissWindow(id: "permissions")
@@ -208,7 +209,7 @@ struct GlanceApp: App {
                 }
             } else {
                 hotkeys.closePermissionGate()
-                syncStageGestureTakeover(permissionsGranted: false)
+                gestureNeedsDockReload = syncStageGestureTakeover(permissionsGranted: false, reloadDock: false)
                 if stageController.isVisible || stageController.isInteractiveOverlayVisible {
                     stageController.dismiss()
                 }
@@ -216,14 +217,20 @@ struct GlanceApp: App {
                     showPermissions()
                 }
             }
-            syncDockSubsystem(permissionsGranted: granted)
+            let dockReloaded = syncDockSubsystem(permissionsGranted: granted)
+            if gestureNeedsDockReload && !dockReloaded {
+                NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: false)
+            }
         }
         // ★ 冷启动 TCC 暖机复核落定那一拍收口：复核期间若一直缺权，allGranted false→false
         //   不会触发上面的 onChange，必须在这里把原生 Dock 与原生手势接管一并还原。
         .onChange(of: permissions.isLaunchRechecking) { _, rechecking in
             guard !rechecking, !permissions.allGranted else { return }
-            syncStageGestureTakeover(permissionsGranted: false)
-            syncDockSubsystem(permissionsGranted: false)
+            let gestureNeedsDockReload = syncStageGestureTakeover(permissionsGranted: false, reloadDock: false)
+            let dockReloaded = syncDockSubsystem(permissionsGranted: false)
+            if gestureNeedsDockReload && !dockReloaded {
+                NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: false)
+            }
         }
         // 冷启动缺权:首次 refresh 后 launchGuideNeeded 翻 true ⇒ 这里弹
         .onChange(of: permissions.launchGuideNeeded) { _, needed in
@@ -246,6 +253,9 @@ struct GlanceApp: App {
                     let enabled = permissions.allGranted && Keys.isDockEnabled && Keys.isDockShowTrash
                     dockController.setTrashMonitoringEnabled(enabled)
                     dockController.reloadTrashConfiguration()
+                },
+                onDockSortOrderConfigChanged: {
+                    dockController.reloadSortOrderConfiguration()
                 },
                 onRestoreNativeDock: {
                     restoreNativeDockManually()
@@ -374,7 +384,7 @@ struct GlanceApp: App {
                 reloadDock: !Keys.isDockEnabled
             ) || pendingDockReloadFromGesture
         }
-        NativeDockTakeover.recoverDirtyTakeoverOnLaunchIfNeeded()
+        let dockDidReloadOnLaunch = NativeDockTakeover.recoverDirtyTakeoverOnLaunchIfNeeded()
         launchGate.stageGestureTakeoverObserver = NotificationCenter.default.addObserver(
             forName: .glanceStageGestureTakeoverDidChange,
             object: nil,
@@ -626,8 +636,8 @@ struct GlanceApp: App {
         launchGate.interactionArbiter = arbiter
         arbiter.wireAll()
         if permissions.allGranted { hotkeys.start(); scheduleWarmup() }
-        syncDockSubsystem(permissionsGranted: permissions.allGranted)
-        if pendingDockReloadFromGesture {
+        let dockReloaded = syncDockSubsystem(permissionsGranted: permissions.allGranted)
+        if pendingDockReloadFromGesture && !dockDidReloadOnLaunch && !dockReloaded {
             NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: false)
         }
         let wsCenter = NSWorkspace.shared.notificationCenter
@@ -643,10 +653,13 @@ struct GlanceApp: App {
                     let item = DispatchWorkItem {
                         MainActor.assumeIsolated {
                             guard permissions.allGranted else { return }
-                            if Keys.isDockEnabled {
-                                NativeDockTakeover.verifyAndReapplyIfNeeded(glancePosition: Keys.currentDockPosition)
+                            let gestureNeedsDockReload = syncStageGestureTakeover(permissionsGranted: true, reloadDock: false)
+                            let dockReloaded = Keys.isDockEnabled
+                                ? NativeDockTakeover.verifyAndReapplyIfNeeded(glancePosition: Keys.currentDockPosition)
+                                : false
+                            if gestureNeedsDockReload && !dockReloaded {
+                                NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: false)
                             }
-                            syncStageGestureTakeover(permissionsGranted: true)
                         }
                     }
                     launchGate.wakeVerifyWorkItem = item
@@ -726,9 +739,11 @@ struct GlanceApp: App {
     }
 
     /// 同步原生调度中心/Exposé 手势接管与 ThreeFingerTap 缓存配置（防 UserDefaults 自触发死循环，尊重冷启动 TCC 复核期）。
-    private func syncStageGestureTakeover(permissionsGranted: Bool, reloadDock: Bool = true) {
+    /// - Returns: `true` 表示写入了新偏好且因 `reloadDock == false` 待合并重载 Dock；否则返回 `false`。
+    @discardableResult
+    private func syncStageGestureTakeover(permissionsGranted: Bool, reloadDock: Bool = true) -> Bool {
         if !permissionsGranted && permissions.isLaunchRechecking {
-            return
+            return false
         }
         launchGate.isSyncingStageGestureTakeover = true
         defer { launchGate.isSyncingStageGestureTakeover = false }
@@ -737,14 +752,15 @@ struct GlanceApp: App {
         let exposeEnabled = StagePolicy.isAppExposeTakeoverEnabled()
         launchGate.lastStageGesturePrefs = (mcEnabled, exposeEnabled, StagePolicy.swipeFingers())
 
+        let needsDockReload: Bool
         if permissionsGranted && (mcEnabled || exposeEnabled) {
-            NativeGestureTakeover.apply(
+            needsDockReload = NativeGestureTakeover.apply(
                 missionControlEnabled: mcEnabled,
                 appExposeEnabled: exposeEnabled,
                 reloadDock: reloadDock
             )
         } else {
-            NativeGestureTakeover.apply(
+            needsDockReload = NativeGestureTakeover.apply(
                 missionControlEnabled: false,
                 appExposeEnabled: false,
                 reloadDock: reloadDock
@@ -752,10 +768,13 @@ struct GlanceApp: App {
             NativeGestureTakeover.synchronizeTrackpadDomains()
         }
         ThreeFingerTap.shared.refreshStageSwipeConfig()
+        return needsDockReload
     }
 
     /// 同步原生程序坞接管与边缘传感器（权限缺失或开关关闭时立即停传感器并归还原生程序坞）。
-    private func syncDockSubsystem(permissionsGranted: Bool, dismissIfVisible: Bool = false) {
+    /// - Returns: `true` 表示本次已通过 `NativeDockTakeover.apply` 触发（或合并调度）了 `killall Dock`；否则返回 `false`。
+    @discardableResult
+    private func syncDockSubsystem(permissionsGranted: Bool, dismissIfVisible: Bool = false) -> Bool {
         let shouldRun = permissionsGranted && Keys.isDockEnabled
         // ★ 审查 P2:冷启动 TCC 暖机复核还在途(+0.35s / +1.0s)时,`permissionsGranted == false`
         //   很可能是**假阴性** —— 重启后前 1s 内 AX / 录屏探测偶发返回 false。
@@ -776,10 +795,10 @@ struct GlanceApp: App {
             } else if dockController.isVisible {
                 dockController.dismiss(reason: "权限待复核")
             }
-            return
+            return false
         }
         if shouldRun {
-            NativeDockTakeover.apply(enabled: true, glancePosition: Keys.currentDockPosition)
+            let didReload = NativeDockTakeover.apply(enabled: true, glancePosition: Keys.currentDockPosition)
             NativeDockGuard.shared.start(glancePosition: Keys.currentDockPosition)
             dockController.setAttentionMonitoringEnabled(Keys.isDockAttentionEnabled)
             dockController.setTrashMonitoringEnabled(Keys.isDockShowTrash)
@@ -804,6 +823,7 @@ struct GlanceApp: App {
             }
             dockEdgeSensor.start()
             dockEdgeSensor.reloadConfiguration()
+            return didReload
         } else {
             dockEdgeSensor.stop()
             dockEdgeSensor.ignoredDisplayID = nil
@@ -815,7 +835,7 @@ struct GlanceApp: App {
             } else if dockController.isVisible {
                 dockController.dismiss(reason: permissionsGranted ? "关闭替代程序坞" : "权限收回")
             }
-            NativeDockTakeover.apply(enabled: false)
+            return NativeDockTakeover.apply(enabled: false)
         }
     }
 

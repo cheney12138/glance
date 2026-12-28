@@ -730,7 +730,7 @@ private struct DockLaunchIconCell: View {
             }
         }()
 
-        let ringSize = max(metrics.dot * 1.35, 5.5)
+        let ringSize = metrics.icon < 32 ? max(metrics.dot * 1.35, 3.8) : max(metrics.dot * 1.35, 5.5)
         // 蓝环以图标边缘到 Dock 外壳留白（rowPadY）的 0.46 处光学居中：
         // 既脱离图标投影留出清爽呼吸感，又保持明确归属不漂向壳边（.overlay 锚在内缘需补半个环径）。
         let ringBaseShift = metrics.rowPadY * 0.46 + ringSize * 0.5
@@ -867,7 +867,9 @@ private struct DockTrashTile: View {
     var body: some View {
         let shortSide = min(tileSize.width, tileSize.height)
         let shape = RoundedRectangle(cornerRadius: shortSide * 0.28, style: .continuous)
-        let glyphSize = min(max(shortSide * 0.57, 17), 32)
+        let glyphSize = shortSide < 24
+            ? min(max(shortSide * 0.72, 11.0), 17.0)
+            : min(max(shortSide * 0.57, 17.0), 32.0)
         let scale: CGFloat = isDropActive ? 1.10 : (hovered ? 1.07 : 1.0)
         let glyphColor: Color = if isDropActive {
             Color.accentColor
@@ -1085,9 +1087,9 @@ private struct DockLauncherFolderTile: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let pad = max(size * 0.135, 5)
-        let cellGap = max(size * 0.065, 2.5)
-        let miniSize = max((size - pad * 2 - cellGap) / 2, 8)
+        let pad = size < 30 ? max(size * 0.12, 2.0) : max(size * 0.135, 5.0)
+        let cellGap = size < 30 ? max(size * 0.07, 1.0) : max(size * 0.065, 2.5)
+        let miniSize = max((size - pad * 2 - cellGap) / 2, 4.0)
         let miniCorner = miniSize * 0.24
 
         ZStack {
@@ -1135,7 +1137,7 @@ private struct DockLauncherFolderTile: View {
                     .scaleEffect(showingLaunchSegment ? 0.78 : 1.0)
 
                 Image(systemName: "arrow.uturn.backward")
-                    .font(.system(size: max(size * 0.36, 13), weight: .semibold))
+                    .font(.system(size: size < 30 ? max(size * 0.42, 8.5) : max(size * 0.36, 13.0), weight: .semibold))
                     .foregroundStyle(hovered ? PanelColors.dockFolderGlyphHover : PanelColors.dockFolderGlyph)
                     .opacity(showingLaunchSegment ? 1 : 0)
                     .scaleEffect(showingLaunchSegment ? 1.0 : 0.78)
@@ -1145,9 +1147,9 @@ private struct DockLauncherFolderTile: View {
         .frame(width: size, height: size)
         .overlay(alignment: .topTrailing) {
             if windowlessCount > 0 && !showingLaunchSegment {
-                let badgeSize = max(size * 0.30, 14)
+                let badgeSize = size < 30 ? max(size * 0.44, 9.5) : max(size * 0.30, 14.0)
                 Text(windowlessCount > 9 ? "9+" : "\(windowlessCount)")
-                    .font(.system(size: max(badgeSize * 0.64, 9), weight: .bold, design: .rounded))
+                    .font(.system(size: max(badgeSize * 0.64, size < 30 ? 7.0 : 9.0), weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(.white)
                     .padding(.horizontal, windowlessCount > 9 ? badgeSize * 0.24 : 0)
@@ -1172,7 +1174,7 @@ private struct DockLauncherFolderTile: View {
     private func folderGlyph(pad: CGFloat, cellGap: CGFloat, miniSize: CGFloat, miniCorner: CGFloat) -> some View {
         if previewApps.isEmpty {
             // 极简四点阵列兜底
-            let dot = max(size * 0.14, 5)
+            let dot = size < 30 ? max(size * 0.14, 2.5) : max(size * 0.14, 5.0)
             VStack(spacing: cellGap * 1.4) {
                 HStack(spacing: cellGap * 1.4) {
                     Circle().fill(Color.primary.opacity(0.32)).frame(width: dot, height: dot)
@@ -1280,7 +1282,7 @@ private struct DockPuck: View {
         let w = isVertical ? metrics.puckHeight : metrics.icon
         let h = isVertical ? metrics.icon : metrics.puckHeight
         let p = min(max(enterProgress, 0), 1)
-        let entryTravel = max(12, metrics.iconLift * 2.2) * (1 - p)
+        let entryTravel = max(metrics.icon < 32 ? 7 : 12, metrics.iconLift * 2.2) * (1 - p)
 
         // 按 Dock 停靠边定向入场：bottom 从下往上、left 从左往右、right 从右往左
         let entryDX: CGFloat = {

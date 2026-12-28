@@ -847,19 +847,27 @@ enum AutomatedAppFilter {
 
     nonisolated static func isAutomatedApp(_ app: NSRunningApplication) -> Bool {
         let bid = app.bundleIdentifier ?? ""
+        let pid = app.processIdentifier
+        if pid > 0 {
+            lock.lock()
+            if let hit = cache[pid], hit.bundleID == bid {
+                lock.unlock()
+                return hit.isAutomated
+            }
+            lock.unlock()
+        }
+
         let path = app.bundleURL?.path
         if AutomatedAppPolicy.isAutomatedBundle(bundleID: bid, bundlePath: path) {
+            if pid > 0 {
+                lock.lock()
+                if cache.count > 256 { cache.removeAll(keepingCapacity: true) }
+                cache[pid] = CacheEntry(bundleID: bid, isAutomated: true)
+                lock.unlock()
+            }
             return true
         }
-        let pid = app.processIdentifier
         guard pid > 0 else { return false }
-
-        lock.lock()
-        if let hit = cache[pid], hit.bundleID == bid {
-            lock.unlock()
-            return hit.isAutomated
-        }
-        lock.unlock()
 
         let args = processArguments(pid: pid)
         let automated = AutomatedAppPolicy.hasAutomatedArguments(args)

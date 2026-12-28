@@ -1,5 +1,6 @@
 import AppKit
 import GlanceCore
+import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -124,15 +125,12 @@ struct StageCanvasView: View {
                             )
                         }
                     )
-                    // 布局槽框与分割线第 0 帧即 100% 稳态就位，仅槽内 App 徽标做轻量登场动画，彻底避免整框缩放重绘
+                    // 槽位框架与分割线首帧即稳态就位，仅在用户主动分栏/合并/删除/换模板时通过显式 withAnimation 过渡，
+                    // 杜绝唤出工作台、双屏切换或显存回收恢复时从左侧展开。
                     .opacity(controller.isCommittingFlyIn && item != nil ? 0 : 1)
                     .position(
                         x: slot.pixelRect.midX,
                         y: slot.pixelRect.midY
-                    )
-                    .animation(
-                        isDraggingDivider ? nil : StageMetrics.slideAnimation,
-                        value: slot.pixelRect
                     )
                 }
 
@@ -307,9 +305,11 @@ private struct StageSlotCardView: View {
                 appName: item.appName,
                 windowTitle: showTitle && hasDistinctTitle ? item.title : nil,
                 isMinimized: item.isMinimized,
+                slotW: slotW,
                 slotH: slotH,
                 maxTextWidth: maxTextWidth
             )
+            .frame(width: slotW, height: slotH)
         }
         .overlay(
             shape.strokeBorder(StageColors.slotCardBorder, lineWidth: 0.75)
@@ -491,7 +491,8 @@ private struct StageSlotCardView: View {
 }
 
 /// 槽内居中 App 徽标叶子视图：独立订阅 `StageEntranceAnimator`，
-/// 仅驱动 App 图标与标题的轻量弹性登场（布局槽框与分割线第 0 帧即 100% 稳态就位，零外框缩放重绘）。
+/// 并将 Z 轴景深缩放与淡入完全交给原生 `CALayer` + `CASpringAnimation`（由 WindowServer GPU Render Server
+/// 独立以原生 60/120Hz 合成，彻底脱离 4K `NSHostingView` 主线程刷新与非 key 面板节流）。
 private struct StageSlotAppEmblemView: View {
     @ObservedObject var entranceAnimator: StageEntranceAnimator
     let slotIndex: Int
@@ -501,81 +502,640 @@ private struct StageSlotAppEmblemView: View {
     let appName: String
     let windowTitle: String?
     let isMinimized: Bool
+    let slotW: CGFloat
     let slotH: CGFloat
     let maxTextWidth: CGFloat
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
-        let phase = entranceAnimator.phase
-        let depthScale: CGFloat = {
-            switch phase {
-            case .preEnter: return 0.86
-            case .presented: return 1.0
-            case .exiting: return 0.94
-            }
-        }()
-        let depthOpacity: Double = {
-            switch phase {
-            case .preEnter: return 0.65
-            case .presented: return 1.0
-            case .exiting: return 0.0
-            }
-        }()
-        let anim: Animation? = {
-            guard !isDraggingDivider else { return nil }
-            switch phase {
-            case .preEnter: return nil
-            case .presented: return StageMetrics.entranceMorphAnimation(index: slotIndex)
-            case .exiting: return StageMetrics.depthExitAnimation
-            }
-        }()
+        StageCALayerEmblemRepresentable(
+            transition: entranceAnimator.transition,
+            slotIndex: slotIndex,
+            isDraggingDivider: isDraggingDivider,
+            artImage: artImage,
+            iconSize: iconSize,
+            appName: appName,
+            windowTitle: windowTitle,
+            isMinimized: isMinimized,
+            slotW: slotW,
+            slotH: slotH,
+            maxTextWidth: maxTextWidth,
+            isDark: colorScheme == .dark
+        )
+        .allowsHitTesting(false)
+    }
+}
 
-        VStack(spacing: 8) {
-            Image(nsImage: artImage)
-                .resizable()
-                .renderingMode(.original)
-                .interpolation(.high)
-                .aspectRatio(contentMode: .fit)
-                .frame(width: iconSize, height: iconSize)
-                .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 4)
+private struct StageCALayerEmblemRepresentable: NSViewRepresentable {
+    let transition: StageDepthTransition
+    let slotIndex: Int
+    let isDraggingDivider: Bool
+    let artImage: NSImage
+    let iconSize: CGFloat
+    let appName: String
+    let windowTitle: String?
+    let isMinimized: Bool
+    let slotW: CGFloat
+    let slotH: CGFloat
+    let maxTextWidth: CGFloat
+    let isDark: Bool
 
-            VStack(spacing: 3) {
-                Text(appName)
-                    .font(.system(size: slotH >= 150 ? 14 : 12.5, weight: .semibold))
-                    .foregroundStyle(StageColors.textPrimary)
-                    .lineLimit(1)
-                    .frame(maxWidth: maxTextWidth)
+    func makeNSView(context: Context) -> StageCALayerEmblemHostView {
+        let view = StageCALayerEmblemHostView(frame: NSRect(x: 0, y: 0, width: slotW, height: slotH))
+        view.apply(
+            transition: transition,
+            slotIndex: slotIndex,
+            isDraggingDivider: isDraggingDivider,
+            artImage: artImage,
+            iconSize: iconSize,
+            appName: appName,
+            windowTitle: windowTitle,
+            isMinimized: isMinimized,
+            slotSize: CGSize(width: slotW, height: slotH),
+            slotH: slotH,
+            maxTextWidth: maxTextWidth,
+            isDark: isDark,
+            isInitialMount: true
+        )
+        return view
+    }
 
-                if let windowTitle {
-                    Text(windowTitle)
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(StageColors.textSecondary)
-                        .lineLimit(slotH >= 180 ? 2 : 1)
-                        .multilineTextAlignment(.center)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: maxTextWidth)
-                }
+    func updateNSView(_ nsView: StageCALayerEmblemHostView, context: Context) {
+        nsView.apply(
+            transition: transition,
+            slotIndex: slotIndex,
+            isDraggingDivider: isDraggingDivider,
+            artImage: artImage,
+            iconSize: iconSize,
+            appName: appName,
+            windowTitle: windowTitle,
+            isMinimized: isMinimized,
+            slotSize: CGSize(width: slotW, height: slotH),
+            slotH: slotH,
+            maxTextWidth: maxTextWidth,
+            isDark: isDark,
+            isInitialMount: false
+        )
+    }
+}
+
+/// 纯 GPU Render-Server 驱动的槽内 App 徽标容器：
+/// - 静态内容（App 图标 + 柔影、应用名、窗口标题、已最小化胶囊）由轻量 AppKit 视图/图层承载；
+/// - 景深进退场直接向 `animatedContainer.layer` 提交 `CASpringAnimation` / `CABasicAnimation`，
+///   零主线程帧推进、零 SwiftUI `ViewGraph` 节流、零 `makeKey()` 卡顿抢占。
+private final class StageCALayerEmblemHostView: NSView {
+    private static let preEnterScale: CGFloat = 0.86
+    private static let preEnterOpacity: Float = 0.65
+    private static let exitingScale: CGFloat = 0.94
+    private static let animTransformKey = "stage.emblem.depthTransform"
+    private static let animOpacityKey = "stage.emblem.depthOpacity"
+    /// 对应 SwiftUI `.spring(response: 0.34, dampingFraction: 0.88)`:
+    /// `ωn = 2π / 0.34 ≈ 18.48`, `stiffness = ωn² ≈ 341.5`, `damping = 2ζωn ≈ 32.52`。
+    private static let springStiffness: CGFloat = 341.5
+    private static let springDamping: CGFloat = 32.52
+
+    private final class PassThroughNSView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    private let animatedContainer = PassThroughNSView(frame: .zero)
+    private let iconView = PassThroughNSView(frame: .zero)
+    private let iconLayer = CALayer()
+    private let appNameLabel = NSTextField(labelWithString: "")
+    private let windowTitleLabel = NSTextField(labelWithString: "")
+    private let minimizedPill = PassThroughNSView(frame: .zero)
+    private let minimizedLabel = NSTextField(labelWithString: "已最小化")
+
+    private var lastArtImage: NSImage?
+    private weak var lastRenderedArtImage: NSImage?
+    private var lastRenderedIconPixelSize: Int = 0
+    private var lastIconSize: CGFloat = 0
+    private var lastAppName: String = ""
+    private var lastWindowTitle: String? = nil
+    private var lastIsMinimized: Bool = false
+    private var lastSlotH: CGFloat = 0
+    private var lastMaxTextWidth: CGFloat = 0
+    private var lastIsDark: Bool? = nil
+    private var lastLayoutSize: CGSize = .zero
+    private var lastTransitionToken: UInt64? = nil
+    private var currentPhase: StageDepthPhase = .presented
+
+    override var isFlipped: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+
+        animatedContainer.wantsLayer = true
+        animatedContainer.layer?.masksToBounds = false
+        addSubview(animatedContainer)
+
+        iconLayer.contentsGravity = .resizeAspect
+        iconLayer.minificationFilter = .trilinear
+        iconLayer.magnificationFilter = .linear
+        iconLayer.masksToBounds = false
+        iconLayer.shadowColor = NSColor.black.cgColor
+        iconLayer.shadowOpacity = 0.12
+        iconLayer.shadowRadius = 8
+        iconLayer.shadowOffset = CGSize(width: 0, height: -4)
+        iconView.layer = iconLayer
+        iconView.wantsLayer = true
+        animatedContainer.addSubview(iconView)
+
+        appNameLabel.alignment = .center
+        appNameLabel.maximumNumberOfLines = 1
+        appNameLabel.lineBreakMode = .byTruncatingTail
+        appNameLabel.usesSingleLineMode = true
+        appNameLabel.cell?.truncatesLastVisibleLine = true
+        appNameLabel.isSelectable = false
+        appNameLabel.drawsBackground = false
+        animatedContainer.addSubview(appNameLabel)
+
+        windowTitleLabel.alignment = .center
+        windowTitleLabel.isSelectable = false
+        windowTitleLabel.drawsBackground = false
+        windowTitleLabel.cell?.truncatesLastVisibleLine = true
+        animatedContainer.addSubview(windowTitleLabel)
+
+        minimizedPill.wantsLayer = true
+        minimizedPill.layer?.cornerRadius = 5
+        minimizedPill.layer?.cornerCurve = .continuous
+        minimizedPill.layer?.masksToBounds = true
+        minimizedLabel.font = .systemFont(ofSize: 10, weight: .medium)
+        minimizedLabel.alignment = .center
+        minimizedLabel.maximumNumberOfLines = 1
+        minimizedLabel.usesSingleLineMode = true
+        minimizedLabel.isSelectable = false
+        minimizedLabel.drawsBackground = false
+        minimizedPill.addSubview(minimizedLabel)
+        animatedContainer.addSubview(minimizedPill)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateBackingScale()
+        updateAppearanceColors()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateBackingScale()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearanceColors()
+    }
+
+    override func layout() {
+        super.layout()
+        let size = bounds.size
+        guard size.width > 1, size.height > 1 else { return }
+        if lastLayoutSize != size {
+            layoutAnimatedContent(in: size)
+        }
+    }
+
+    func apply(
+        transition: StageDepthTransition,
+        slotIndex: Int,
+        isDraggingDivider: Bool,
+        artImage: NSImage,
+        iconSize: CGFloat,
+        appName: String,
+        windowTitle: String?,
+        isMinimized: Bool,
+        slotSize: CGSize,
+        slotH: CGFloat,
+        maxTextWidth: CGFloat,
+        isDark: Bool,
+        isInitialMount: Bool
+    ) {
+        var needsContentLayout = isInitialMount
+        var needsIconRefresh = isInitialMount
+
+        if artImage !== lastArtImage {
+            lastArtImage = artImage
+            needsIconRefresh = true
+        }
+
+        if abs(iconSize - lastIconSize) >= 0.25 {
+            lastIconSize = iconSize
+            needsContentLayout = true
+            needsIconRefresh = true
+        }
+
+        let nameFontSize: CGFloat = slotH >= 150 ? 14 : 12.5
+        let prevNameFontSize: CGFloat = lastSlotH >= 150 ? 14 : 12.5
+        if appName != lastAppName || isInitialMount || nameFontSize != prevNameFontSize {
+            lastAppName = appName
+            appNameLabel.font = .systemFont(ofSize: nameFontSize, weight: .semibold)
+            appNameLabel.stringValue = appName
+            needsContentLayout = true
+        }
+
+        let titleMaxLines = slotH >= 180 ? 2 : 1
+        let prevTitleMaxLines = lastSlotH >= 180 ? 2 : 1
+        if windowTitle != lastWindowTitle || isInitialMount || titleMaxLines != prevTitleMaxLines {
+            lastWindowTitle = windowTitle
+            if let windowTitle {
+                windowTitleLabel.isHidden = false
+                windowTitleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+                windowTitleLabel.maximumNumberOfLines = titleMaxLines
+                windowTitleLabel.usesSingleLineMode = (titleMaxLines == 1)
+                windowTitleLabel.lineBreakMode = titleMaxLines == 1 ? .byTruncatingMiddle : .byWordWrapping
+                windowTitleLabel.stringValue = windowTitle
+            } else {
+                windowTitleLabel.isHidden = true
+                windowTitleLabel.stringValue = ""
             }
+            needsContentLayout = true
+        }
 
-            if isMinimized {
-                Text("已最小化")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(StageColors.textSecondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(StageColors.subtleTrack)
-                    )
+        if isMinimized != lastIsMinimized || isInitialMount {
+            lastIsMinimized = isMinimized
+            minimizedPill.isHidden = !isMinimized
+            needsContentLayout = true
+        }
+
+        if abs(slotH - lastSlotH) >= 0.5 || abs(maxTextWidth - lastMaxTextWidth) >= 0.5 {
+            lastSlotH = slotH
+            lastMaxTextWidth = maxTextWidth
+            needsContentLayout = true
+        }
+
+        if lastIsDark != isDark {
+            lastIsDark = isDark
+            updateAppearanceColors()
+        }
+
+        updateBackingScale()
+        if needsIconRefresh {
+            refreshIconContentsIfNeeded()
+        }
+
+        let effectiveSize: CGSize
+        if slotSize.width > 1 && slotSize.height > 1 {
+            effectiveSize = slotSize
+        } else if bounds.size.width > 1 && bounds.size.height > 1 {
+            effectiveSize = bounds.size
+        } else {
+            effectiveSize = CGSize(width: max(20, frame.width), height: max(20, frame.height))
+        }
+        if needsContentLayout || lastLayoutSize != effectiveSize {
+            layoutAnimatedContent(in: effectiveSize)
+        }
+
+        if isDraggingDivider {
+            currentPhase = .presented
+            lastTransitionToken = transition.token
+            snapLayerState(scale: 1.0, opacity: 1.0, in: effectiveSize)
+            return
+        }
+
+        if isInitialMount || lastTransitionToken != transition.token {
+            let previousPhase = currentPhase
+            currentPhase = transition.phase
+            lastTransitionToken = transition.token
+            applyPhaseTransition(
+                from: previousPhase,
+                to: transition.phase,
+                animated: !isInitialMount && transition.animated && !MotionPolicy.reduced,
+                slotIndex: slotIndex,
+                size: effectiveSize
+            )
+        }
+    }
+
+    private func updateBackingScale() {
+        let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        if iconLayer.contentsScale != scale {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            iconLayer.contentsScale = scale
+            animatedContainer.layer?.contentsScale = scale
+            CATransaction.commit()
+            refreshIconContentsIfNeeded()
+        }
+    }
+
+    /// 用 CoreGraphics `.high` 高质量重采样到目标物理像素尺寸，消除 256px 源图经默认双线性缩放产生的边缘锐化与锯齿。
+    private func refreshIconContentsIfNeeded() {
+        guard let artImage = lastArtImage else { return }
+        let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        let targetPx = max(32, Int((max(24, lastIconSize) * scale).rounded()))
+        if lastRenderedArtImage === artImage,
+           lastRenderedIconPixelSize == targetPx,
+           iconLayer.contents != nil {
+            return
+        }
+        lastRenderedArtImage = artImage
+        lastRenderedIconPixelSize = targetPx
+
+        let resolvedContents: Any
+        if let src = artImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            if src.width == targetPx && src.height == targetPx {
+                resolvedContents = src
+            } else {
+                resolvedContents = Self.resampleIcon(src, targetPixelSize: targetPx) ?? src
+            }
+        } else {
+            resolvedContents = artImage
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        iconLayer.contents = resolvedContents
+        CATransaction.commit()
+    }
+
+    private static func resampleIcon(_ source: CGImage, targetPixelSize: Int) -> CGImage? {
+        let size = max(1, targetPixelSize)
+        let colorSpace = (source.colorSpace?.model == .rgb ? source.colorSpace : nil)
+            ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard let colorSpace,
+              let ctx = CGContext(
+                  data: nil,
+                  width: size,
+                  height: size,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(source, in: CGRect(x: 0, y: 0, width: size, height: size))
+        return ctx.makeImage()
+    }
+
+    private func updateAppearanceColors() {
+        let dark = lastIsDark ?? (effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        let primaryNS = dark
+            ? NSColor(white: 1, alpha: 0.95)
+            : NSColor(srgbRed: 22 / 255, green: 22 / 255, blue: 28 / 255, alpha: 0.92)
+        let secondaryNS = dark
+            ? NSColor(white: 1, alpha: 0.62)
+            : NSColor(srgbRed: 22 / 255, green: 22 / 255, blue: 28 / 255, alpha: 0.56)
+        let trackCG = (dark ? NSColor(white: 1, alpha: 0.08) : NSColor.black.withAlphaComponent(0.07)).cgColor
+
+        appNameLabel.textColor = primaryNS
+        windowTitleLabel.textColor = secondaryNS
+        minimizedLabel.textColor = secondaryNS
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        minimizedPill.layer?.backgroundColor = trackCG
+        CATransaction.commit()
+    }
+
+    private func layoutAnimatedContent(in size: CGSize) {
+        guard size.width > 1, size.height > 1 else { return }
+        lastLayoutSize = size
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let layer = animatedContainer.layer
+        let hasActiveAnim = (layer?.animation(forKey: Self.animTransformKey) != nil)
+        if !hasActiveAnim {
+            layer?.transform = CATransform3DIdentity
+        }
+        if animatedContainer.frame.size != size || animatedContainer.frame.origin != .zero {
+            animatedContainer.frame = CGRect(origin: .zero, size: size)
+        }
+
+        let topPad: CGFloat = 20
+        let bottomPad: CGFloat = 10
+        let textW = max(40, min(lastMaxTextWidth, size.width - 24))
+        let iconSz = max(24, lastIconSize)
+
+        let nameSize = appNameLabel.sizeThatFits(NSSize(width: textW, height: 24))
+        let nameH = ceil(max(15, min(22, nameSize.height)))
+
+        var titleH: CGFloat = 0
+        if !windowTitleLabel.isHidden {
+            let maxLines = lastSlotH >= 180 ? 2 : 1
+            let measured = windowTitleLabel.sizeThatFits(NSSize(width: textW, height: maxLines == 2 ? 36 : 18))
+            titleH = ceil(min(maxLines == 2 ? 32 : 16, max(13, measured.height)))
+        }
+
+        var pillSize = CGSize.zero
+        if !minimizedPill.isHidden {
+            let labelSize = minimizedLabel.sizeThatFits(NSSize(width: textW, height: 18))
+            pillSize = CGSize(width: ceil(labelSize.width) + 14, height: ceil(labelSize.height) + 4)
+        }
+
+        var totalH = iconSz + 8 + nameH
+        if titleH > 0 { totalH += 3 + titleH }
+        if pillSize.height > 0 { totalH += 8 + pillSize.height }
+
+        let availH = max(0, size.height - topPad - bottomPad)
+        let stackBottomY = bottomPad + (availH - totalH) * 0.5
+        let stackTopY = stackBottomY + totalH
+        let midX = size.width * 0.5
+
+        // 非翻转坐标：从上往下依次摆放 图标 → 应用名 → 窗口标题 → 已最小化胶囊
+        var cursorTop = stackTopY
+
+        let iconBottom = (cursorTop - iconSz).rounded()
+        iconView.frame = CGRect(
+            x: (midX - iconSz * 0.5).rounded(),
+            y: iconBottom,
+            width: iconSz,
+            height: iconSz
+        )
+        cursorTop = iconBottom - 8
+
+        let nameBottom = (cursorTop - nameH).rounded()
+        appNameLabel.frame = CGRect(
+            x: (midX - textW * 0.5).rounded(),
+            y: nameBottom,
+            width: textW.rounded(),
+            height: nameH
+        )
+        cursorTop = nameBottom
+
+        if titleH > 0 {
+            cursorTop -= 3
+            let titleBottom = (cursorTop - titleH).rounded()
+            windowTitleLabel.frame = CGRect(
+                x: (midX - textW * 0.5).rounded(),
+                y: titleBottom,
+                width: textW.rounded(),
+                height: titleH
+            )
+            cursorTop = titleBottom
+        }
+
+        if pillSize.height > 0 {
+            cursorTop -= 8
+            let pillBottom = (cursorTop - pillSize.height).rounded()
+            minimizedPill.frame = CGRect(
+                x: (midX - pillSize.width * 0.5).rounded(),
+                y: pillBottom,
+                width: pillSize.width,
+                height: pillSize.height
+            )
+            minimizedLabel.frame = CGRect(
+                x: 7,
+                y: 2,
+                width: max(0, pillSize.width - 14),
+                height: max(0, pillSize.height - 4)
+            )
+        }
+
+        if !hasActiveAnim {
+            let anchor = layer?.anchorPoint ?? .zero
+            switch currentPhase {
+            case .preEnter:
+                layer?.transform = Self.centeredScale(Self.preEnterScale, in: size, anchorPoint: anchor)
+                layer?.opacity = Self.preEnterOpacity
+            case .presented:
+                layer?.transform = CATransform3DIdentity
+                layer?.opacity = 1.0
+            case .exiting:
+                layer?.transform = Self.centeredScale(Self.exitingScale, in: size, anchorPoint: anchor)
+                layer?.opacity = 0.0
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 20)
-        .padding(.bottom, 10)
-        .compositingGroup()
-        .scaleEffect(depthScale, anchor: .center)
-        .opacity(depthOpacity)
-        .animation(anim, value: phase)
-        .allowsHitTesting(false)
+        CATransaction.commit()
+    }
+
+    private func applyPhaseTransition(
+        from previous: StageDepthPhase,
+        to next: StageDepthPhase,
+        animated: Bool,
+        slotIndex: Int,
+        size: CGSize
+    ) {
+        guard let layer = animatedContainer.layer else { return }
+
+        switch next {
+        case .preEnter:
+            snapLayerState(scale: Self.preEnterScale, opacity: Self.preEnterOpacity, in: size)
+
+        case .presented:
+            guard animated else {
+                snapLayerState(scale: 1.0, opacity: 1.0, in: size)
+                return
+            }
+            let fromTransform: CATransform3D = {
+                if previous == .preEnter {
+                    return Self.centeredScale(Self.preEnterScale, in: size, anchorPoint: layer.anchorPoint)
+                }
+                return layer.presentation()?.transform ?? layer.transform
+            }()
+            let fromOpacity: Float = {
+                if previous == .preEnter {
+                    return Self.preEnterOpacity
+                }
+                return layer.presentation()?.opacity ?? layer.opacity
+            }()
+            let toTransform = CATransform3DIdentity
+            let toOpacity: Float = 1.0
+            let delay = Double(max(0, min(slotIndex, 5))) * 0.012
+            let beginTime = delay > 0 ? (layer.convertTime(CACurrentMediaTime(), from: nil) + delay) : 0
+
+            let transformAnim = CASpringAnimation(keyPath: "transform")
+            transformAnim.mass = 1.0
+            transformAnim.stiffness = Self.springStiffness
+            transformAnim.damping = Self.springDamping
+            transformAnim.initialVelocity = 0
+            transformAnim.fromValue = NSValue(caTransform3D: fromTransform)
+            transformAnim.toValue = NSValue(caTransform3D: toTransform)
+            transformAnim.duration = transformAnim.settlingDuration
+            if beginTime > 0 {
+                transformAnim.beginTime = beginTime
+                transformAnim.fillMode = .backwards
+            }
+            transformAnim.isRemovedOnCompletion = true
+
+            let opacityAnim = CASpringAnimation(keyPath: "opacity")
+            opacityAnim.mass = 1.0
+            opacityAnim.stiffness = Self.springStiffness
+            opacityAnim.damping = Self.springDamping
+            opacityAnim.initialVelocity = 0
+            opacityAnim.fromValue = fromOpacity
+            opacityAnim.toValue = toOpacity
+            opacityAnim.duration = opacityAnim.settlingDuration
+            if beginTime > 0 {
+                opacityAnim.beginTime = beginTime
+                opacityAnim.fillMode = .backwards
+            }
+            opacityAnim.isRemovedOnCompletion = true
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: Self.animTransformKey)
+            layer.removeAnimation(forKey: Self.animOpacityKey)
+            layer.transform = toTransform
+            layer.opacity = toOpacity
+            CATransaction.commit()
+
+            layer.add(transformAnim, forKey: Self.animTransformKey)
+            layer.add(opacityAnim, forKey: Self.animOpacityKey)
+
+        case .exiting:
+            guard animated else {
+                snapLayerState(scale: Self.exitingScale, opacity: 0.0, in: size)
+                return
+            }
+            let fromTransform = layer.presentation()?.transform ?? layer.transform
+            let fromOpacity = layer.presentation()?.opacity ?? layer.opacity
+            let toTransform = Self.centeredScale(Self.exitingScale, in: size, anchorPoint: layer.anchorPoint)
+            let toOpacity: Float = 0.0
+
+            let transformAnim = CABasicAnimation(keyPath: "transform")
+            transformAnim.fromValue = NSValue(caTransform3D: fromTransform)
+            transformAnim.toValue = NSValue(caTransform3D: toTransform)
+            transformAnim.duration = 0.14
+            transformAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            transformAnim.isRemovedOnCompletion = true
+
+            let opacityAnim = CABasicAnimation(keyPath: "opacity")
+            opacityAnim.fromValue = fromOpacity
+            opacityAnim.toValue = toOpacity
+            opacityAnim.duration = 0.14
+            opacityAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            opacityAnim.isRemovedOnCompletion = true
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: Self.animTransformKey)
+            layer.removeAnimation(forKey: Self.animOpacityKey)
+            layer.transform = toTransform
+            layer.opacity = toOpacity
+            CATransaction.commit()
+
+            layer.add(transformAnim, forKey: Self.animTransformKey)
+            layer.add(opacityAnim, forKey: Self.animOpacityKey)
+        }
+    }
+
+    private func snapLayerState(scale: CGFloat, opacity: Float, in size: CGSize) {
+        guard let layer = animatedContainer.layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeAnimation(forKey: Self.animTransformKey)
+        layer.removeAnimation(forKey: Self.animOpacityKey)
+        layer.transform = scale == 1.0 ? CATransform3DIdentity : Self.centeredScale(scale, in: size, anchorPoint: layer.anchorPoint)
+        layer.opacity = opacity
+        CATransaction.commit()
+    }
+
+    private static func centeredScale(_ s: CGFloat, in size: CGSize, anchorPoint: CGPoint) -> CATransform3D {
+        var t = CATransform3DMakeScale(s, s, 1.0)
+        t.m41 = (0.5 - anchorPoint.x) * size.width * (1.0 - s)
+        t.m42 = (0.5 - anchorPoint.y) * size.height * (1.0 - s)
+        return t
     }
 }
 

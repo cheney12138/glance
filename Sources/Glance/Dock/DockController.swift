@@ -962,6 +962,7 @@ final class DockController: ObservableObject {
         Task.detached(priority: .userInitiated) {
             let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
             let candidates = needsCandidates ? DockAppsProvider.computeCandidates() : nil
+            if !needsCandidates { _ = DockAppsProvider.refreshNativePinnedApps() }
             let running = DockAppsProvider.computeRunningSet()
 
             await MainActor.run { [weak self] in
@@ -977,7 +978,7 @@ final class DockController: ObservableObject {
                     updatedAt: CFAbsoluteTimeGetCurrent(),
                     isFresh: epochAtStart == self.cacheEpoch
                 )
-                self.lastOrderedGroupsByDisplay[displayID] = cleaned
+                self.lastOrderedGroupsByDisplay[displayID] = self.orderByNativeDockPreservingTail(cleaned)
 
                 guard self.peekSlotResolveGeneration == gen else { return }
                 self.peekSlotFallbackWork?.cancel()
@@ -1068,10 +1069,27 @@ final class DockController: ObservableObject {
         return result
     }
 
+    /// 仅在 `bundleID` 未命中固定区时由 `DockOrderPolicy` 按需读取真实 `bundleURL.path`，避免热路径多余 IPC。
+    static func bundlePathForNativeSort(_ group: AppGroup) -> String? {
+        guard group.pid > 0 else { return nil }
+        return NSRunningApplication(processIdentifier: group.pid)?.bundleURL?.path
+    }
+
+    /// 自动隐藏程序坞排序：开启「跟随系统程序坞顺序」时按 Finder → 原生 Dock 固定顺序 → 未固定应用保序排列；
+    /// 关闭时直接返回传入顺序（与 ⌘Tab 一致的本屏 MRU 序）。
+    func orderByNativeDockPreservingTail(_ groups: [AppGroup]) -> [AppGroup] {
+        guard Keys.isDockFollowNativeOrder else { return groups }
+        return DockOrderPolicy.ordered(
+            groups,
+            pinnedApps: DockAppsProvider.nativePinnedApps(),
+            bundleID: \.bundleID,
+            bundlePath: Self.bundlePathForNativeSort
+        )
+    }
+
     /// 统一「运行名单 + 启动占位」的排序口径（探头预判、0ms 热开、55ms 兜底、真枚举落定四处完全一致）：
-    /// - 常驻模式：保持按屏稳定追加顺序（`stableOrderedPreview` / `mergeAlwaysOnStableOrder`）；
-    /// - 自动隐藏模式：统一走 `WindowEnumerator.orderByMRU`，让已记住 `ScreenRecency` 的启动中应用从第 0 帧就排在真实 MRU 槽位，
-    ///   不再先盲目塞到环尾跳动、唤出 Dock 后再突然跨槽位移。
+    /// - 常驻模式：保持原生 Dock 前缀 + 按屏稳定追加尾部顺序（`stableOrderedPreview` / `mergeAlwaysOnStableOrder`）；
+    /// - 自动隐藏模式：先走 `WindowEnumerator.orderByMRU` 确定未固定应用的本屏 MRU 序，再按原生 Dock 顺序收口。
     func orderedGroupsWithLaunching(
         base: [AppGroup],
         on screen: NSScreen,
@@ -1084,7 +1102,8 @@ final class DockController: ObservableObject {
                 ? mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: displayID)
                 : stableOrderedPreview(fresh: withLaunching, displayID: displayID)
         }
-        return WindowEnumerator.orderByMRU(withLaunching, on: screen)
+        let mru = WindowEnumerator.orderByMRU(withLaunching, on: screen)
+        return orderByNativeDockPreservingTail(mru)
     }
 
     func isLaunchingPlaceholderGroup(_ group: AppGroup, launchingSet: Set<String>) -> Bool {
@@ -1246,9 +1265,18 @@ final class DockController: ObservableObject {
     }
 
     private func stableOrderedPreview(fresh: [AppGroup], displayID: CGDirectDisplayID) -> [AppGroup] {
-        guard let existingPIDs = alwaysOnStableOrderByDisplay[displayID], !existingPIDs.isEmpty else {
-            return fresh
+        let existingPIDs = alwaysOnStableOrderByDisplay[displayID] ?? []
+        if Keys.isDockFollowNativeOrder {
+            return DockOrderPolicy.mergeAlwaysOnNativeOrder(
+                existingIDs: existingPIDs,
+                fresh: fresh,
+                pinnedApps: DockAppsProvider.nativePinnedApps(),
+                id: \.pid,
+                bundleID: \.bundleID,
+                bundlePath: Self.bundlePathForNativeSort
+            )
         }
+        guard !existingPIDs.isEmpty else { return fresh }
         let orderedPIDs = DockAlwaysOnPolicy.mergeStableOrder(
             existingIDs: existingPIDs,
             freshIDs: fresh.map(\.pid)
@@ -1256,6 +1284,76 @@ final class DockController: ObservableObject {
         var byPID: [pid_t: AppGroup] = [:]
         for g in fresh where byPID[g.pid] == nil { byPID[g.pid] = g }
         return orderedPIDs.compactMap { byPID[$0] }
+    }
+
+    /// 设置页切换「跟随系统程序坞顺序」后立即重排：清空各屏历史槽位表并按最新开关即时落地。
+    func reloadSortOrderConfiguration() {
+        alwaysOnStableOrderByDisplay.removeAll()
+        lastOrderedGroupsByDisplay.removeAll()
+        pendingAlwaysOnGroups = nil
+        pendingAlwaysOnLaunchables = nil
+
+        let followNative = Keys.isDockFollowNativeOrder
+        let applyVisibleIfNeeded: () -> Void = { [weak self] in
+            guard let self else { return }
+            let unlaunched = DockAppsProvider.launchables(excluding: self.effectiveRunningSet())
+            if self.isShowingPersistentStrip,
+               let displayID = self.alwaysOnDisplayID ?? self.activeDisplayID,
+               let screen = self.activeScreen ?? Self.screen(for: displayID) {
+                let rawBase = self.filterAliveGroups(self.freshGroupsByDisplay[displayID]?.groups ?? self.groups)
+                let mruBase = WindowEnumerator.orderByMRU(rawBase, on: screen)
+                let unfiltered = self.orderedGroupsWithLaunching(
+                    base: mruBase,
+                    on: screen,
+                    displayID: displayID,
+                    commitAlwaysOnOrder: true
+                )
+                self.lastOrderedGroupsByDisplay[displayID] = unfiltered
+                let partitioned = self.applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
+                let hoveredPIDNow: pid_t? = self.hoveredAppIndex.flatMap { self.groups.indices.contains($0) ? self.groups[$0].pid : nil }
+                let hoveredBundleNow: String? = self.hoveredAppIndex.flatMap { self.groups.indices.contains($0) ? self.groups[$0].bundleID?.lowercased() : nil }
+                self.transitionVisibleStripGroups(to: partitioned.groups, launchables: partitioned.launchables)
+                self.reconcileHoverAfterGroupsChange(
+                    previousHoveredPID: hoveredPIDNow,
+                    previousHoveredBundleID: hoveredBundleNow,
+                    on: screen
+                )
+                self.refreshAlwaysOnGroupsSoon(includeCandidates: false)
+                return
+            }
+            if self.isVisible && !self.isExitingStrip,
+               let displayID = self.activeDisplayID,
+               let screen = self.activeScreen ?? Self.screen(for: displayID) {
+                let rawBase = self.filterAliveGroups(self.freshGroupsByDisplay[displayID]?.groups ?? self.groups)
+                let unfiltered = self.orderedGroupsWithLaunching(
+                    base: rawBase,
+                    on: screen,
+                    displayID: displayID
+                )
+                self.lastOrderedGroupsByDisplay[displayID] = unfiltered
+                let partitioned = self.applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
+                let hoveredPIDNow: pid_t? = self.hoveredAppIndex.flatMap { self.groups.indices.contains($0) ? self.groups[$0].pid : nil }
+                let hoveredBundleNow: String? = self.hoveredAppIndex.flatMap { self.groups.indices.contains($0) ? self.groups[$0].bundleID?.lowercased() : nil }
+                self.transitionVisibleStripGroups(to: partitioned.groups, launchables: partitioned.launchables)
+                self.reconcileHoverAfterGroupsChange(
+                    previousHoveredPID: hoveredPIDNow,
+                    previousHoveredBundleID: hoveredBundleNow,
+                    on: screen
+                )
+                self.refreshVisibleAutoHideGroupsSoon(includeCandidates: false)
+            }
+        }
+
+        if followNative {
+            Task.detached(priority: .userInitiated) {
+                _ = DockAppsProvider.refreshNativePinnedApps()
+                await MainActor.run {
+                    applyVisibleIfNeeded()
+                }
+            }
+        } else {
+            applyVisibleIfNeeded()
+        }
     }
 
     /// 读取当前所有屏幕上 `layer == 0` 的可见候选窗口 ID 集合（纯 WindowServer 查询，零 AX/零 XPC，~0.2ms）。
@@ -1365,6 +1463,7 @@ final class DockController: ObservableObject {
             let sigWIDs = Self.captureOnScreenLayer0WIDs()
             let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
             let candidates = needsCandidates ? DockAppsProvider.computeCandidates() : nil
+            if !needsCandidates { _ = DockAppsProvider.refreshNativePinnedApps() }
             let running = DockAppsProvider.computeRunningSet()
 
             await MainActor.run { [weak self] in
@@ -1405,7 +1504,11 @@ final class DockController: ObservableObject {
         on screen: NSScreen
     ) {
         guard isVisible, !isShowingPersistentStrip, !isExitingStrip else { return }
-        let unfiltered = appendingLaunchingPlaceholders(to: ordered)
+        let unfiltered = orderedGroupsWithLaunching(
+            base: ordered,
+            on: screen,
+            displayID: activeDisplayID
+        )
         if let displayID = activeDisplayID {
             lastOrderedGroupsByDisplay[displayID] = unfiltered
         }
@@ -1626,7 +1729,7 @@ final class DockController: ObservableObject {
             refreshVisibleAutoHideGroupsSoon(includeCandidates: true)
         }
 
-        let updated = appendingLaunchingPlaceholders(to: kept)
+        let updated = orderByNativeDockPreservingTail(appendingLaunchingPlaceholders(to: kept))
         guard updated.map(\.pid) != groups.map(\.pid) else {
             launchables = newLaunchables
             if oldHasToggle != showsTailToggleButton,
@@ -1766,7 +1869,7 @@ final class DockController: ObservableObject {
                         updatedAt: CFAbsoluteTimeGetCurrent(),
                         isFresh: true
                     )
-                    self.lastOrderedGroupsByDisplay[displayID] = cleaned
+                    self.lastOrderedGroupsByDisplay[displayID] = self.orderByNativeDockPreservingTail(cleaned)
                 }
                 // ★★ 2026-11-27:贴边唤起的 `open` 正在等名单（兜底还没吐）⇒ 直接把预热结果交接过去，
                 //   省掉一趟重复枚举 + 90ms 兜底的卡顿 ✓
@@ -1912,6 +2015,7 @@ final class DockController: ObservableObject {
                         return
                     }
                     let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
+                    _ = DockAppsProvider.refreshNativePinnedApps()
                     let running = DockAppsProvider.computeRunningSet()
 
                     await MainActor.run { [weak self] in
@@ -2439,7 +2543,7 @@ final class DockController: ObservableObject {
                         updatedAt: updatedAt,
                         isFresh: true
                     )
-                    self.lastOrderedGroupsByDisplay[displayID] = alive
+                    self.lastOrderedGroupsByDisplay[displayID] = self.orderByNativeDockPreservingTail(alive)
                 }
             }
         }

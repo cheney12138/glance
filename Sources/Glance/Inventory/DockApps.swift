@@ -288,10 +288,38 @@ enum DockAppsProvider {
     ///   (若留在 `@MainActor` 里,后台任务就调不了它 ✗,只能丢回主线程 ⇒ 又把卡顿请回来了 ✗)
     ///   读写口径:`candidates()/storeCandidates()` 只在主线程调 ✓;后台线程只跑
     ///   `computeCandidates()`(纯函数、不碰缓存 ✓)⇒ 没有交叉访问 ✓
-    /// 缓存锁：保护 `candidateCache` / `runningCache` / `observingRunning` 的跨线程并发读写，
+    /// 缓存锁：保护 `candidateCache` / `runningCache` / `nativePinnedAppsCache` / `observingRunning` 的跨线程并发读写，
     /// 避免 PanelController / DockController 与后台预热并发读写触发数据竞争。
     private nonisolated static let cacheLock = NSLock()
     nonisolated(unsafe) private static var candidateCache: [LaunchableApp]?
+    nonisolated(unsafe) private static var nativePinnedAppsCache: [DockApps.PinnedApp]?
+
+    /// 读取系统原生 Dock（`com.apple.dock` 的 `persistent-apps`）固定应用列表的轻量只读缓存：
+    /// 不加载图标、不受未启动白/黑名单过滤；冷读零 `CFPreferencesAppSynchronize`，保证主线程首次读取 < 0.05ms。
+    nonisolated static func nativePinnedApps() -> [DockApps.PinnedApp] {
+        cacheLock.lock()
+        let cached = nativePinnedAppsCache
+        cacheLock.unlock()
+        if let cached { return cached }
+        let raw = CFPreferencesCopyAppValue("persistent-apps" as CFString, "com.apple.dock" as CFString)
+        let parsed = DockApps.parse(persistentApps: raw)
+        cacheLock.lock()
+        nativePinnedAppsCache = parsed
+        cacheLock.unlock()
+        return parsed
+    }
+
+    /// 供后台枚举线程调用：先同步 `com.apple.dock` 域以感知跨进程拖改顺序，再刷新原生固定应用缓存。
+    @discardableResult
+    nonisolated static func refreshNativePinnedApps() -> [DockApps.PinnedApp] {
+        _ = CFPreferencesAppSynchronize("com.apple.dock" as CFString)
+        let raw = CFPreferencesCopyAppValue("persistent-apps" as CFString, "com.apple.dock" as CFString)
+        let parsed = DockApps.parse(persistentApps: raw)
+        cacheLock.lock()
+        nativePinnedAppsCache = parsed
+        cacheLock.unlock()
+        return parsed
+    }
 
     nonisolated static func invalidateCandidates() {
         cacheLock.lock()
@@ -322,11 +350,11 @@ enum DockAppsProvider {
     /// 真正那份重活的入口:供**后台任务**调用 ✓ ⇒ 它不碰缓存字段本身(无共享可变状态 ✓)
     /// ⚠️ 自 2026-10-09 起**不再包含** "减掉在跑的" —— 那一减改到 `runningSet()`(见下面那段病例)
     nonisolated static func computeCandidates() -> [LaunchableApp] {
-        let raw = CFPreferencesCopyAppValue("persistent-apps" as CFString, "com.apple.dock" as CFString)
+        let pinnedApps = refreshNativePinnedApps()
         let blacklist = Set(blacklist)
         var out: [LaunchableApp] = []
         var seen = Set<String>()
-        for pinned in DockApps.parse(persistentApps: raw) {
+        for pinned in pinnedApps {
             let resolvedBundleID = pinned.bundleID
                 ?? Bundle(url: URL(fileURLWithPath: pinned.path))?.bundleIdentifier
             let bid = resolvedBundleID ?? pinned.path

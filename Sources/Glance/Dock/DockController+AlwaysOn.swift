@@ -313,8 +313,8 @@ extension DockController {
     /// 把「上一轮的槽位顺序」与「这一轮扫到的集合」合并成**不跳变**的常驻顺序。
     ///
     /// 常驻条带每隔几秒就可能刷新一次（激活 App / 换屏 / 启退通知都能触发）——
-    /// 每次都按新扫描结果重排，用户会看到图标自己挪位置 ✗。规则：**老的相对顺序尽量留着，
-    /// 退出的移除，新开的追加到末尾**（纯函数在核里：`DockAlwaysOnPolicy.mergeStableOrder` ✓）。
+    /// 每次都按新扫描结果重排，用户会看到图标自己挪位置 ✗。规则：**Finder 固定第 1，原生 Dock 固定应用按原生顺序，
+    /// 其余未固定应用老的相对顺序尽量留着、退出的移除、新开的追加到末尾**（纯函数在核里：`DockOrderPolicy.mergeAlwaysOnNativeOrder` ✓）。
     ///
     /// - Parameter fallbackBase: 优先用它当「上一轮」（交互期间 `groups` 可能已局部更新）；
     ///   为空时用按屏记的 `alwaysOnStableOrderByDisplay` ✓
@@ -350,18 +350,28 @@ extension DockController {
             existingPIDs = stored.map { syntheticToRealPID[$0] ?? $0 }
         }
 
-        let orderedPIDs = DockAlwaysOnPolicy.mergeStableOrder(
-            existingIDs: existingPIDs,
-            freshIDs: fresh.map(\.pid)
-        )
-
-        // 按稳定槽位从**这一轮**的 fresh 里取（确保 windows / metadata 都是最新的，只有位置稳定）✓
-        var byPID: [pid_t: AppGroup] = [:]
-        byPID.reserveCapacity(fresh.count)
-        for group in fresh where byPID[group.pid] == nil {
-            byPID[group.pid] = group
+        let merged: [AppGroup]
+        if Keys.isDockFollowNativeOrder {
+            merged = DockOrderPolicy.mergeAlwaysOnNativeOrder(
+                existingIDs: existingPIDs,
+                fresh: fresh,
+                pinnedApps: DockAppsProvider.nativePinnedApps(),
+                id: \.pid,
+                bundleID: \.bundleID,
+                bundlePath: Self.bundlePathForNativeSort
+            )
+        } else {
+            let orderedPIDs = DockAlwaysOnPolicy.mergeStableOrder(
+                existingIDs: existingPIDs,
+                freshIDs: fresh.map(\.pid)
+            )
+            var byPID: [pid_t: AppGroup] = [:]
+            byPID.reserveCapacity(fresh.count)
+            for group in fresh where byPID[group.pid] == nil {
+                byPID[group.pid] = group
+            }
+            merged = orderedPIDs.compactMap { byPID[$0] }
         }
-        let merged = orderedPIDs.compactMap { byPID[$0] }
 
         // 空名单（枚举暂时没料）不覆盖旧槽位，避免下一次扫描从零开始又跳一遍 ✓
         if !merged.isEmpty {
@@ -473,7 +483,7 @@ extension DockController {
             )
             lastOrderedGroupsByDisplay[displayID] = merged
         } else {
-            merged = orderedWithLaunching
+            merged = orderByNativeDockPreservingTail(orderedWithLaunching)
         }
         let partitioned = applyWindowlessPartition(ordered: merged, unlaunched: newLaunchables)
 
@@ -573,7 +583,7 @@ extension DockController {
             )
             lastOrderedGroupsByDisplay[displayID] = merged
         } else {
-            merged = updated
+            merged = orderByNativeDockPreservingTail(updated)
         }
         let partitioned = applyWindowlessPartition(ordered: merged, unlaunched: unlaunched)
 
@@ -1175,7 +1185,7 @@ extension DockController {
             unfiltered = mergeAlwaysOnStableOrder(fresh: withLaunching, displayID: resolvedDisplayID)
             lastOrderedGroupsByDisplay[resolvedDisplayID] = unfiltered
         } else {
-            unfiltered = withLaunching
+            unfiltered = orderByNativeDockPreservingTail(withLaunching)
         }
         let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
         groups = partitioned.groups
@@ -1415,6 +1425,7 @@ extension DockController {
             let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
             // 只有真要的时候才碰 Dock plist / LaunchServices（同步 IO + Bundle 解析，很贵）
             let candidates = needsCandidates ? DockAppsProvider.computeCandidates() : nil
+            if !needsCandidates { _ = DockAppsProvider.refreshNativePinnedApps() }
             let running = DockAppsProvider.computeRunningSet()
 
             await MainActor.run { [weak self] in

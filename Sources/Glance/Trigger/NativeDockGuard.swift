@@ -67,8 +67,9 @@ final class NativeDockGuard {
     private nonisolated(unsafe) var postMissionControlWorkItems: [DispatchWorkItem] = []
 
     private nonisolated static let safetyTimerIntervalSeconds: TimeInterval = 3.0
-    private nonisolated static let edgeContactThrottleSeconds: CFAbsoluteTime = 0.3
-    private nonisolated static let intrusionConfirmDelaySeconds: TimeInterval = 0.22
+    /// 必须大于边缘接触首拍/次拍探针延迟（0.18s / 0.42s），彻底消除持续移鼠标时探针被反复取消饿死的竞态。
+    private nonisolated static let edgeContactThrottleSeconds: CFAbsoluteTime = 0.48
+    private nonisolated static let intrusionConfirmDelaySeconds: TimeInterval = 0.20
     private nonisolated static let autoHideRestoreVerifyDelaySeconds: TimeInterval = 0.35
     private nonisolated static let manualToggleConfirmDelaySeconds: TimeInterval = 0.20
     private nonisolated static let missionControlWatchIntervalSeconds: TimeInterval = 0.25
@@ -208,6 +209,11 @@ final class NativeDockGuard {
         ]
         let mask = eventTypes.reduce(CGEventMask(0)) { $0 | CGEventMask(1 << $1.rawValue) }
 
+        // ★ 2026-12-28 病例（侧边滑动疯狂掉帧）：
+        //   严禁把 120Hz `mouseMoved` / `*MouseDragged` 的 `.defaultTap` 挂到 `.cghidEventTap`！
+        //   `.cghidEventTap` 直接串在 WindowServer 硬件光标管线上，既会在后台有 CPU 波动时拖慢整机光标，
+        //   又会在边缘改写 `location` / 吞事件时与 HID 光标状态打架导致剧烈掉帧。
+        //   统一留在 `.cgSessionEventTap`，原生全屏漏弹交由后台 `probeQueue`（零鼠标热路径开销）快速自愈 ✓
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -327,9 +333,11 @@ final class NativeDockGuard {
             scheduleEdgeContactProbeThrottled()
             event.location = safePoint
             if zeroDX {
+                event.setIntegerValueField(.mouseEventDeltaX, value: 0)
                 event.setDoubleValueField(.mouseEventDeltaX, value: 0)
             }
             if zeroDY {
+                event.setIntegerValueField(.mouseEventDeltaY, value: 0)
                 event.setDoubleValueField(.mouseEventDeltaY, value: 0)
             }
             return Unmanaged.passUnretained(event)
@@ -444,7 +452,7 @@ final class NativeDockGuard {
 
     private func scheduleObserverProbes(reason: String, generation: UInt64) {
         cancelObserverProbeWorkItems()
-        let delays: [TimeInterval] = [0.6, 1.6]
+        let delays: [TimeInterval] = [0.35, 0.9, 1.8]
         observerProbeWorkItems = delays.map { delay in
             let item = DispatchWorkItem { [weak self] in
                 self?.runProbeOnQueue(reason: reason, generation: generation)
@@ -482,7 +490,9 @@ final class NativeDockGuard {
         }
         edgeContactWorkItems.removeAll()
 
-        let delays: [TimeInterval] = [0.35, 1.0]
+        // 首拍（0.18s）与次拍（0.42s）严格早于 `edgeContactThrottleSeconds`（0.48s），
+        // 保证在屏边持续晃动鼠标时依然能跑完两次连续确认（活性保证），不发生无限重置饿死。
+        let delays: [TimeInterval] = [0.18, 0.42, 0.95]
         edgeContactWorkItems = delays.map { delay in
             let item = DispatchWorkItem { [weak self] in
                 self?.runProbeOnQueue(reason: "边缘接触复核", generation: generation)

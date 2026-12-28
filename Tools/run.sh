@@ -32,6 +32,25 @@ if pgrep -f "$PATTERN" >/dev/null; then
   echo "✗ 还有实例活着：$(pgrep -f "$PATTERN" | tr '\n' ' ')"; exit 1
 fi
 
+# 若系统 Dock 刚刚重启（运行时长 < 2s），先等待其完成多屏 WallpaperAgent 绑定，
+# 避免新实例冷启动紧接着再触发 killall Dock 命中多屏壁纸竞态（内建屏黑底）。
+DOCK_PID="$(pgrep -x Dock | head -1 || true)"
+if [[ -n "$DOCK_PID" ]]; then
+  DOCK_ETIME="$(ps -o etime= -p "$DOCK_PID" 2>/dev/null | tr -d ' ' || true)"
+  DOCK_UP_SEC=""
+  if [[ "$DOCK_ETIME" =~ ^(([0-9]+)-)?(([0-9]+):)?([0-9]+):([0-9]+)$ ]]; then
+    D_DAYS="${BASH_REMATCH[2]:-0}"
+    D_HOURS="${BASH_REMATCH[4]:-0}"
+    D_MINS="${BASH_REMATCH[5]:-0}"
+    D_SECS="${BASH_REMATCH[6]:-0}"
+    DOCK_UP_SEC=$(( 10#$D_DAYS * 86400 + 10#$D_HOURS * 3600 + 10#$D_MINS * 60 + 10#$D_SECS ))
+  fi
+  if [[ -n "$DOCK_UP_SEC" && "$DOCK_UP_SEC" -lt 2 ]]; then
+    echo "  · Dock 刚重启（运行 ${DOCK_UP_SEC}s），等待 1.5s 完成多屏壁纸挂载…"
+    sleep 1.5
+  fi
+fi
+
 # ② 启新构建
 open "$APP"
 for _ in $(seq 1 32); do pgrep -f "$PATTERN" >/dev/null && break; sleep 0.25; done

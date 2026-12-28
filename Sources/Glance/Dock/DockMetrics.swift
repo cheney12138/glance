@@ -5,7 +5,7 @@ import GlanceCore
 /// Dock 替代面板的纯值度量表，复用 `PanelMetrics` 同源比例并按局部 `scale` / `trayScale` 计算。
 /// 严禁读写 `PanelMetrics.sessionCap` / `trayCap` / `trayZoom` 等全局静态状态。
 struct DockMetrics: Equatable, Sendable {
-    static let baseIconSize: CGFloat = 88
+    static let baseIconSize: CGFloat = CGFloat(DockIconSizePolicy.baseIconSizePt)
 
     /// 用户在设置中选择的程序坞条带比例（默认 56pt / 88pt ≈ 0.636，独立于 ⌘Tab 的 1.2 固定比例）。
     static var preferredStripScale: CGFloat {
@@ -35,26 +35,26 @@ struct DockMetrics: Equatable, Sendable {
 
     var iconClearance: CGFloat {
         let v = UserDefaults.standard.object(forKey: Keys.panelIconClearance) as? Double
-        return (v.map { CGFloat($0) } ?? 13) * scale
+        return max((v.map { CGFloat($0) } ?? 13) * scale, 5.0)
     }
 
     var selectionOverflow: CGFloat { icon * (iconScale - 1) / 2 }
     var iconGap: CGFloat { iconClearance + selectionOverflow }
     var pitch: CGFloat { icon + iconGap }
 
-    var rowPadX: CGFloat { 26 * scale }
-    var rowPadY: CGFloat { 22 * scale }
-    var iconLift: CGFloat { 8 * scale }
-    var puckHeight: CGFloat { icon + 22 * scale }
+    var rowPadX: CGFloat { max(26 * scale, 10.0) }
+    var rowPadY: CGFloat { max(22 * scale, 8.0) }
+    var iconLift: CGFloat { max(8 * scale, 3.0) }
+    var puckHeight: CGFloat { icon + max(22 * scale, 9.0) }
 
-    var rPanel: CGFloat { 34 * scale }
-    var rPuck: CGFloat { 24 * scale }
+    var rPanel: CGFloat { max(34 * scale, 11.0) }
+    var rPuck: CGFloat { max(24 * scale, 7.5) }
     var ghostTileRadius: CGFloat { icon * 0.225 }
 
-    var dot: CGFloat { max(4 * scale, 3) }
-    var dotGap: CGFloat { 3 * scale }
+    var dot: CGFloat { icon < 32 ? max(4 * scale, 2.4) : max(4 * scale, 3.0) }
+    var dotGap: CGFloat { max(3 * scale, 1.1) }
     var dashHeight: CGFloat { dot * 0.6 }
-    var dotBottom: CGFloat { 8.5 * scale }
+    var dotBottom: CGFloat { max(8.5 * scale, 3.4) }
     var dotLift: CGFloat { iconLift - selectionOverflow }
 
     var tally: WindowTally.Metrics {
@@ -62,8 +62,8 @@ struct DockMetrics: Equatable, Sendable {
             dot: dot,
             dashWidth: dot * 2.5,
             gap: dotGap,
-            minDot: max(2.5 * scale, 2.5),
-            minGap: 1.7 * scale
+            minDot: icon < 32 ? 2.0 : max(2.5 * scale, 2.5),
+            minGap: max(1.7 * scale, 0.9)
         )
     }
 
@@ -111,7 +111,7 @@ struct DockMetrics: Equatable, Sendable {
         return dividerAndGaps + (hasToggle ? toggleButtonSize : trashSpan)
     }
 
-    var emptyStripBodySpan: CGFloat { 156 * scale }
+    var emptyStripBodySpan: CGFloat { max(156 * scale, 76.0) }
 
     // MARK: - 托盘度量（随 `trayScale`）
 
@@ -497,7 +497,7 @@ struct DockMetrics: Equatable, Sendable {
             baseThick = baseStrip.height
         }
         let cap = min(maxLen / max(baseLen, 1), maxThick / max(baseThick, 1))
-        return min(preferredScale, max(0.32, cap))
+        return min(preferredScale, max(DockIconSizePolicy.minScale, cap))
     }
 
     static func fittedTrayScale(

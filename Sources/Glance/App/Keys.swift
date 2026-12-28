@@ -247,7 +247,7 @@ enum Keys {
     static let dockDisplayMode = "dock.displayMode"
     /// `dock.dwellMs` —— 指针贴边驻留唤起阈值（毫秒；默认 100）
     static let dockDwellMs = "dock.dwellMs"
-    /// `dock.iconSize` —— 程序坞图标目标尺寸（pt，范围 36…96，默认 56；独立于 ⌘Tab 的 120% 固定尺寸）
+    /// `dock.iconSize` —— 程序坞图标目标尺寸（pt，范围 20…96，默认 56；独立于 ⌘Tab 的 120% 固定尺寸）
     static let dockIconSize = "dock.iconSize"
     /// `dock.previewScale` —— 程序坞窗口预览尺寸百分比（范围 80…150，默认 120，与 ⌘Tab 一致）
     static let dockPreviewScale = "dock.previewScale"
@@ -257,6 +257,8 @@ enum Keys {
     static let dockAttentionEnabled = "dock.attentionEnabled"
     /// `dock.showTrash` —— 是否在程序坞末端显示废纸篓（默认开；键名源自 `GlanceCore.DockTrashPolicy.showTrashKey`）
     static let dockShowTrash = DockTrashPolicy.showTrashKey
+    /// `dock.followNativeOrder` —— 程序坞主条带是否按系统原生 Dock 顺序排列（默认开；关闭则按最近活跃顺序；键名源自 `GlanceCore.DockOrderPolicy.followNativeOrderKey`）
+    static let dockFollowNativeOrder = DockOrderPolicy.followNativeOrderKey
     /// `dock.nativeSnapshot` —— 接管前备份的原生 `com.apple.dock` 偏好快照（JSON，不暴露在设置页）
     static let dockSavedSnapshot = "dock.nativeSnapshot"
 
@@ -391,10 +393,10 @@ extension Keys {
         Double(dockDwellMsValue) / 1000.0
     }
 
-    /// 程序坞图标尺寸（pt，夹紧在 36…96，默认 56）
+    /// 程序坞图标尺寸（pt，夹紧在 20…96，默认 56）
     static var dockIconSizePt: CGFloat {
         let v = (UserDefaults.standard.object(forKey: dockIconSize) as? NSNumber)?.doubleValue
-        return CGFloat(min(max(v ?? KeyDefaults.dockIconSize, 36), 96))
+        return CGFloat(DockIconSizePolicy.clampPt(v ?? KeyDefaults.dockIconSize))
     }
 
     /// 程序坞预览窗口倍率（0.80…1.50，默认 1.20，独立于图标尺寸）
@@ -421,6 +423,11 @@ extension Keys {
     /// 程序坞是否显示废纸篓（默认开）
     static var isDockShowTrash: Bool {
         UserDefaults.standard.object(forKey: dockShowTrash) as? Bool ?? KeyDefaults.dockShowTrash
+    }
+
+    /// 程序坞主条带是否按系统原生 Dock 顺序排列（默认开；关闭则按最近活跃顺序）
+    static var isDockFollowNativeOrder: Bool {
+        DockOrderPolicy.isFollowNativeOrderEnabled()
     }
 
     /// 老用户免打扰迁移：若从未写过 `app.onboardingCompleted`，但已存在历史运行配置键，
@@ -557,7 +564,7 @@ enum KeyDefaults {
     /// 指针贴边驻留唤起阈值（毫秒）
     static let dockDwellMs = 100
     /// 程序坞图标默认尺寸（pt；作为屏幕边缘栏位比 ⌘Tab 紧凑）
-    static let dockIconSize: Double = 56
+    static let dockIconSize: Double = DockIconSizePolicy.defaultPt
     /// 程序坞预览窗口默认尺寸（百分比；120% 与 ⌘Tab 对齐，确保实时预览清晰可见）
     static let dockPreviewScale: Double = 120
     /// 程序坞预览卡片默认始终居中（与 ⌘Tab 一致）
@@ -566,6 +573,8 @@ enum KeyDefaults {
     static let dockAttentionEnabled = true
     /// 程序坞默认显示废纸篓（默认值源自 `GlanceCore.DockTrashPolicy.showTrashDefault`）
     static let dockShowTrash = DockTrashPolicy.showTrashDefault
+    /// 程序坞默认按系统原生 Dock 顺序排列（默认值源自 `GlanceCore.DockOrderPolicy.followNativeOrderDefault`）
+    static let dockFollowNativeOrder = DockOrderPolicy.followNativeOrderDefault
 
     // MARK: stage —— 上滑自由排窗工作台（Stage 1）
 

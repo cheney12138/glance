@@ -57,7 +57,8 @@ struct StageTopBarView: View {
                 cornerRadius: StageMetrics.topBarItemRadius,
                 fillOpacity: 0.15,
                 borderOpacity: 0.44,
-                showShadow: true
+                showShadow: true,
+                snapToken: controller.sessionPresentationEpoch
             )
         }
     }
@@ -188,7 +189,8 @@ struct StageTopBarView: View {
                     cornerRadius: thumbRadius,
                     fillOpacity: 0.16,
                     borderOpacity: 0.42,
-                    showShadow: false
+                    showShadow: false,
+                    snapToken: controller.sessionPresentationEpoch
                 )
             }
             .padding(2)

@@ -129,30 +129,33 @@ enum NativeGestureTakeover {
     }
 
     /// 供正常退出 / 信号退出守卫调用的兜底恢复（`waitForExit: true`，支持自重启交接跳过）。
-    nonisolated static func restoreIfNeeded(reloadDock: Bool = true) {
+    /// - Returns: `true` 表示本次确实写入并同步了偏好，但因 `reloadDock == false` 尚未重载 Dock；否则返回 `false`。
+    @discardableResult
+    nonisolated static func restoreIfNeeded(reloadDock: Bool = true) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if suppressRestoreForSelfRelaunch {
             glog("[手势接管] 自重启交接：跳过退出期还原与 killall Dock（保留原值快照由新实例无缝承接 ✓）")
-            return
+            return false
         }
-        guard markerExistsLocked() || hasRawSnapshotLocked() else { return }
-        restoreLocked(forceDefaultIfMissing: false, reloadDock: reloadDock, waitForExit: true)
+        guard markerExistsLocked() || hasRawSnapshotLocked() else { return false }
+        return restoreLocked(forceDefaultIfMissing: false, reloadDock: reloadDock, waitForExit: true)
     }
 
     /// **崩溃专用**兜底恢复：未捕获异常处理器调用，使用 `lock.try()` 绝不阻塞死锁。
     /// 拿不到锁时走无锁硬恢复：仅在确有激活接管（3 或 4 指）时精准恢复对应竖滑键与 Dock 手势键，
-    /// 同步全部 3 个域并异步 `killall Dock`。
-    nonisolated static func emergencyRestoreOnCrash() {
+    /// 同步全部 3 个域，并按 `reloadDock` 决定是否异步 `killall Dock`（绕过冷却锁）。
+    /// - Returns: `true` 表示本次确实写入并同步了偏好，但因 `reloadDock == false` 尚未重载 Dock；否则返回 `false`。
+    @discardableResult
+    nonisolated static func emergencyRestoreOnCrash(reloadDock: Bool = true) -> Bool {
         if lock.try() {
             defer { lock.unlock() }
-            guard markerExistsLocked() || hasRawSnapshotLocked() else { return }
-            restoreLocked(forceDefaultIfMissing: false, reloadDock: true, waitForExit: false)
-            return
+            guard markerExistsLocked() || hasRawSnapshotLocked() else { return false }
+            return restoreLocked(forceDefaultIfMissing: false, reloadDock: reloadDock, waitForExit: false, bypassCooldown: true)
         }
 
         let fingers = activeTargetFingers
-        guard fingers == 3 || fingers == 4 else { return }
+        guard fingers == 3 || fingers == 4 else { return false }
 
         glog("[手势接管] 崩溃兜底未取到锁（崩溃发生在持锁瞬间），改走无锁硬恢复 (targetFingers=\(fingers))")
         if fingers == 3 && !isThreeFingerDragEnabled() {
@@ -165,7 +168,10 @@ enum NativeGestureTakeover {
         CFPreferencesSetAppValue(dockMissionControlGestureKey, kCFBooleanTrue, dockDomain)
         CFPreferencesSetAppValue(dockAppExposeGestureKey, kCFBooleanTrue, dockDomain)
         synchronizeAllDomains()
-        NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: false)
+        if reloadDock {
+            NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: false, bypassCooldown: true)
+        }
+        return !reloadDock
     }
 
     // MARK: - 内部实现（需在 lock 内调用）
@@ -310,7 +316,8 @@ enum NativeGestureTakeover {
     @discardableResult
     private nonisolated static func restoreLocked(forceDefaultIfMissing: Bool,
                                                   reloadDock: Bool,
-                                                  waitForExit: Bool) -> Bool {
+                                                  waitForExit: Bool,
+                                                  bypassCooldown: Bool = false) -> Bool {
         synchronizeAllDomains()
         let snapshot = loadSnapshotLocked()
 
@@ -346,7 +353,7 @@ enum NativeGestureTakeover {
 
         if changed && syncOK {
             if reloadDock {
-                NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: waitForExit)
+                NativeDockTakeover.reloadDockProcessIfNeeded(waitForExit: waitForExit, bypassCooldown: bypassCooldown)
             }
             glog("[手势接管] 已归还调度中心上滑手势偏好 (reloadDock=\(reloadDock))")
             return !reloadDock

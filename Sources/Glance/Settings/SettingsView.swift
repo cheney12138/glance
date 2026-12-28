@@ -53,6 +53,7 @@ struct SettingsView: View {
     var onOpenOnboarding: (() -> Void)? = nil
     var onDockConfigChanged: (() -> Void)? = nil
     var onDockTrashConfigChanged: (() -> Void)? = nil
+    var onDockSortOrderConfigChanged: (() -> Void)? = nil
     var onRestoreNativeDock: (() -> Void)? = nil
     @State private var diagnosticsCopied = false
     @State private var dockRestored = false
@@ -171,6 +172,7 @@ struct SettingsView: View {
     @AppStorage(Keys.dockCenterTray) private var dockCenterTray = KeyDefaults.dockCenterTray
     @AppStorage(Keys.dockAttentionEnabled) private var dockAttentionEnabled = KeyDefaults.dockAttentionEnabled
     @AppStorage(Keys.dockShowTrash) private var dockShowTrash = KeyDefaults.dockShowTrash
+    @AppStorage(Keys.dockFollowNativeOrder) private var dockFollowNativeOrder = KeyDefaults.dockFollowNativeOrder
     @AppStorage(Keys.stageTakeoverMissionControlSwipe) private var stageTakeoverMissionControlSwipe = KeyDefaults.stageTakeoverMissionControlSwipe
     @State private var stageTakeoverAppExposeSwipe: Bool = StagePolicy.isAppExposeTakeoverEnabled()
     @AppStorage(Keys.stageSwipeFingers) private var stageSwipeFingers = KeyDefaults.stageSwipeFingers
@@ -582,9 +584,13 @@ struct SettingsView: View {
                             desc: "拖入文件丢弃或推出磁盘，右键清倒或打开。") {
                     BeamSwitch(isOn: $dockShowTrash)
                 }
+                SettingsRow(title: "跟随系统程序坞顺序",
+                            desc: "开启后主条带按系统原生程序坞顺序排列，临时打开的应用排在末尾；关闭则按最近活跃顺序排列。") {
+                    BeamSwitch(isOn: $dockFollowNativeOrder)
+                }
                 SettingsRow(title: "图标尺寸", desc: "调整程序坞图标大小，超出屏幕时自动缩放。") {
                     HStack(spacing: 8) {
-                        Slider(value: dockIconSizeBinding, in: 36...96)
+                        Slider(value: dockIconSizeBinding, in: DockIconSizePolicy.minPt...DockIconSizePolicy.maxPt)
                             .controlSize(.small)
                             .frame(width: 150)
                             .focusEffectDisabled(!SettingsTheme.showsFocusRing)
@@ -625,6 +631,13 @@ struct SettingsView: View {
             .onChange(of: dockShowTrash) { _, _ in
                 if let onDockTrashConfigChanged {
                     onDockTrashConfigChanged()
+                } else {
+                    onDockConfigChanged?()
+                }
+            }
+            .onChange(of: dockFollowNativeOrder) { _, _ in
+                if let onDockSortOrderConfigChanged {
+                    onDockSortOrderConfigChanged()
                 } else {
                     onDockConfigChanged?()
                 }
@@ -928,7 +941,10 @@ struct SettingsView: View {
     }
 
     private var dockIconSizeBinding: Binding<Double> {
-        Binding(get: { dockIconSize }, set: { dockIconSize = $0.rounded() })
+        Binding(
+            get: { DockIconSizePolicy.clampPt(dockIconSize).rounded() },
+            set: { dockIconSize = DockIconSizePolicy.clampPt($0).rounded() }
+        )
     }
 
     private var dockPreviewScaleBinding: Binding<Double> {
