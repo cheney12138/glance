@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import GlanceCore
 
@@ -17,6 +18,7 @@ enum NativeDockTakeover {
     private nonisolated static let autohideKey = "autohide" as CFString
     private nonisolated static let autohideDelayKey = "autohide-delay" as CFString
     private nonisolated static let autohideTimeModifierKey = "autohide-time-modifier" as CFString
+    private nonisolated static let digDurationKey = "digduration-duration" as CFString
     private nonisolated static let launchAnimKey = "launchanim" as CFString
     private nonisolated static let noBouncingKey = "no-bouncing" as CFString
     private nonisolated static let orientationKey = "orientation" as CFString
@@ -31,17 +33,27 @@ enum NativeDockTakeover {
     private nonisolated(unsafe) static var lastReloadTimestamp: CFAbsoluteTime = 0
     private nonisolated(unsafe) static var pendingCoalescedReload: DispatchWorkItem?
     private nonisolated(unsafe) static var pendingReloadGeneration: UInt64 = 0
+    /// 自重启标记短 TTL（秒）：超时自动失效，避免标记永驻导致后续真正退出漏还原原生 Dock。
+    private nonisolated static let selfRelaunchTTLSeconds: CFAbsoluteTime = 10.0
     /// 本进程正处于短时自重启交接（如三指驱动自愈 1s 后拉起新实例）：
-    /// 退出时跳过还原原生 Dock（保留标记与原始快照），由新实例无缝命中快路径，
+    /// 退出时在短 TTL 内跳过还原原生 Dock（保留标记与原始快照），由新实例无缝命中快路径，
     /// 彻底避免 1 秒内连续两次 `killall Dock` 令顶部菜单栏闪一下 ✓
-    private nonisolated(unsafe) static var suppressRestoreForSelfRelaunch = false
+    private nonisolated(unsafe) static var selfRelaunchMarkedAt: CFAbsoluteTime = 0
 
-    /// 供短时自重启路径（仅确认新实例 helper 已成功拉起后）调用：退出时保留接管态不触发 `killall Dock`。
+    /// 供短时自重启路径（仅确认新实例 helper 已成功拉起后）调用：退出时保留接管态不触发 `killall Dock`（10s TTL 自动失效）。
     nonisolated static func markSelfRelaunching() {
         lock.lock()
-        suppressRestoreForSelfRelaunch = true
+        selfRelaunchMarkedAt = CFAbsoluteTimeGetCurrent()
         lock.unlock()
         NativeGestureTakeover.markSelfRelaunching()
+    }
+
+    /// 清除自重启跳过还原标记，并级联清理手势接管标记。
+    nonisolated static func clearSelfRelaunching() {
+        lock.lock()
+        selfRelaunchMarkedAt = 0
+        lock.unlock()
+        NativeGestureTakeover.clearSelfRelaunching()
     }
 
     // MARK: - 公开入口
@@ -50,34 +62,47 @@ enum NativeDockTakeover {
     /// - Returns: `true` 表示本次确实触发（或合并调度）了 Dock 重载；否则返回 `false`。
     @discardableResult
     static func apply(enabled: Bool, glancePosition: DockPosition = Keys.currentDockPosition) -> Bool {
+        let shouldReload: Bool
         lock.lock()
-        defer { lock.unlock() }
         if enabled {
-            // ★ 交互式入口（设置页开关 / 滑杆 / 分级重算）⇒ **不等** Dock 重载：
-            //   这条路径跑在主线程上，`waitUntilExit()` 会把 UI 卡住几百毫秒（滑杆拖动时更明显）。
-            //   killall 已经 spawn 出去了，重载与我们无关 ✓
-            return applyTakeoverLocked(glancePosition: glancePosition, waitForExit: false)
+            shouldReload = applyTakeoverLocked(glancePosition: glancePosition)
         } else {
-            return restoreLocked(forceDefaultIfMissing: false, waitForExit: false)
+            shouldReload = restoreLocked(forceDefaultIfMissing: false)
         }
+        lock.unlock()
+        // ★ 交互式入口（设置页开关 / 滑杆 / 分级重算）⇒ 锁外触发且**不等** Dock 重载：
+        //   既避免主线程被 `waitUntilExit()` 卡住，也避免持 `lock` 调 `proc_pidinfo`。
+        if shouldReload {
+            reloadDockProcess(waitForExit: false)
+        }
+        return shouldReload
     }
 
     /// 刷新系统偏好缓存并核查接管态是否发生漂移；仅在真实漂移时才重新接管并重载原生 Dock。
     /// - Returns: `true` 表示本次确实触发（或合并调度）了 Dock 重载；否则返回 `false`。
     @discardableResult
     static func verifyAndReapplyIfNeeded(glancePosition: DockPosition = Keys.currentDockPosition) -> Bool {
+        let shouldReload: Bool
         lock.lock()
-        defer { lock.unlock() }
         _ = CFPreferencesAppSynchronize(dockDomain)
         let mutations = DockTakeoverPlan.takeoverMutations(glancePosition: glancePosition)
         let snapshot = loadSnapshotLocked()
         let needsSnapshotUpgrade = snapshot.map {
-            $0.capturedBounceKeys != true || $0.capturedOrientationKey != true || $0.capturedTimeModifierKey != true
+            $0.capturedBounceKeys != true
+                || $0.capturedOrientationKey != true
+                || $0.capturedTimeModifierKey != true
+                || $0.capturedDigDurationKey != true
         } ?? false
         guard !markerExistsLocked() || !hasRawSnapshotLocked() || needsSnapshotUpgrade || mutations.contains(where: needsWriteLocked) else {
+            lock.unlock()
             return false
         }
-        return applyTakeoverLocked(glancePosition: glancePosition, waitForExit: false)
+        shouldReload = applyTakeoverLocked(glancePosition: glancePosition)
+        lock.unlock()
+        if shouldReload {
+            reloadDockProcess(waitForExit: false)
+        }
+        return shouldReload
     }
 
     /// 供退出 / 信号守卫调用的兜底恢复：若存在脏标记或备份快照，立即还原并清理标记与快照。
@@ -88,14 +113,29 @@ enum NativeDockTakeover {
     /// - Returns: `true` 表示本次确实同步执行了 `killall Dock`；否则返回 `false`。
     @discardableResult
     nonisolated static func restoreIfNeeded() -> Bool {
+        let shouldReload: Bool
         lock.lock()
-        defer { lock.unlock() }
-        if suppressRestoreForSelfRelaunch {
-            glog("[Dock接管] 自重启交接：跳过退出期还原与 killall Dock（保留原值快照由新实例无缝承接 ✓）")
+        let markedAt = selfRelaunchMarkedAt
+        if markedAt > 0 {
+            let elapsed = CFAbsoluteTimeGetCurrent() - markedAt
+            if elapsed >= 0 && elapsed < selfRelaunchTTLSeconds {
+                lock.unlock()
+                glog("[Dock接管] 自重启交接：跳过退出期还原与 killall Dock（保留原值快照由新实例无缝承接 ✓）")
+                return false
+            }
+            selfRelaunchMarkedAt = 0
+        }
+        guard markerExistsLocked() || hasRawSnapshotLocked() else {
+            lock.unlock()
             return false
         }
-        guard markerExistsLocked() || hasRawSnapshotLocked() else { return false }
-        return restoreLocked(forceDefaultIfMissing: false, waitForExit: true)
+        shouldReload = restoreLocked(forceDefaultIfMissing: false)
+        lock.unlock()
+        // 锁外执行 `proc_pidinfo` / 短休眠 / `killall Dock`，避免阻塞 `markSelfRelaunching` 或崩溃兜底抢锁。
+        if shouldReload {
+            reloadDockProcess(waitForExit: true)
+        }
+        return shouldReload
     }
 
     /// **崩溃专用**兜底恢复：未捕获异常处理器调用。
@@ -104,51 +144,69 @@ enum NativeDockTakeover {
     /// - 崩溃可能正好发生在**别人持锁的那一瞬间**（`apply` / `restore` 的执行体中段）⇒ 若这里
     ///   `lock.lock()`，崩溃处理器会永久卡在等锁上，原生 Dock 就再也救不回来了 ✗
     /// - 所以先 `try()`：拿到锁走完整恢复（有快照就还原用户原值）；没拿到锁就走**无锁硬恢复**，
-    ///   直接把两个键钉回「原生默认」（`autohide = false`、删掉 `autohide-delay`）——
+    ///   直接把各键钉回「原生默认」（`autohide = false`、删掉其余接管键）——
     ///   宁可丢掉用户的原始快照细节，也不能让 Dock 一直不自动隐藏 ✓
     /// - 崩溃路径统一绕过 `reloadLock` 冷却锁，保证崩溃兜底绝对不死锁。
     /// - Returns: `true` 表示本次已触发 `killall Dock`；否则返回 `false`。
     @discardableResult
     nonisolated static func emergencyRestoreOnCrash() -> Bool {
         if lock.try() {
-            defer { lock.unlock() }
-            return restoreLocked(forceDefaultIfMissing: false, waitForExit: false, bypassCooldown: true)
+            let shouldReload = restoreLocked(forceDefaultIfMissing: false)
+            lock.unlock()
+            if shouldReload {
+                reloadDockProcess(waitForExit: false, bypassCooldown: true)
+            }
+            return shouldReload
         }
 
         glog("[Dock接管] 崩溃兜底未取到锁（崩溃发生在持锁瞬间），改走无锁硬恢复")
         CFPreferencesSetAppValue(autohideKey, kCFBooleanFalse, dockDomain)
         CFPreferencesSetAppValue(autohideDelayKey, nil, dockDomain)
         CFPreferencesSetAppValue(autohideTimeModifierKey, nil, dockDomain)
+        CFPreferencesSetAppValue(digDurationKey, nil, dockDomain)
         CFPreferencesSetAppValue(launchAnimKey, nil, dockDomain)
         CFPreferencesSetAppValue(noBouncingKey, nil, dockDomain)
+        CFPreferencesSetAppValue(orientationKey, nil, dockDomain)
         _ = CFPreferencesAppSynchronize(dockDomain)
         reloadDockProcess(waitForExit: false, bypassCooldown: true)
         return true
     }
 
-    /// 启动自愈：若上次退出遗留了脏标记（如被 SIGKILL 强杀），打印日志并按当前开关决定恢复或重同步。
+    /// 启动自愈：若上次退出遗留了脏标记（如被 SIGKILL 强杀），打印日志并按当前开关与权限决定恢复或重同步。
+    /// 当缺少权限时一律归还原生 Dock，绝不在无权时重新接管。
     /// - Returns: `true` 表示本次确实触发（或合并调度）了 Dock 重载；否则返回 `false`。
     @discardableResult
-    static func recoverDirtyTakeoverOnLaunchIfNeeded() -> Bool {
+    static func recoverDirtyTakeoverOnLaunchIfNeeded(permissionsGranted: Bool = true) -> Bool {
+        let shouldReload: Bool
         lock.lock()
-        defer { lock.unlock() }
 
         let hasMarker = markerExistsLocked()
         let dockEnabled = Keys.isDockEnabled
 
         if hasMarker {
-            glog("[Dock接管] 检测到上次遗留的脏标记（可能被强杀），当前 dock.enabled=\(dockEnabled)")
-            if dockEnabled {
-                return applyTakeoverLocked(glancePosition: Keys.currentDockPosition, waitForExit: false)
+            if dockEnabled && permissionsGranted {
+                shouldReload = applyTakeoverLocked(glancePosition: Keys.currentDockPosition)
             } else {
-                return restoreLocked(forceDefaultIfMissing: false, waitForExit: false)
+                shouldReload = restoreLocked(forceDefaultIfMissing: false)
             }
+            lock.unlock()
+            glog("[Dock接管] 检测到上次遗留的脏标记（可能被强杀），当前 dock.enabled=\(dockEnabled) permissionsGranted=\(permissionsGranted)")
+            if shouldReload {
+                reloadDockProcess(waitForExit: false)
+            }
+            return shouldReload
         }
 
-        if !dockEnabled && hasRawSnapshotLocked() {
-            glog("[Dock接管] 发现残留原生 Dock 快照且功能已关闭，执行恢复")
-            return restoreLocked(forceDefaultIfMissing: false, waitForExit: false)
+        if (!dockEnabled || !permissionsGranted) && hasRawSnapshotLocked() {
+            shouldReload = restoreLocked(forceDefaultIfMissing: false)
+            lock.unlock()
+            glog("[Dock接管] 发现残留原生 Dock 快照（dock.enabled=\(dockEnabled) permissionsGranted=\(permissionsGranted)），执行恢复")
+            if shouldReload {
+                reloadDockProcess(waitForExit: false)
+            }
+            return shouldReload
         }
+        lock.unlock()
         return false
     }
 
@@ -156,15 +214,17 @@ enum NativeDockTakeover {
     static func forceRestoreNativeDock() {
         UserDefaults.standard.set(false, forKey: Keys.dockEnabled)
         lock.lock()
-        defer { lock.unlock() }
-        // 设置页按钮 ⇒ 交互式路径，不等 Dock 重载（同 `apply(enabled:)`）
-        restoreLocked(forceDefaultIfMissing: true, waitForExit: false)
+        let shouldReload = restoreLocked(forceDefaultIfMissing: true)
+        lock.unlock()
+        // 设置页按钮 ⇒ 锁外触发且不等 Dock 重载（同 `apply(enabled:)`）
+        if shouldReload {
+            reloadDockProcess(waitForExit: false)
+        }
     }
 
     /// 当原生 Dock 绕过 `autohide-delay` 弹出并卡在屏边时，确保接管偏好无漂移并强制重载 Dock 使其立刻退回屏外。
     static func forceRehideStuckDock(glancePosition: DockPosition = Keys.currentDockPosition) {
         lock.lock()
-        defer { lock.unlock() }
         _ = CFPreferencesAppSynchronize(dockDomain)
         let mutations = DockTakeoverPlan.takeoverMutations(glancePosition: glancePosition)
         var changed = false
@@ -184,14 +244,14 @@ enum NativeDockTakeover {
         if changed {
             _ = CFPreferencesAppSynchronize(dockDomain)
         }
+        lock.unlock()
         glog("[Dock接管] 强制自愈收起异常弹出/卡住的原生 Dock (parked=\(DockTakeoverPlan.parkedNativeOrientation(for: glancePosition)))")
         reloadDockProcess(waitForExit: false)
     }
 
-    // MARK: - 内部实现（需在 lock 内调用）
+    // MARK: - 内部实现（需在 lock 内调用；返回 true 表示需由调用方在释放 lock 后调 reloadDockProcess）
 
-    @discardableResult
-    private nonisolated static func applyTakeoverLocked(glancePosition: DockPosition, waitForExit: Bool) -> Bool {
+    private nonisolated static func applyTakeoverLocked(glancePosition: DockPosition) -> Bool {
         let mutations = DockTakeoverPlan.takeoverMutations(glancePosition: glancePosition)
 
         // ★ 2026-11-25 病例（滑杆拖一下就读一次盘 / 同步一次 CFPreferences）：
@@ -204,6 +264,7 @@ enum NativeDockTakeover {
            existing.capturedBounceKeys == true,
            existing.capturedOrientationKey == true,
            existing.capturedTimeModifierKey == true,
+           existing.capturedDigDurationKey == true,
            !mutations.contains(where: needsWriteLocked) {
             return false
         }
@@ -212,12 +273,13 @@ enum NativeDockTakeover {
         let currentAutohide = readDockAutohideLocked()
         let currentDelay = readDockAutohideDelayLocked()
         let currentTimeModifier = readDockAutohideTimeModifierLocked()
+        let currentDigDuration = readDockDigDurationLocked()
         let currentLaunchAnim = readDockLaunchAnimLocked()
         let currentNoBouncing = readDockNoBouncingLocked()
         let currentOrientation = readDockOrientationLocked()
 
         // 仅在尚未保存原始快照、且当前系统值不是“我们接管态”时才记录快照，防二次接管覆盖原始值。
-        // 若存在旧快照（未记录 bounce 键、orientation 键或 time-modifier 键），在覆盖前把当前系统对应原值补进快照。
+        // 若存在旧快照（未记录 bounce 键、orientation 键、time-modifier 键或 digduration 键），在覆盖前把当前系统对应原值补进快照。
         if !hasRawSnapshotLocked(),
            !DockTakeoverPlan.looksLikeOurTakeover(autohide: currentAutohide, autohideDelay: currentDelay) {
             let snapshot = DockPreferencesSnapshot(
@@ -229,11 +291,16 @@ enum NativeDockTakeover {
                 orientation: currentOrientation,
                 capturedOrientationKey: true,
                 autohideTimeModifier: currentTimeModifier,
-                capturedTimeModifierKey: true
+                capturedTimeModifierKey: true,
+                digDuration: currentDigDuration,
+                capturedDigDurationKey: true
             )
             saveSnapshotLocked(snapshot)
         } else if let existing = loadSnapshotLocked(),
-                  existing.capturedBounceKeys != true || existing.capturedOrientationKey != true || existing.capturedTimeModifierKey != true {
+                  existing.capturedBounceKeys != true
+                    || existing.capturedOrientationKey != true
+                    || existing.capturedTimeModifierKey != true
+                    || existing.capturedDigDurationKey != true {
             let upgraded = DockPreferencesSnapshot(
                 autohide: existing.autohide,
                 autohideDelay: existing.autohideDelay,
@@ -243,14 +310,16 @@ enum NativeDockTakeover {
                 orientation: existing.capturedOrientationKey == true ? existing.orientation : currentOrientation,
                 capturedOrientationKey: true,
                 autohideTimeModifier: existing.capturedTimeModifierKey == true ? existing.autohideTimeModifier : currentTimeModifier,
-                capturedTimeModifierKey: true
+                capturedTimeModifierKey: true,
+                digDuration: existing.capturedDigDurationKey == true ? existing.digDuration : currentDigDuration,
+                capturedDigDurationKey: true
             )
             saveSnapshotLocked(upgraded)
         }
 
         writeMarkerLocked()
 
-        if applyMutationsAndReloadIfChangedLocked(mutations, waitForExit: waitForExit) {
+        if applyMutationsIfChangedLocked(mutations) {
             glog("[Dock接管] 已应用接管并重载原生 Dock (parked=\(DockTakeoverPlan.parkedNativeOrientation(for: glancePosition)))")
             return true
         }
@@ -272,10 +341,7 @@ enum NativeDockTakeover {
         }
     }
 
-    @discardableResult
-    private nonisolated static func restoreLocked(forceDefaultIfMissing: Bool,
-                                                  waitForExit: Bool,
-                                                  bypassCooldown: Bool = false) -> Bool {
+    private nonisolated static func restoreLocked(forceDefaultIfMissing: Bool) -> Bool {
         _ = CFPreferencesAppSynchronize(dockDomain)
         let currentAutohide = readDockAutohideLocked()
         let currentDelay = readDockAutohideDelayLocked()
@@ -293,36 +359,31 @@ enum NativeDockTakeover {
                 noBouncing: nil,
                 capturedBounceKeys: true,
                 orientation: nil,
-                capturedOrientationKey: nil,
+                capturedOrientationKey: true,
                 autohideTimeModifier: nil,
-                capturedTimeModifierKey: true
+                capturedTimeModifierKey: true,
+                digDuration: nil,
+                capturedDigDurationKey: true
             )
             mutations = DockTakeoverPlan.restoreMutations(from: fallback)
         } else {
             mutations = nil
         }
 
-        var didReload = false
+        var shouldReload = false
         if let mutations {
-            didReload = applyMutationsAndReloadIfChangedLocked(
-                mutations,
-                waitForExit: waitForExit,
-                bypassCooldown: bypassCooldown
-            )
+            shouldReload = applyMutationsIfChangedLocked(mutations)
         }
 
         UserDefaults.standard.removeObject(forKey: Keys.dockSavedSnapshot)
         deleteMarkerLocked()
-        if didReload {
+        if shouldReload {
             glog("[Dock接管] 已归还原生 Dock 偏好")
         }
-        return didReload
+        return shouldReload
     }
 
-    @discardableResult
-    private nonisolated static func applyMutationsAndReloadIfChangedLocked(_ mutations: [DockPreferenceMutation],
-                                                                         waitForExit: Bool,
-                                                                         bypassCooldown: Bool = false) -> Bool {
+    private nonisolated static func applyMutationsIfChangedLocked(_ mutations: [DockPreferenceMutation]) -> Bool {
         var changed = false
 
         // 只有真正需要写的那些才 set（判据与上面的快路径同一份，见 `needsWriteLocked`）
@@ -348,7 +409,6 @@ enum NativeDockTakeover {
             glog("[Dock接管] 写入 com.apple.dock 偏好同步失败，跳过重载")
             return false
         }
-        reloadDockProcess(waitForExit: waitForExit, bypassCooldown: bypassCooldown)
         return true
     }
 
@@ -376,6 +436,13 @@ enum NativeDockTakeover {
         }
 
         if waitForExit {
+            let dockSettleRemaining = dockFreshLaunchSettleRemaining()
+            if dockSettleRemaining > 0 {
+                let sleepDuration = min(dockSettleRemaining, dockFreshLaunchSettleSeconds)
+                glog(String(format: "[Dock接管] 退出前系统 Dock 刚启动，短暂等待 %.2fs 后再执行 killall Dock",
+                            sleepDuration))
+                Thread.sleep(forTimeInterval: sleepDuration)
+            }
             reloadLock.lock()
             pendingReloadGeneration &+= 1
             pendingCoalescedReload?.cancel()
@@ -436,20 +503,36 @@ enum NativeDockTakeover {
     }
 
     /// 检查系统 `Dock.app` 实际启动时长，返回距离 2.0s 冷静期还需等待的秒数（跨进程生效）。
+    /// 实测 `com.apple.dock`（LaunchAgent）的 `NSRunningApplication.launchDate` 恒为 `nil`，
+    /// 因此通过 `proc_pidinfo(PROC_PIDTBSDINFO)` 读取内核进程启动时间戳；读取失败时保守返回冷静期上限，绝不 fail-open。
     private nonisolated static func dockFreshLaunchSettleRemaining() -> TimeInterval {
         let docks = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock")
         guard !docks.isEmpty else {
             // Dock 正处于被杀后尚未拉起的空窗期：留足冷静期待其完整启动并绑定多屏壁纸
             return dockFreshLaunchSettleSeconds
         }
-        guard let launchDate = docks.compactMap(\.launchDate).max() else {
-            return 0
+        let startTimes = docks.compactMap { processStartTimeSeconds(pid: $0.processIdentifier) }
+        guard let newestStartTime = startTimes.max() else {
+            return dockFreshLaunchSettleSeconds
         }
-        let uptime = Date().timeIntervalSince(launchDate)
-        guard uptime >= 0 && uptime < dockFreshLaunchSettleSeconds else {
+        let uptime = Date().timeIntervalSince1970 - newestStartTime
+        if uptime < 0 {
+            return dockFreshLaunchSettleSeconds
+        }
+        guard uptime < dockFreshLaunchSettleSeconds else {
             return 0
         }
         return dockFreshLaunchSettleSeconds - uptime
+    }
+
+    private nonisolated static func processStartTimeSeconds(pid: pid_t) -> TimeInterval? {
+        var info = proc_bsdinfo()
+        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let bytesWritten = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expectedSize)
+        guard bytesWritten == expectedSize, info.pbi_start_tvsec > 0 else {
+            return nil
+        }
+        return TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000.0
     }
 
     private nonisolated static func spawnKillallDock(waitForExit: Bool, allowRetry: Bool) {
@@ -494,6 +577,10 @@ enum NativeDockTakeover {
 
     private nonisolated static func readDockAutohideTimeModifierLocked() -> Double? {
         readDoubleLocked(key: autohideTimeModifierKey)
+    }
+
+    private nonisolated static func readDockDigDurationLocked() -> Double? {
+        readDoubleLocked(key: digDurationKey)
     }
 
     private nonisolated static func readDockLaunchAnimLocked() -> Bool? {

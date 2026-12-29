@@ -6,7 +6,7 @@ import AppKit
 ///   ②只对非前台 App 的窗口动手
 ///   ③复用 WindowFocuser 的单窗聚焦(ADR-0002 收口,不加新私有面)
 ///   ④自家面板打开期间挂起(由触发层的 navigating 状态保证)
-///   ⑤绝不吞事件:原点击照常送达;补焦在事件送达前同步完成(激活先行)
+///   ⑤绝不吞事件:原点击照常送达;在事件监听回调中尽快发起补焦(激活先行,不阻塞事件流)
 @MainActor
 enum CmdClickFix {
     static func handle(point: CGPoint) {
@@ -22,7 +22,9 @@ enum CmdClickFix {
         // 绝不穿透过它再往下看(穿透已实机现形:对着前台 IDEA 的弹窗点击,
         // 焦点被送给了更下面的 Xcode —— T7.5 验收复盘)
         for info in infos {
-            guard let wid = info[kCGWindowNumber as String] as? CGWindowID,
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
+            guard alpha > 0.05,
+                  let wid = info[kCGWindowNumber as String] as? CGWindowID,
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t,
                   let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
                   let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
@@ -37,8 +39,7 @@ enum CmdClickFix {
             let record = WindowRecord(wid: wid, pid: pid, ownerName: owner, title: title, bounds: bounds)
             print("[T7.5] ⌘+click 补焦: \(owner) — \(title)")
 
-            // 事件送达前就位(本函数由事件 tap 回调同步调用):让原点击按"激活态 App"
-            // 的常例被接收,弹窗/列表才能自然拿到键盘焦点。不吞事件,只是提前把世界摆好。
+            // 监听回调内立即发起聚焦(不吞事件;实际激活/抬窗按 WindowFocuser 内部调度完成)。
             WindowFocuser.focus(window: record)
             return
         }

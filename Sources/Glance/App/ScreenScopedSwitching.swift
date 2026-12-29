@@ -44,18 +44,20 @@ enum ScreenWindowIndex {
         return out
     }
 
-    /// 原始条目(给需要 title/owner 的调用方用 ✓ —— 仍然只查一次 CGWindowList ✓)
+    /// 原始条目(给需要 title/owner/alpha 的调用方用 ✓ —— 仍然只查一次 CGWindowList ✓)
     struct RawInfo { let wid: CGWindowID; let pid: pid_t?; let layer: Int
-                     let bounds: CGRect; let title: String?; let owner: String? }
+                     let alpha: Double; let bounds: CGRect; let title: String?; let owner: String? }
 
     static func snapshotRawInfo() -> [RawInfo] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                    kCGNullWindowID) as? [[String: Any]] else { return [] }
         return list.map { w in
             let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
             return RawInfo(wid: (w[kCGWindowNumber as String] as? Int).map(CGWindowID.init) ?? 0,
                            pid: w[kCGWindowOwnerPID as String] as? pid_t,
                            layer: w[kCGWindowLayer as String] as? Int ?? -1,
+                           alpha: alpha,
                            bounds: b.flatMap { bb in
                                guard let x = bb["X"], let y = bb["Y"],
                                      let wd = bb["Width"], let h = bb["Height"] else { return nil }
@@ -180,9 +182,12 @@ enum SameAppScreenCycler {
 ///   · 落焦到那扇 **窗**(不是 App):同一 App 可能两块屏各有窗,让 App 自己决定键盘给谁
 ///     正是"激活不保证落焦"那个坑 ✓(见 CONTEXT.md ✓)
 enum DoubleOptionJump {
+    /// 面板 / Stage / Dock 右键菜单等交互活跃期判据（由 `GlanceApp` 注入）。
+    @MainActor static var isInteractionBusy: (() -> Bool)?
 
     @MainActor
     static func jumpToNextDisplay() {
+        if isInteractionBusy?() == true { return }
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 1 else { return }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
@@ -227,7 +232,8 @@ enum DoubleOptionJump {
         for info in ScreenWindowIndex.snapshotRawInfo() {          // 顺序遍历 = 从最上面往下 ✓
             guard let pid = info.pid, pid != ownPID,
                   info.wid != 0, info.layer == 0,
-                  info.bounds.width > 1, info.bounds.height > 1,
+                  info.alpha > 0.05,
+                  info.bounds.width >= 50, info.bounds.height >= 40,
                   WindowEnumerator.ownsByContextScreen(info.bounds, contextScreen: screen)
             else { continue }
             let title = (info.title?.isEmpty == false ? info.title! : "(无标题)")

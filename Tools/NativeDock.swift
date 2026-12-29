@@ -15,6 +15,7 @@ private let appDomain = "com.cheney12138.macswitcher" as CFString
 private let autohideKey = "autohide" as CFString
 private let autohideDelayKey = "autohide-delay" as CFString
 private let autohideTimeModifierKey = "autohide-time-modifier" as CFString
+private let digDurationKey = "digduration-duration" as CFString
 private let launchAnimKey = "launchanim" as CFString
 private let noBouncingKey = "no-bouncing" as CFString
 private let orientationKey = "orientation" as CFString
@@ -31,6 +32,8 @@ private struct DockSnapshot: Codable {
     let capturedOrientationKey: Bool?
     let autohideTimeModifier: Double?
     let capturedTimeModifierKey: Bool?
+    let digDuration: Double?
+    let capturedDigDurationKey: Bool?
 }
 
 private func readDockAutohide() -> Bool? {
@@ -81,6 +84,7 @@ private func printStatus() {
     let autohide = readDockAutohide()
     let delay = readDockAutohideDelay()
     let timeModifier = (CFPreferencesCopyAppValue(autohideTimeModifierKey, dockDomain) as? NSNumber)?.doubleValue
+    let digDuration = (CFPreferencesCopyAppValue(digDurationKey, dockDomain) as? NSNumber)?.doubleValue
     let launchAnim = readDockBool(launchAnimKey)
     let noBouncing = readDockBool(noBouncingKey)
     let orientation = readDockString(orientationKey)
@@ -91,12 +95,13 @@ private func printStatus() {
     print("  autohide               = \(formatOptional(autohide))")
     print("  autohide-delay         = \(formatOptional(delay))")
     print("  autohide-time-modifier = \(formatOptional(timeModifier))")
+    print("  digduration-duration   = \(formatOptional(digDuration))")
     print("  launchanim             = \(formatOptional(launchAnim))")
     print("  no-bouncing            = \(formatOptional(noBouncing))")
     print("  orientation            = \(formatOptional(orientation))")
     print("  接管态判定     = \(looksTakenOver ? "疑似已被 Glance 接管隐藏" : "正常")")
     if let snapshot {
-        print("  备份快照       = 存在 (autohide=\(formatOptional(snapshot.autohide)), autohideDelay=\(formatOptional(snapshot.autohideDelay)), orientation=\(formatOptional(snapshot.orientation)), capturedOrientationKey=\(formatOptional(snapshot.capturedOrientationKey)))")
+        print("  备份快照       = 存在 (autohide=\(formatOptional(snapshot.autohide)), autohideDelay=\(formatOptional(snapshot.autohideDelay)), digDuration=\(formatOptional(snapshot.digDuration)), capturedDigDurationKey=\(formatOptional(snapshot.capturedDigDurationKey)), orientation=\(formatOptional(snapshot.orientation)), capturedOrientationKey=\(formatOptional(snapshot.capturedOrientationKey)))")
     } else if hasRawSnapshot {
         print("  备份快照       = 存在但无法解析")
     } else {
@@ -158,6 +163,13 @@ private func restoreDock() {
                 CFPreferencesSetAppValue(autohideTimeModifierKey, nil, dockDomain)
             }
         }
+        if snapshot.capturedDigDurationKey == true {
+            if let dig = snapshot.digDuration {
+                CFPreferencesSetAppValue(digDurationKey, NSNumber(value: dig), dockDomain)
+            } else {
+                CFPreferencesSetAppValue(digDurationKey, nil, dockDomain)
+            }
+        }
         CFPreferencesAppSynchronize(dockDomain)
         CFPreferencesSetAppValue(snapshotKey, nil, appDomain)
         CFPreferencesAppSynchronize(appDomain)
@@ -165,31 +177,36 @@ private func restoreDock() {
         let orientationSummary = snapshot.capturedOrientationKey == true
             ? formatOptional(snapshot.orientation)
             : "<未记录，保持原样>"
-        print("已按备份快照精确还原原生 Dock: autohide=\(formatOptional(snapshot.autohide)), autohide-delay=\(formatOptional(snapshot.autohideDelay)), launchanim=\(formatOptional(snapshot.launchAnim)), no-bouncing=\(formatOptional(snapshot.noBouncing)), orientation=\(orientationSummary)")
+        let digSummary = snapshot.capturedDigDurationKey == true
+            ? formatOptional(snapshot.digDuration)
+            : "<未记录，保持原样>"
+        print("已按备份快照精确还原原生 Dock: autohide=\(formatOptional(snapshot.autohide)), autohide-delay=\(formatOptional(snapshot.autohideDelay)), digduration-duration=\(digSummary), launchanim=\(formatOptional(snapshot.launchAnim)), no-bouncing=\(formatOptional(snapshot.noBouncing)), orientation=\(orientationSummary)")
     } else {
         if hasRawSnapshot {
             fputs("警告: 发现 dock.nativeSnapshot 但无法解码，改用默认恢复策略。\n", stderr)
         }
         CFPreferencesSetAppValue(autohideDelayKey, nil, dockDomain)
         CFPreferencesSetAppValue(autohideTimeModifierKey, nil, dockDomain)
+        CFPreferencesSetAppValue(digDurationKey, nil, dockDomain)
         CFPreferencesSetAppValue(autohideKey, kCFBooleanFalse, dockDomain)
         CFPreferencesSetAppValue(launchAnimKey, nil, dockDomain)
         CFPreferencesSetAppValue(noBouncingKey, nil, dockDomain)
         CFPreferencesSetAppValue(orientationKey, nil, dockDomain)
         CFPreferencesAppSynchronize(dockDomain)
         restartDock()
-        print("未找到可用快照，已将原生 Dock 恢复为默认显示状态: autohide=false, autohide-delay/launchanim/no-bouncing/orientation=<已删除>")
+        print("未找到可用快照，已将原生 Dock 恢复为默认显示状态: autohide=false, autohide-delay/autohide-time-modifier/digduration-duration/launchanim/no-bouncing/orientation=<已删除>")
     }
 }
 
 private func hideDock() {
     CFPreferencesSetAppValue(autohideKey, kCFBooleanTrue, dockDomain)
     CFPreferencesSetAppValue(autohideDelayKey, NSNumber(value: takeoverDelaySeconds), dockDomain)
+    CFPreferencesSetAppValue(digDurationKey, NSNumber(value: takeoverDelaySeconds), dockDomain)
     CFPreferencesSetAppValue(launchAnimKey, kCFBooleanFalse, dockDomain)
     CFPreferencesSetAppValue(noBouncingKey, kCFBooleanTrue, dockDomain)
     CFPreferencesAppSynchronize(dockDomain)
     restartDock()
-    print("已模拟接管隐藏原生 Dock: autohide=true, autohide-delay=\(takeoverDelaySeconds), launchanim=false, no-bouncing=true")
+    print("已模拟接管隐藏原生 Dock: autohide=true, autohide-delay=\(takeoverDelaySeconds), digduration-duration=\(takeoverDelaySeconds), launchanim=false, no-bouncing=true")
 }
 
 switch CommandLine.arguments.dropFirst().first {

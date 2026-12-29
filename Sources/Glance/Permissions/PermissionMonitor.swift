@@ -132,4 +132,10 @@ final class PermissionMonitor: ObservableObject {
         t.tolerance = interval * 0.2   // 允许系统定时器合并唤醒,省电 ✓
         pollTimer = t
     }
+
+    deinit {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        launchRecheckTask?.cancel()
+    }
 }

@@ -97,11 +97,14 @@ public enum CaptureSessionRule {
     /// 名字关键词(前台 App 的**本地化名**小写后子串匹配)。
     ///
     /// 为什么除了 bundle 白名单还要这个:白名单要靠"知道这个 App"才能维护,
-    /// 而名字里的 `shot / snip / snap / grab` 是这类工具的**自我命名习惯**——
-    /// 用户装了一个我们没听说过的工具,只要它叫得像个截图工具,这一条就接得住。
-    /// 故意**不收** `cap`(会咬到 Capital / Capsule 之类)与 IM 家族(见下)。
-    /// (`screenshot` 不用单列:"shot" 已经把它含住了)
-    public static let nameKeywords: [String] = ["shot", "snip", "snap", "grab", "截图", "截屏", "抓图"]
+    /// 而这里列出常见截图工具的具体命名特征,兜住尚未收录 bundle id 的第三方截图工具。
+    /// 故意**不收**裸 `"shot"`/`"snap"`/`"snip"`/`"grab"`(会误杀 `Shotcut`、`GitSnap`、`AudioSnap` 等非截图 App),
+    /// 也**不收** `cap`(会咬到 Capital / Capsule)与 IM 家族(见下)。
+    public static let nameKeywords: [String] = [
+        "screenshot", "cleanshot", "snipaste", "pixpin", "xsnip",
+        "snapcut", "ishot", "flameshot", "lightshot", "monosnap",
+        "skitch", "screengrab", "截图", "截屏", "抓图",
+    ]
 
     /// 裁决。`extraBundleIDs` 给用户留的手工口径(plumbing 从 UserDefaults 读进来)。
     ///

@@ -216,7 +216,13 @@ enum WindowFocuser {
             if unminimized {
                 let target = WindowRecord(wid: w.wid, pid: w.pid, ownerName: w.ownerName,
                                           title: w.title, bounds: w.bounds, isMinimized: false)
+                focusEpoch &+= 1
+                let expectedEpoch = focusEpoch
+                focusEpochLock.lock()
+                latestFocusEpoch = expectedEpoch
+                focusEpochLock.unlock()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    guard Self.focusEpoch == expectedEpoch else { return }
                     Self.focus(window: target)
                 }
                 return
@@ -478,14 +484,16 @@ enum WindowFocuser {
         }
     }
 
-    /// 纯 CG 快速检查（~0.4ms）：目标进程全系统可见普通窗是否严格仅有 `wid` 这一扇。
-    /// 仅在正向确认 `matchedCount == 1 && seenTarget` 时允许走 `modeAllWindows | modeUserGenerated` 0ms 直抬，
-    /// 多窗、跨屏双窗、隐藏态或跨 Space 不可见窗一律返回 false，绝不破坏“不级联拉起其他窗”的核心定位 ✓
+    /// 纯 CG 快速检查（~0.4ms）：目标进程全系统（含跨 Space）可见普通窗是否严格仅有 `wid` 这一扇。
+    /// 仅在正向确认 `matchedCount == 1 && seenTarget` 时允许走 `modeAllWindows`（0x100）0ms 直抬，
+    /// 跳过极小/零透明及脱离全部活 Space 的非真实窗；跨 Space 多窗、隐藏态或无法确认时一律返回 false，
+    /// 绝不破坏“不级联拉起其他窗”的核心定位 ✓
     nonisolated private static func isSingleVisibleWindowSystemWide(pid: pid_t, wid: CGWindowID) -> Bool {
         guard let list = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+            [.optionAll, .excludeDesktopElements], kCGNullWindowID
         ) as? [[String: Any]] else { return false }
 
+        let canProbeSpaces = SLPS.mainConnectionID != nil && SLPS.copySpacesForWindows != nil
         var matchedCount = 0
         var seenTarget = false
         for info in list {
@@ -493,12 +501,21 @@ enum WindowFocuser {
                   let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
                   ownerPID == pid,
                   let num = info[kCGWindowNumber as String] as? Int,
-                  let alpha = info[kCGWindowAlpha as String] as? Double, alpha > 0.01,
                   let b = info[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: b),
                   rect.width > 60, rect.height > 60 else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            guard alpha > 0.05 else { continue }
+            let currentWID = CGWindowID(num)
+            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            // 仅排除不在任何活 Space 的已销毁/orderOut 幽灵窗；
+            // 跨 Space 真实窗（含全屏 Space 与常规桌面）仍挂在活 Space 上，必须计入。
+            if !isOnscreen && currentWID != wid && canProbeSpaces && !anyWindowHasLiveSpace([currentWID]) {
+                continue
+            }
             matchedCount += 1
-            if CGWindowID(num) == wid {
+            if currentWID == wid {
+                guard isOnscreen else { return false }
                 seenTarget = true
             }
             if matchedCount > 1 {
@@ -543,7 +560,12 @@ enum WindowFocuser {
                 return true
             }
         }
-        // 在屏列表里根本没找到它(可能被隐藏或最小化没还出来)⇒ 视为未置顶
+        // 在屏列表里未找到它：若目标窗仍挂在原生全屏 Space 上，或活跃 Space 处于全屏过渡期且窗口仍在活 Space 上，
+        // 谨慎视作跨 Space 动画暂离，不再误判为被遮挡去反复补发 activate。
+        if anyWindowOnFullscreenSpace([wid]) || (isActiveSpaceFullscreen() && anyWindowHasLiveSpace([wid])) {
+            return false
+        }
+        // 其余情况(可能被隐藏或最小化没还出来)⇒ 视为未置顶
         return true
     }
 
@@ -614,6 +636,11 @@ enum WindowFocuser {
             if let timeout {
                 AXUIElementSetMessagingTimeout(cached, timeout)
             }
+            defer {
+                if timeout != nil {
+                    AXUIElementSetMessagingTimeout(cached, 0)
+                }
+            }
             if AXUIElementPerformAction(cached, kAXRaiseAction as CFString) == .success {
                 _ = AXUIElementSetAttributeValue(cached, kAXMainAttribute as CFString, kCFBooleanTrue)
                 return (true, true)
@@ -627,6 +654,11 @@ enum WindowFocuser {
         }
         if let timeout {
             AXUIElementSetMessagingTimeout(element, timeout)
+        }
+        defer {
+            if timeout != nil {
+                AXUIElementSetMessagingTimeout(element, 0)
+            }
         }
         let err = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
         if err != .success {

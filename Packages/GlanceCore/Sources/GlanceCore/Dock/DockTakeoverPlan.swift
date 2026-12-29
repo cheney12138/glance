@@ -14,6 +14,9 @@ public struct DockPreferencesSnapshot: Codable, Equatable, Sendable {
     public let autohideTimeModifier: Double?
     /// 标记快照是否已捕获 `autohide-time-modifier`（区分旧快照与含显隐动画时长的新快照）
     public let capturedTimeModifierKey: Bool?
+    public let digDuration: Double?
+    /// 标记快照是否已捕获 `digduration-duration`（区分旧快照与封堵全屏 Space 弹出的新快照）
+    public let capturedDigDurationKey: Bool?
 
     public init(
         autohide: Bool?,
@@ -24,7 +27,9 @@ public struct DockPreferencesSnapshot: Codable, Equatable, Sendable {
         orientation: String? = nil,
         capturedOrientationKey: Bool? = nil,
         autohideTimeModifier: Double? = nil,
-        capturedTimeModifierKey: Bool? = nil
+        capturedTimeModifierKey: Bool? = nil,
+        digDuration: Double? = nil,
+        capturedDigDurationKey: Bool? = nil
     ) {
         self.autohide = autohide
         self.autohideDelay = autohideDelay
@@ -35,6 +40,8 @@ public struct DockPreferencesSnapshot: Codable, Equatable, Sendable {
         self.capturedOrientationKey = capturedOrientationKey
         self.autohideTimeModifier = autohideTimeModifier
         self.capturedTimeModifierKey = capturedTimeModifierKey
+        self.digDuration = digDuration
+        self.capturedDigDurationKey = capturedDigDurationKey
     }
 }
 
@@ -50,10 +57,12 @@ public enum DockPreferenceMutation: Equatable, Sendable {
 public enum DockTakeoverPlan {
     public static let hiddenAutohideDelay: Double = 1_000_000.0
     public static let hiddenAutohideTimeModifier: Double = 0.0
+    public static let hiddenDigDuration: Double = 1_000_000.0
 
     private static let autohideKey = "autohide"
     private static let autohideDelayKey = "autohide-delay"
     private static let autohideTimeModifierKey = "autohide-time-modifier"
+    private static let digDurationKey = "digduration-duration"
     private static let launchAnimKey = "launchanim"
     private static let noBouncingKey = "no-bouncing"
     private static let orientationKey = "orientation"
@@ -68,7 +77,7 @@ public enum DockTakeoverPlan {
     }
 
     /// 需要接管时应写入的变更清单：
-    /// - `autohide = true` + `autohide-delay = 1_000_000` + `autohide-time-modifier = 0`：阻止鼠标贴边滑出原生程序坞，并在系统触发自愈时瞬时隐藏；
+    /// - `autohide = true` + `autohide-delay = 1_000_000` + `autohide-time-modifier = 0` + `digduration-duration = 1_000_000`：阻止鼠标贴边及原生全屏 Space 绕过 `autohide-delay` 滑出原生程序坞，并在系统触发自愈时瞬时隐藏；
     /// - `launchanim = false` + `no-bouncing = true`：阻止应用启动或请求关注时图标从屏边探头跳动；
     /// - `orientation`（当传入 `glancePosition` 时）：将原生程序坞停靠到对侧，彻底隔离同侧贴边触碰。
     public static func takeoverMutations(glancePosition: DockPosition? = nil) -> [DockPreferenceMutation] {
@@ -76,6 +85,7 @@ public enum DockTakeoverPlan {
             .setBool(autohideKey, true),
             .setDouble(autohideDelayKey, hiddenAutohideDelay),
             .setDouble(autohideTimeModifierKey, hiddenAutohideTimeModifier),
+            .setDouble(digDurationKey, hiddenDigDuration),
             .setBool(launchAnimKey, false),
             .setBool(noBouncingKey, true),
         ]
@@ -137,6 +147,16 @@ public enum DockTakeoverPlan {
                 .remove(autohideTimeModifierKey)
             }
             mutations.append(timeModifierMutation)
+        }
+
+        // 兼容未捕获 digduration-duration 的旧快照；新快照精确还原或删除该键
+        if snapshot.capturedDigDurationKey == true {
+            let digDurationMutation: DockPreferenceMutation = if let digDuration = snapshot.digDuration {
+                .setDouble(digDurationKey, digDuration)
+            } else {
+                .remove(digDurationKey)
+            }
+            mutations.append(digDurationMutation)
         }
 
         return mutations

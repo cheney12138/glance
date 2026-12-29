@@ -8,10 +8,19 @@ import GlanceCore
 /// 用户的 ⌘Tab 会一直死着 —— 所以四个口子一个都不能少(见 `docs/adr/0005`)。
 enum NativeHotkeyGuards {
 
+    /// 启动自愈单一入口：先消费脏退出标记并记入诊断环，再按快照归还原生系统热键。
+    static func recoverDirtyExitOnLaunch() {
+        if NativeHotkeys.consumeTakeoverMarker() {
+            DiagnosticRingBuffer.shared.markDirtyExitRecovered()
+            print("[T13] 上次退出没来得及归还原生热键(强杀)——本次启动已自愈")
+        }
+        NativeHotkeys.restoreAll()
+    }
+
     /// 装恢复守卫。**必须做全**:关的是系统级热键,App 没来得及恢复就走,用户的 ⌘Tab 会一直死着。
     ///
     /// 覆盖面:正常退出 → `willTerminate`;ObjC 异常 → `NSSetUncaughtExceptionHandler`;
-    /// 信号 → `DispatchSourceSignal`;启动自愈(在 `HotkeyTapCenter.start()`)疗上次 `SIGKILL` 留下的伤
+    /// 信号 → `DispatchSourceSignal`;启动自愈(`recoverDirtyExitOnLaunch()`)疗上次 `SIGKILL` 留下的伤
     /// —— SIGKILL 谁也拦不住,只能靠下次启动。
     ///
     /// 为什么用 GCD signal source 而不是 `signal(sig, fn)`:后者的处理器跑在**信号上下文**里,
@@ -38,6 +47,11 @@ enum NativeHotkeyGuards {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler {
+                MainActor.assumeIsolated {
+                    NativeDockGuard.shared.stop()
+                    ThreeFingerTap.shared.stop(reason: "信号退出清理")
+                    DoubleOptionTap.shared.stop()
+                }
                 NativeHotkeys.restoreAll()
                 let gestureNeedsDockReload = NativeGestureTakeover.restoreIfNeeded(reloadDock: false)
                 let dockDidReload = NativeDockTakeover.restoreIfNeeded()

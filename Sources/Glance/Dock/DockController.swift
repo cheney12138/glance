@@ -365,6 +365,14 @@ final class DockController: ObservableObject {
     var autoHideRefreshWork: DispatchWorkItem?
     var autoHideRefreshInFlight: Bool = false
     var autoHideNeedsCandidatesRefresh: Bool = false
+    var lastSpaceTransitionAt: CFAbsoluteTime = 0
+    var transientEmptyConfirmCount: Int = 0
+    var openEmptyRetryCount: Int = 0
+    var openEmptyRetryWork: DispatchWorkItem?
+    var autoHideRefreshScheduledFireAt: CFAbsoluteTime = 0
+    var autoHideRefreshPendingFollowUpDelay: TimeInterval?
+    var alwaysOnRefreshScheduledFireAt: CFAbsoluteTime = 0
+    var alwaysOnRefreshPendingFollowUpDelay: TimeInterval?
     /// 可见态轻量 `CGWindowList` 窗口签名巡检（零 AX / 零 XPC，~0.2ms）：
     /// 捕获 `.accessory`（如灵动岛/菜单栏应用）或后台常规应用不触发 `didLaunch`/`didActivate` 就直接弹出/关闭窗口的场景。
     var windowWatchTimer: Timer?
@@ -429,6 +437,7 @@ final class DockController: ObservableObject {
         segmentFlipMidWork?.cancel()
         segmentFlipFinishWork?.cancel()
         autoHideRefreshWork?.cancel()
+        openEmptyRetryWork?.cancel()
         peekSlotFallbackWork?.cancel()
         trashFeedbackDismissWork?.cancel()
         trayIdleReclaimWork?.cancel()
@@ -1426,21 +1435,39 @@ final class DockController: ObservableObject {
         }
     }
 
-    /// 自动隐藏态展开期间（悬停或持续展示）：轻防抖（0.12s）后台刷新当前屏窗口与运行集合，
-    /// 保证在程序坞上不移走期间新启动的 App 也能实时枚举并平滑入列。
-    func refreshVisibleAutoHideGroupsSoon(includeCandidates: Bool = false) {
+    /// 记录切桌面（`activeSpaceDidChange`）或触控板多指系统手势信号时刻，供空名单抗抖宽限窗口判定。
+    func notifySpaceTransitionHint() {
+        lastSpaceTransitionAt = CFAbsoluteTimeGetCurrent()
+    }
+
+    /// 自动隐藏态展开期间（悬停或持续展示）：轻防抖（默认 0.12s，切桌面传极短延迟）后台刷新当前屏窗口与运行集合，
+    /// 保证在程序坞上不移走期间新启动的 App 也能实时枚举并平滑入列，且不会让慢防抖推迟已挂载的快刷新。
+    func refreshVisibleAutoHideGroupsSoon(includeCandidates: Bool = false, delay: TimeInterval = 0.12) {
         guard isVisible, !isShowingPersistentStrip else { return }
         if includeCandidates { autoHideNeedsCandidatesRefresh = true }
+        if autoHideRefreshInFlight {
+            autoHideRefreshPendingFollowUpDelay = min(autoHideRefreshPendingFollowUpDelay ?? .infinity, delay)
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        let targetFireAt = now + delay
+        if autoHideRefreshWork != nil,
+           autoHideRefreshScheduledFireAt > now,
+           targetFireAt > autoHideRefreshScheduledFireAt {
+            return
+        }
         autoHideRefreshWork?.cancel()
+        autoHideRefreshScheduledFireAt = targetFireAt
         let work = DispatchWorkItem { [weak self] in
             self?.startVisibleAutoHideRefresh()
         }
         autoHideRefreshWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func startVisibleAutoHideRefresh(includeCandidates: Bool = false) {
         autoHideRefreshWork = nil
+        autoHideRefreshScheduledFireAt = 0
         guard isVisible, !isShowingPersistentStrip,
               let displayID = activeDisplayID,
               let screen = Self.screen(for: displayID) ?? activeScreen else {
@@ -1450,7 +1477,7 @@ final class DockController: ObservableObject {
         autoHideNeedsCandidatesRefresh = false
         guard !autoHideRefreshInFlight else {
             if needsCandidates { autoHideNeedsCandidatesRefresh = true }
-            refreshVisibleAutoHideGroupsSoon(includeCandidates: needsCandidates)
+            autoHideRefreshPendingFollowUpDelay = min(autoHideRefreshPendingFollowUpDelay ?? .infinity, 0.12)
             return
         }
 
@@ -1458,63 +1485,128 @@ final class DockController: ObservableObject {
         let gen = openGeneration
         let epochAtStart = cacheEpoch
         let startedAt = CFAbsoluteTimeGetCurrent()
+        let existingWIDs = Set(groups.flatMap { $0.windows.map(\.wid) })
 
         Task.detached(priority: .userInitiated) {
             let sigWIDs = Self.captureOnScreenLayer0WIDs()
             let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
+            let rawHasWindowed = raw.contains { !$0.windows.isEmpty }
+            let previousWindowsHaveLiveSpace: Bool = (!rawHasWindowed && !existingWIDs.isEmpty)
+                ? WindowFocuser.anyWindowHasLiveSpace(existingWIDs)
+                : false
+            // 过渡期读空复检直接复用运行集缓存，避免 0.14s 重试期反复同步 com.apple.dock plist 与全进程扫描 ✓
+            let skipAuxiliaryScans = !needsCandidates && !rawHasWindowed && !existingWIDs.isEmpty
             let candidates = needsCandidates ? DockAppsProvider.computeCandidates() : nil
-            if !needsCandidates { _ = DockAppsProvider.refreshNativePinnedApps() }
-            let running = DockAppsProvider.computeRunningSet()
+            if !needsCandidates && !skipAuxiliaryScans {
+                _ = DockAppsProvider.refreshNativePinnedApps()
+            }
+            let running = skipAuxiliaryScans
+                ? DockAppsProvider.runningSet()
+                : DockAppsProvider.computeRunningSet()
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.autoHideRefreshInFlight = false
+                let pendingFollowUp = self.autoHideRefreshPendingFollowUpDelay
+                self.autoHideRefreshPendingFollowUpDelay = nil
                 guard self.isVisible,
                       !self.isShowingPersistentStrip,
                       self.openGeneration == gen,
                       self.activeDisplayID == displayID else {
                     return
                 }
-                self.lastObservedLayer0WIDs = sigWIDs
 
                 let targetScreen = Self.screen(for: displayID) ?? self.activeScreen ?? screen
                 var ordered = WindowEnumerator.orderByMRU(raw, on: targetScreen)
                 ordered = self.filterAliveGroups(ordered, prunedSince: startedAt)
 
+                // 切桌面前的在途枚举晚到且返回空/全无窗 ⇒ 拒绝落盘，立刻补跑极短复检
+                if startedAt < self.lastSpaceTransitionAt,
+                   !ordered.contains(where: { !$0.windows.isEmpty }),
+                   !self.groups.isEmpty {
+                    let retryDelay = min(
+                        pendingFollowUp ?? DockEmptyRefreshPolicy.spaceChangeFastRefreshDelay,
+                        DockEmptyRefreshPolicy.spaceChangeFastRefreshDelay
+                    )
+                    self.refreshVisibleAutoHideGroupsSoon(includeCandidates: false, delay: retryDelay)
+                    return
+                }
+
                 IconProvider.prewarmMissing(for: ordered.map { (pid: $0.pid, bundleID: $0.bundleID) })
                 if let candidates { DockAppsProvider.storeCandidates(candidates) }
-                DockAppsProvider.storeRunningSet(running)
-                if epochAtStart == self.cacheEpoch {
-                    self.freshGroupsByDisplay[displayID] = CachedGroups(
-                        groups: ordered,
-                        updatedAt: CFAbsoluteTimeGetCurrent(),
-                        isFresh: true
-                    )
+                if !skipAuxiliaryScans {
+                    DockAppsProvider.storeRunningSet(running)
                 }
 
                 let newLaunchables = DockAppsProvider.launchables(excluding: self.effectiveRunningSet(base: running))
-                self.applyVisibleAutoHideGroups(ordered, launchables: newLaunchables, on: targetScreen)
+                let applied = self.applyVisibleAutoHideGroups(
+                    ordered,
+                    launchables: newLaunchables,
+                    displayID: displayID,
+                    epochAtStart: epochAtStart,
+                    sigWIDs: sigWIDs,
+                    previousWindowsHaveLiveSpace: previousWindowsHaveLiveSpace,
+                    pendingFollowUpDelay: pendingFollowUp,
+                    on: targetScreen
+                )
+                if applied, let pendingFollowUp {
+                    self.refreshVisibleAutoHideGroupsSoon(includeCandidates: false, delay: pendingFollowUp)
+                }
             }
         }
     }
 
+    @discardableResult
     private func applyVisibleAutoHideGroups(
         _ ordered: [AppGroup],
         launchables newLaunchables: [DockAppsProvider.LaunchableApp],
+        displayID: CGDirectDisplayID,
+        epochAtStart: Int,
+        sigWIDs: Set<CGWindowID>,
+        previousWindowsHaveLiveSpace: Bool,
+        pendingFollowUpDelay: TimeInterval?,
         on screen: NSScreen
-    ) {
-        guard isVisible, !isShowingPersistentStrip, !isExitingStrip else { return }
+    ) -> Bool {
+        guard isVisible, !isShowingPersistentStrip, !isExitingStrip else { return false }
         let unfiltered = orderedGroupsWithLaunching(
             base: ordered,
             on: screen,
             displayID: activeDisplayID
         )
-        if let displayID = activeDisplayID {
-            lastOrderedGroupsByDisplay[displayID] = unfiltered
-        }
         let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: newLaunchables)
         let resolvedGroups = partitioned.groups
         let resolvedLaunchables = partitioned.launchables
+
+        let nowEnd = CFAbsoluteTimeGetCurrent()
+        let decision = DockEmptyRefreshPolicy.evaluate(
+            currentIsNonEmpty: !groups.isEmpty,
+            newIsEmpty: resolvedGroups.isEmpty,
+            consecutiveEmptyCount: transientEmptyConfirmCount,
+            now: nowEnd,
+            lastSpaceTransitionAt: lastSpaceTransitionAt,
+            previousWindowsHaveLiveSpace: previousWindowsHaveLiveSpace
+        )
+        if case .deferAndRecheck(let retryDelay) = decision {
+            transientEmptyConfirmCount += 1
+            let delay = min(pendingFollowUpDelay ?? retryDelay, retryDelay)
+            refreshVisibleAutoHideGroupsSoon(includeCandidates: false, delay: delay)
+            return false
+        }
+        transientEmptyConfirmCount = 0
+        lastObservedLayer0WIDs = sigWIDs
+        lastOrderedGroupsByDisplay[displayID] = unfiltered
+        if epochAtStart == cacheEpoch,
+           !DockEmptyRefreshPolicy.shouldRejectEmptyCacheWrite(
+               newIsEmpty: ordered.isEmpty,
+               now: nowEnd,
+               lastSpaceTransitionAt: lastSpaceTransitionAt
+           ) {
+            freshGroupsByDisplay[displayID] = CachedGroups(
+                groups: ordered,
+                updatedAt: nowEnd,
+                isFresh: true
+            )
+        }
 
         let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].pid : nil }
         let hoveredBundleNow: String? = hoveredAppIndex.flatMap { groups.indices.contains($0) ? groups[$0].bundleID?.lowercased() : nil }
@@ -1526,7 +1618,7 @@ final class DockController: ObservableObject {
                 previousHoveredBundleID: hoveredBundleNow,
                 on: screen
             )
-            return
+            return true
         }
 
         var freshByPID: [pid_t: AppGroup] = [:]
@@ -1588,7 +1680,7 @@ final class DockController: ObservableObject {
         let pidListChanged = updated.map(\.pid) != groups.map(\.pid)
         let launchablesChanged = resolvedLaunchables.map(\.id) != launchables.map(\.id)
         guard pidListChanged || upgradedPlaceholder || windowsChanged || launchablesChanged else {
-            return
+            return true
         }
 
         if pidListChanged || upgradedPlaceholder {
@@ -1599,7 +1691,7 @@ final class DockController: ObservableObject {
                 previousHoveredBundleID: hoveredBundleNow,
                 on: screen
             )
-            return
+            return true
         }
 
         let oldHasToggle = showsTailToggleButton
@@ -1621,6 +1713,7 @@ final class DockController: ObservableObject {
         if oldHasToggle != showsTailToggleButton || showingLaunchSegment {
             layoutAndShowStrip(on: screen)
         }
+        return true
     }
 
     func reconcileHoverAfterGroupsChange(
@@ -1839,10 +1932,15 @@ final class DockController: ObservableObject {
         let epochAtStart = cacheEpoch
         prewarmEpochByDisplay[displayID] = epochAtStart
         prewarmStartedAtByDisplay[displayID] = now
+        let cachedWIDs = Set((freshGroupsByDisplay[displayID]?.groups ?? []).flatMap { $0.windows.map(\.wid) })
 
         Task.detached(priority: .userInitiated) {
             let sigWIDs = Self.captureOnScreenLayer0WIDs()
             let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
+            let rawHasWindowed = raw.contains { !$0.windows.isEmpty }
+            let previousCachedWindowsHaveLiveSpace: Bool = (!rawHasWindowed && !cachedWIDs.isEmpty)
+                ? WindowFocuser.anyWindowHasLiveSpace(cachedWIDs)
+                : false
             let candidates = DockAppsProvider.computeCandidates()
             let running = DockAppsProvider.computeRunningSet()
 
@@ -1863,10 +1961,16 @@ final class DockController: ObservableObject {
                 let cleaned = self.filterAliveGroups(ordered, prunedSince: startedAt)
                 DockAppsProvider.storeCandidates(candidates)
                 DockAppsProvider.storeRunningSet(running)
-                if epochAtStart == self.cacheEpoch {
+                let nowEnd = CFAbsoluteTimeGetCurrent()
+                if epochAtStart == self.cacheEpoch,
+                   !DockEmptyRefreshPolicy.shouldRejectEmptyCacheWrite(
+                       newIsEmpty: cleaned.isEmpty,
+                       now: nowEnd,
+                       lastSpaceTransitionAt: self.lastSpaceTransitionAt
+                   ) {
                     self.freshGroupsByDisplay[displayID] = CachedGroups(
                         groups: cleaned,
-                        updatedAt: CFAbsoluteTimeGetCurrent(),
+                        updatedAt: nowEnd,
                         isFresh: true
                     )
                     self.lastOrderedGroupsByDisplay[displayID] = self.orderByNativeDockPreservingTail(cleaned)
@@ -1882,7 +1986,8 @@ final class DockController: ObservableObject {
                         running: running,
                         displayID: displayID,
                         generation: self.openGeneration,
-                        startedAt: startedAt
+                        startedAt: startedAt,
+                        previousCachedWindowsHaveLiveSpace: previousCachedWindowsHaveLiveSpace
                     )
                 }
             }
@@ -1931,8 +2036,14 @@ final class DockController: ObservableObject {
         stopTrayAnimation()
         openFallbackWork?.cancel()
         openFallbackWork = nil
+        openEmptyRetryWork?.cancel()
+        openEmptyRetryWork = nil
+        openEmptyRetryCount = 0
+        transientEmptyConfirmCount = 0
         autoHideRefreshWork?.cancel()
         autoHideRefreshWork = nil
+        autoHideRefreshScheduledFireAt = 0
+        autoHideRefreshPendingFollowUpDelay = nil
         autoHideNeedsCandidatesRefresh = false
 
         if isVisible || (trayPanel?.isVisible == true) {
@@ -1980,71 +2091,97 @@ final class DockController: ObservableObject {
         if let cached = freshGroupsByDisplay[displayID],
            cached.isFresh || now - cached.updatedAt <= 0.4 {
             let alive = filterAliveGroups(cached.groups)
-            // 干净的缓存就算这次全员被洗掉（例如刚全部退出）也直出，别把用户押在枚举上 ✓
-            if !alive.isEmpty || cached.isFresh {
-                let unfiltered = orderedGroupsWithLaunching(
-                    base: alive,
-                    on: screen,
-                    displayID: displayID,
-                    commitAlwaysOnOrder: true
-                )
-                lastOrderedGroupsByDisplay[displayID] = unfiltered
-                let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
-                groups = partitioned.groups
-                launchables = partitioned.launchables
-                layoutAndShowStrip(on: screen)
-                performPeekHandoffIfNeeded(on: screen)
-                pollHover()
-            }
-            // 干净但久未续鲜：补一趟**不改顺序**的轻量复核（只剔幽灵 + 同步窗口数 + 补新开窗）✓
-            // 即使距上次续鲜 ≤0.4s，也做一次 ~0.2ms 的 `CGWindowList` 签名快检，兜住 `.accessory` 等
-            // 不发 `didLaunch`/`didActivate` 却刚刚开窗的应用（如灵动岛设置窗）✓
-            if !prewarmInFlightDisplays.contains(displayID) {
-                let startedAt = now
-                let epochAtStart = cacheEpoch
-                let needsFullRecheck = (now - cached.updatedAt > 0.4)
-                let cachedOnScreenWIDs = Set(alive.flatMap { $0.windows.filter { !$0.isMinimized }.map(\.wid) })
-                Task.detached(priority: .utility) {
-                    let sigWIDs = Self.captureOnScreenLayer0WIDs()
-                    let missingNewWindow = !sigWIDs.subtracting(cachedOnScreenWIDs).isEmpty
-                    guard needsFullRecheck || missingNewWindow else {
-                        await MainActor.run { [weak self] in
-                            guard let self, self.isVisible, self.openGeneration == gen else { return }
-                            self.lastObservedLayer0WIDs = sigWIDs
+            // 过渡期内拿到空缓存 ⇒ 不走 0ms 直出「无本屏窗口」，跌落到下方真实枚举路径
+            if alive.isEmpty && DockEmptyRefreshPolicy.isInSpaceTransitionGrace(
+                now: now,
+                lastSpaceTransitionAt: lastSpaceTransitionAt
+            ) {
+                // fall through to live enumeration below
+            } else {
+                // 干净的缓存就算这次全员被洗掉（例如刚全部退出）也直出，别把用户押在枚举上 ✓
+                if !alive.isEmpty || cached.isFresh {
+                    let unfiltered = orderedGroupsWithLaunching(
+                        base: alive,
+                        on: screen,
+                        displayID: displayID,
+                        commitAlwaysOnOrder: true
+                    )
+                    lastOrderedGroupsByDisplay[displayID] = unfiltered
+                    let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
+                    groups = partitioned.groups
+                    launchables = partitioned.launchables
+                    layoutAndShowStrip(on: screen)
+                    performPeekHandoffIfNeeded(on: screen)
+                    pollHover()
+                }
+                // 干净但久未续鲜：补一趟**不改顺序**的轻量复核（只剔幽灵 + 同步窗口数 + 补新开窗）✓
+                // 即使距上次续鲜 ≤0.4s，也做一次 ~0.2ms 的 `CGWindowList` 签名快检，兜住 `.accessory` 等
+                // 不发 `didLaunch`/`didActivate` 却刚刚开窗的应用（如灵动岛设置窗）✓
+                if !prewarmInFlightDisplays.contains(displayID) {
+                    let startedAt = now
+                    let epochAtStart = cacheEpoch
+                    let needsFullRecheck = (now - cached.updatedAt > 0.4)
+                    let cachedWIDs = Set(alive.flatMap { $0.windows.map(\.wid) })
+                    let cachedOnScreenWIDs = Set(alive.flatMap { $0.windows.filter { !$0.isMinimized }.map(\.wid) })
+                    Task.detached(priority: .utility) {
+                        let sigWIDs = Self.captureOnScreenLayer0WIDs()
+                        let missingNewWindow = !sigWIDs.subtracting(cachedOnScreenWIDs).isEmpty
+                        guard needsFullRecheck || missingNewWindow else {
+                            await MainActor.run { [weak self] in
+                                guard let self, self.isVisible, self.openGeneration == gen else { return }
+                                self.lastObservedLayer0WIDs = sigWIDs
+                            }
+                            return
                         }
-                        return
-                    }
-                    let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
-                    _ = DockAppsProvider.refreshNativePinnedApps()
-                    let running = DockAppsProvider.computeRunningSet()
+                        let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
+                        let rawHasWindowed = raw.contains { !$0.windows.isEmpty }
+                        let previousCachedWindowsHaveLiveSpace: Bool = (!rawHasWindowed && !cachedWIDs.isEmpty)
+                            ? WindowFocuser.anyWindowHasLiveSpace(cachedWIDs)
+                            : false
+                        _ = DockAppsProvider.refreshNativePinnedApps()
+                        let running = DockAppsProvider.computeRunningSet()
 
-                    await MainActor.run { [weak self] in
-                        guard let self else { return }
-                        if self.isVisible, self.openGeneration == gen {
-                            self.lastObservedLayer0WIDs = sigWIDs
-                        }
-                        let targetScreen = Self.screen(for: displayID) ?? screen
-                        let ordered = WindowEnumerator.orderByMRU(raw, on: targetScreen)
-                        IconProvider.prewarmMissing(for: ordered.map { (pid: $0.pid, bundleID: $0.bundleID) })
-                        DockAppsProvider.storeRunningSet(running)
-                        if epochAtStart == self.cacheEpoch {
-                            self.freshGroupsByDisplay[displayID] = CachedGroups(
-                                groups: self.filterAliveGroups(ordered, prunedSince: startedAt),
-                                updatedAt: CFAbsoluteTimeGetCurrent(),
-                                isFresh: true
+                        await MainActor.run { [weak self] in
+                            guard let self else { return }
+                            let targetScreen = Self.screen(for: displayID) ?? screen
+                            let ordered = WindowEnumerator.orderByMRU(raw, on: targetScreen)
+                            let nowEnd = CFAbsoluteTimeGetCurrent()
+                            let cleanedForCache = self.filterAliveGroups(ordered, prunedSince: startedAt)
+                            if self.isVisible,
+                               self.openGeneration == gen,
+                               !(cleanedForCache.isEmpty && DockEmptyRefreshPolicy.isInSpaceTransitionGrace(
+                                   now: nowEnd,
+                                   lastSpaceTransitionAt: self.lastSpaceTransitionAt
+                               )) {
+                                self.lastObservedLayer0WIDs = sigWIDs
+                            }
+                            IconProvider.prewarmMissing(for: ordered.map { (pid: $0.pid, bundleID: $0.bundleID) })
+                            DockAppsProvider.storeRunningSet(running)
+                            if epochAtStart == self.cacheEpoch,
+                               !DockEmptyRefreshPolicy.shouldRejectEmptyCacheWrite(
+                                   newIsEmpty: cleanedForCache.isEmpty,
+                                   now: nowEnd,
+                                   lastSpaceTransitionAt: self.lastSpaceTransitionAt
+                               ) {
+                                self.freshGroupsByDisplay[displayID] = CachedGroups(
+                                    groups: cleanedForCache,
+                                    updatedAt: nowEnd,
+                                    isFresh: true
+                                )
+                            }
+                            self.handleOpenEnumerationResult(
+                                ordered: ordered,
+                                running: running,
+                                displayID: displayID,
+                                generation: gen,
+                                startedAt: startedAt,
+                                previousCachedWindowsHaveLiveSpace: previousCachedWindowsHaveLiveSpace
                             )
                         }
-                        self.handleOpenEnumerationResult(
-                            ordered: ordered,
-                            running: running,
-                            displayID: displayID,
-                            generation: gen,
-                            startedAt: startedAt
-                        )
                     }
                 }
+                return
             }
-            return
         }
 
         let hasCachedAlive = !filterAliveGroups(freshGroupsByDisplay[displayID]?.groups ?? []).isEmpty
@@ -2089,28 +2226,46 @@ final class DockController: ObservableObject {
             return
         }
 
+        let cachedWIDs = Set((freshGroupsByDisplay[displayID]?.groups ?? []).flatMap { $0.windows.map(\.wid) })
+
         Task.detached(priority: .userInitiated) {
             let sigWIDs = Self.captureOnScreenLayer0WIDs()
             let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
+            let rawHasWindowed = raw.contains { !$0.windows.isEmpty }
+            let previousCachedWindowsHaveLiveSpace: Bool = (!rawHasWindowed && !cachedWIDs.isEmpty)
+                ? WindowFocuser.anyWindowHasLiveSpace(cachedWIDs)
+                : false
             let candidates = DockAppsProvider.computeCandidates()
             let running = DockAppsProvider.computeRunningSet()
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                if self.isVisible, self.openGeneration == gen {
-                    self.lastObservedLayer0WIDs = sigWIDs
-                }
                 let targetScreen = Self.screen(for: displayID) ?? self.activeScreen ?? screen
                 let ordered = WindowEnumerator.orderByMRU(raw, on: targetScreen)
+                let nowEnd = CFAbsoluteTimeGetCurrent()
+                let cleanedForCache = self.filterAliveGroups(ordered, prunedSince: startedAt)
+                if self.isVisible,
+                   self.openGeneration == gen,
+                   !(cleanedForCache.isEmpty && DockEmptyRefreshPolicy.isInSpaceTransitionGrace(
+                       now: nowEnd,
+                       lastSpaceTransitionAt: self.lastSpaceTransitionAt
+                   )) {
+                    self.lastObservedLayer0WIDs = sigWIDs
+                }
                 // ★★ 2026-11-25:新冒出来的 App(刚启动 / 刚从无窗变有窗)先派后台预热图标 ——
                 //   已命中 bundleID 二级缓存的当场 0ms 回填,其余抢在用户看到白纸之前落账 ✓
                 IconProvider.prewarmMissing(for: ordered.map { (pid: $0.pid, bundleID: $0.bundleID) })
                 DockAppsProvider.storeCandidates(candidates)
                 DockAppsProvider.storeRunningSet(running)
-                if epochAtStart == self.cacheEpoch {
+                if epochAtStart == self.cacheEpoch,
+                   !DockEmptyRefreshPolicy.shouldRejectEmptyCacheWrite(
+                       newIsEmpty: cleanedForCache.isEmpty,
+                       now: nowEnd,
+                       lastSpaceTransitionAt: self.lastSpaceTransitionAt
+                   ) {
                     self.freshGroupsByDisplay[displayID] = CachedGroups(
-                        groups: self.filterAliveGroups(ordered, prunedSince: startedAt),
-                        updatedAt: CFAbsoluteTimeGetCurrent(),
+                        groups: cleanedForCache,
+                        updatedAt: nowEnd,
                         isFresh: true
                     )
                 }
@@ -2119,7 +2274,8 @@ final class DockController: ObservableObject {
                     running: running,
                     displayID: displayID,
                     generation: gen,
-                    startedAt: startedAt
+                    startedAt: startedAt,
+                    previousCachedWindowsHaveLiveSpace: previousCachedWindowsHaveLiveSpace
                 )
             }
         }
@@ -2138,7 +2294,8 @@ final class DockController: ObservableObject {
         running: Set<String>,
         displayID: CGDirectDisplayID,
         generation: Int,
-        startedAt: CFAbsoluteTime
+        startedAt: CFAbsoluteTime,
+        previousCachedWindowsHaveLiveSpace: Bool = false
     ) {
         guard isVisible,
               generation == openGeneration,
@@ -2149,6 +2306,8 @@ final class DockController: ObservableObject {
 
         openFallbackWork?.cancel()
         openFallbackWork = nil
+        openEmptyRetryWork?.cancel()
+        openEmptyRetryWork = nil
 
         let cleaned = filterAliveGroups(ordered, prunedSince: startedAt)
         let unfiltered = orderedGroupsWithLaunching(
@@ -2157,7 +2316,6 @@ final class DockController: ObservableObject {
             displayID: displayID,
             commitAlwaysOnOrder: true
         )
-        lastOrderedGroupsByDisplay[displayID] = unfiltered
         let unlaunched = DockAppsProvider.launchables(excluding: effectiveRunningSet(base: running))
         let partitioned = applyWindowlessPartition(ordered: unfiltered, unlaunched: unlaunched)
         let resolvedGroups = partitioned.groups
@@ -2165,6 +2323,82 @@ final class DockController: ObservableObject {
 
         // a) 首屏还没上屏 ⇒ 直接按本轮枚举落名单（这是唯一允许「整块换」的时刻）✓
         guard hasRevealedInSession else {
+            let now = CFAbsoluteTimeGetCurrent()
+            if DockEmptyRefreshPolicy.shouldRetryInitialEmptyOpen(
+                newIsEmpty: resolvedGroups.isEmpty,
+                retryCount: openEmptyRetryCount,
+                now: now,
+                lastSpaceTransitionAt: lastSpaceTransitionAt,
+                previousCachedWindowsHaveLiveSpace: previousCachedWindowsHaveLiveSpace
+            ) {
+                openEmptyRetryCount += 1
+                let cachedWIDs = Set((freshGroupsByDisplay[displayID]?.groups ?? []).flatMap { $0.windows.map(\.wid) })
+                let epochAtRetry = cacheEpoch
+                let retryStartedAt = now
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self,
+                          self.isVisible,
+                          self.openGeneration == generation,
+                          self.activeDisplayID == displayID,
+                          !self.hasRevealedInSession,
+                          let retryScreen = Self.screen(for: displayID) ?? self.activeScreen else {
+                        return
+                    }
+                    Task.detached(priority: .userInitiated) {
+                        let raw = WindowEnumerator.rawGroups(on: retryScreen, includeMinimized: true)
+                        let rawHasWindowed = raw.contains { !$0.windows.isEmpty }
+                        let hasLiveSpace: Bool = (!rawHasWindowed && !cachedWIDs.isEmpty)
+                            ? WindowFocuser.anyWindowHasLiveSpace(cachedWIDs)
+                            : false
+                        let retryRunning = rawHasWindowed
+                            ? DockAppsProvider.computeRunningSet()
+                            : DockAppsProvider.runningSet()
+                        await MainActor.run { [weak self] in
+                            guard let self,
+                                  self.isVisible,
+                                  self.openGeneration == generation,
+                                  self.activeDisplayID == displayID else {
+                                return
+                            }
+                            let targetScreen = Self.screen(for: displayID) ?? self.activeScreen ?? retryScreen
+                            let retryOrdered = WindowEnumerator.orderByMRU(raw, on: targetScreen)
+                            if rawHasWindowed {
+                                DockAppsProvider.storeRunningSet(retryRunning)
+                            }
+                            let retryNow = CFAbsoluteTimeGetCurrent()
+                            let retryCleaned = self.filterAliveGroups(retryOrdered, prunedSince: retryStartedAt)
+                            if epochAtRetry == self.cacheEpoch,
+                               !DockEmptyRefreshPolicy.shouldRejectEmptyCacheWrite(
+                                   newIsEmpty: retryCleaned.isEmpty,
+                                   now: retryNow,
+                                   lastSpaceTransitionAt: self.lastSpaceTransitionAt
+                               ) {
+                                self.freshGroupsByDisplay[displayID] = CachedGroups(
+                                    groups: retryCleaned,
+                                    updatedAt: retryNow,
+                                    isFresh: true
+                                )
+                            }
+                            self.handleOpenEnumerationResult(
+                                ordered: retryOrdered,
+                                running: retryRunning,
+                                displayID: displayID,
+                                generation: generation,
+                                startedAt: retryStartedAt,
+                                previousCachedWindowsHaveLiveSpace: hasLiveSpace
+                            )
+                        }
+                    }
+                }
+                openEmptyRetryWork = work
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + DockEmptyRefreshPolicy.transitionRecheckDelay,
+                    execute: work
+                )
+                return
+            }
+            openEmptyRetryCount = 0
+            lastOrderedGroupsByDisplay[displayID] = unfiltered
             groups = resolvedGroups
             launchables = resolvedLaunchables
             layoutAndShowStrip(on: currentScreen)
@@ -2175,6 +2409,7 @@ final class DockController: ObservableObject {
 
         // b) 已上屏但当前是空名单（兜底吐了个空）⇒ 整块补上，同样不许空屏
         guard !groups.isEmpty || resolvedGroups.isEmpty else {
+            lastOrderedGroupsByDisplay[displayID] = unfiltered
             groups = resolvedGroups
             launchables = resolvedLaunchables
             layoutAndShowStrip(on: currentScreen)
@@ -2227,6 +2462,24 @@ final class DockController: ObservableObject {
             updated.append(fresh)
             addedAny = true
         }
+
+        if updated.isEmpty, !groups.isEmpty {
+            let decision = DockEmptyRefreshPolicy.evaluate(
+                currentIsNonEmpty: true,
+                newIsEmpty: true,
+                consecutiveEmptyCount: transientEmptyConfirmCount,
+                now: CFAbsoluteTimeGetCurrent(),
+                lastSpaceTransitionAt: lastSpaceTransitionAt,
+                previousWindowsHaveLiveSpace: previousCachedWindowsHaveLiveSpace
+            )
+            if case .deferAndRecheck(let retryDelay) = decision {
+                transientEmptyConfirmCount += 1
+                refreshVisibleAutoHideGroupsSoon(includeCandidates: false, delay: retryDelay)
+                return
+            }
+        }
+        transientEmptyConfirmCount = 0
+        lastOrderedGroupsByDisplay[displayID] = unfiltered
 
         let launchablesChanged = resolvedLaunchables.map(\.id) != launchables.map(\.id)
         guard !removedPIDs.isEmpty || addedAny || upgradedPlaceholder || windowsChanged || launchablesChanged else { return }
@@ -2290,8 +2543,14 @@ final class DockController: ObservableObject {
 
         openFallbackWork?.cancel()
         openFallbackWork = nil
+        openEmptyRetryWork?.cancel()
+        openEmptyRetryWork = nil
+        openEmptyRetryCount = 0
+        transientEmptyConfirmCount = 0
         autoHideRefreshWork?.cancel()
         autoHideRefreshWork = nil
+        autoHideRefreshScheduledFireAt = 0
+        autoHideRefreshPendingFollowUpDelay = nil
         autoHideNeedsCandidatesRefresh = false
         resetSegmentFlipImmediately()
         stripMorphGeneration &+= 1
@@ -2431,6 +2690,7 @@ final class DockController: ObservableObject {
         let inGroups = groups.contains(where: { $0.pid == pid })
         let inLaunchables = launchables.contains(where: { $0.runningPID == pid })
         guard inGroups || inLaunchables else { return }
+        transientEmptyConfirmCount = 0
 
         let oldHasToggle = showsTailToggleButton
         let newLaunchables = launchables.filter { $0.runningPID != pid }
@@ -2534,16 +2794,29 @@ final class DockController: ObservableObject {
                 DockAppsProvider.storeCandidates(candidates)
                 DockAppsProvider.storeRunningSet(running)
                 let updatedAt = CFAbsoluteTimeGetCurrent()
+                var needsRetry = false
                 for (displayID, originalScreen, raw) in rawByDisplay {
                     let currentScreen = Self.screen(for: displayID) ?? originalScreen
                     let ordered = WindowEnumerator.orderByMRU(raw, on: currentScreen)
                     let alive = self.filterAliveGroups(ordered)
+                    if DockEmptyRefreshPolicy.shouldRejectEmptyCacheWrite(
+                        newIsEmpty: alive.isEmpty,
+                        now: updatedAt,
+                        lastSpaceTransitionAt: self.lastSpaceTransitionAt
+                    ) {
+                        self.freshGroupsByDisplay[displayID]?.isFresh = false
+                        needsRetry = true
+                        continue
+                    }
                     self.freshGroupsByDisplay[displayID] = CachedGroups(
                         groups: alive,
                         updatedAt: updatedAt,
                         isFresh: true
                     )
                     self.lastOrderedGroupsByDisplay[displayID] = self.orderByNativeDockPreservingTail(alive)
+                }
+                if needsRetry && !self.isVisible {
+                    self.scheduleCacheRefreshSoon(markDirty: false)
                 }
             }
         }
@@ -2641,19 +2914,26 @@ final class DockController: ObservableObject {
             let token = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    let isSpaceChange = (name == NSWorkspace.activeSpaceDidChangeNotification)
+                    if isSpaceChange {
+                        self.notifySpaceTransitionHint()
+                        self.transientEmptyConfirmCount = 0
+                    }
                     self.scheduleCacheRefreshSoon(markDirty: true)
                     let needsCandidates = (name == NSWorkspace.didLaunchApplicationNotification)
+                    let delayAutoHide = isSpaceChange ? DockEmptyRefreshPolicy.spaceChangeFastRefreshDelay : 0.12
+                    let delayAlwaysOn = isSpaceChange ? DockEmptyRefreshPolicy.spaceChangeFastRefreshDelay : 0.25
                     if self.isAlwaysOnActive {
                         self.scheduleAlwaysOnFullscreenEvaluation()
                         // 只有「新 App 起来了」才需要重扫 Dock plist / LaunchServices；
                         // 切 App / 取消隐藏 / 换 Space 只刷窗口名单（didActivate 一天上千次，重扫太贵）✓
                         if self.isShowingPersistentStrip {
-                            self.refreshAlwaysOnGroupsSoon(includeCandidates: needsCandidates)
+                            self.refreshAlwaysOnGroupsSoon(includeCandidates: needsCandidates, delay: delayAlwaysOn)
                         } else if self.isVisible {
-                            self.refreshVisibleAutoHideGroupsSoon(includeCandidates: needsCandidates)
+                            self.refreshVisibleAutoHideGroupsSoon(includeCandidates: needsCandidates, delay: delayAutoHide)
                         }
                     } else if self.isVisible && !self.isShowingPersistentStrip {
-                        self.refreshVisibleAutoHideGroupsSoon(includeCandidates: needsCandidates)
+                        self.refreshVisibleAutoHideGroupsSoon(includeCandidates: needsCandidates, delay: delayAutoHide)
                     }
                 }
             }
@@ -2677,7 +2957,13 @@ final class DockController: ObservableObject {
                 self.debouncedRefreshWork = nil
                 self.autoHideRefreshWork?.cancel()
                 self.autoHideRefreshWork = nil
+                self.autoHideRefreshScheduledFireAt = 0
+                self.autoHideRefreshPendingFollowUpDelay = nil
                 self.autoHideNeedsCandidatesRefresh = false
+                self.openEmptyRetryWork?.cancel()
+                self.openEmptyRetryWork = nil
+                self.openEmptyRetryCount = 0
+                self.transientEmptyConfirmCount = 0
                 self.cacheEpoch &+= 1
                 // 常驻态：重新解析目标屏 + 重评全屏 + 原地重排，**不** dismiss 掉常驻模式 ✓
                 if self.isAlwaysOnActive {

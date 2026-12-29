@@ -29,9 +29,9 @@ final class DoubleOptionTap {
     static let shared = DoubleOptionTap()
     private init() {}
 
-    /// 设置项。**默认关**：macOS 本身没有这个功能，按"新开关一律默认对齐 macOS"的规则应为关。
+    /// 设置项。**默认开**（与 `Keys.swift` 中 `KeyDefaults.doubleOptionJumps = true` 一致）。
     /// UserDefaults 直读 ⇒ 设置里一改立刻生效，不用重启（和 panel.sheen 等既有开关同一套约定）。
-    /// key 随触发键换名(⌃→⌥),**不做旧值迁移**:功能默认关,丢一次开关状态无伤
+    /// key 随触发键换名(⌃→⌥),**不做旧值迁移**
     /// (先例:panel.puckRiseFromBottom → panel.slideFromLastApp 也是不迁移)。
     static let defaultsKey = Keys.pointerDoubleOptionJumps
     // ⚠️ 这里原来用 `bool(forKey:)`(没写过 ⇒ false,于是默认值写不成 true ✗)⇒
@@ -44,14 +44,18 @@ final class DoubleOptionTap {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var lastCleanDown: CFAbsoluteTime?   // 上一次"干净地按下 ⌥"的时刻
-    private var dirty = false                    // 这一轮按住 ⌥ 期间有没有夹别的键
+    private var lastOptionKeyCode: UInt16?       // 区分左 ⌥(0x3A) 与右 ⌥(0x3D)，换侧按不误凑双击
+    private var dirty = false                    // 这一轮按住 ⌥ 期间有没有夹别的键/点击/滚轮
     private var optionWasDown = false
     private static let minGap: Double = 0.06     // 太快 ⇒ 同一次按住的抖动，不算双击
     private static let maxGap: Double = 0.30     // 超过 ⇒ 不像"有意双击"（苹果 ~500ms 对修饰键太松）
 
     func start() {
-        guard globalMonitor == nil else { return }   // 幂等：重复 start 不会挂两套监听
-        let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
+        guard globalMonitor == nil && localMonitor == nil else { return }   // 幂等：重复 start 不会挂两套监听
+        let mask: NSEvent.EventTypeMask = [
+            .flagsChanged, .keyDown,
+            .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
+        ]
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] e in
             self?.handle(e)
         }
@@ -63,10 +67,33 @@ final class DoubleOptionTap {
         }
     }
 
+    /// 外部打标（如 Carbon 热键按下时调用，避免 `⌥Tab` 等热键与双击 `⌥` 撞车）。
+    func markDirty() {
+        dirty = true
+        lastCleanDown = nil
+        lastOptionKeyCode = nil
+    }
+
+    /// 停止监听并复位状态（信号退出 / 门禁清理时调用；之后可幂等重新 `start()`）。
+    func stop() {
+        if let globalMonitor {
+            NSEvent.removeMonitor(globalMonitor)
+            self.globalMonitor = nil
+        }
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+        lastCleanDown = nil
+        lastOptionKeyCode = nil
+        dirty = false
+        optionWasDown = false
+    }
+
     private func handle(_ e: NSEvent) {
         switch e.type {
-        case .keyDown:
-            dirty = true                       // 夹了别的按键 ⇒ 这一轮作废
+        case .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+            dirty = true                       // 夹了别的按键 / ⌥+点击 / ⌥+滚轮 ⇒ 这一轮作废
         case .flagsChanged:
             // ⌘/⌃/⇧ 动过也算"夹了别的键"（fn / capsLock 常驻，不算；⌥ 自己是触发键，不算）
             if !e.modifierFlags.intersection([.command, .control, .shift]).isEmpty { dirty = true }
@@ -74,13 +101,17 @@ final class DoubleOptionTap {
             guard optionDown != optionWasDown else { return }   // 只认状态翻转
             optionWasDown = optionDown
             guard optionDown else { return }                     // 抬起：什么都不做
+            let kc = e.keyCode
             let now = CFAbsoluteTimeGetCurrent()
-            if let prev = lastCleanDown, now - prev >= Self.minGap, now - prev <= Self.maxGap, !dirty {
+            let sameSide = (lastOptionKeyCode == kc)
+            if let prev = lastCleanDown, sameSide, now - prev >= Self.minGap, now - prev <= Self.maxGap, !dirty {
                 lastCleanDown = nil
+                lastOptionKeyCode = nil
                 dirty = false
                 if enabled { jumpToNextDisplay() }
             } else {
                 lastCleanDown = now
+                lastOptionKeyCode = kc
                 dirty = false
             }
         default:

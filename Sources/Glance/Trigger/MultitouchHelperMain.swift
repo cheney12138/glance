@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import IOKit
 import GlanceCore
 
 /// 无头触控辅助进程入口（`--multitouch-helper`）。
@@ -46,7 +47,19 @@ enum MultitouchHelperMain {
     private static let stateLock = NSLock()
     private static var devIDByPtr: [UInt: UInt64] = [:]
     private static var devBuiltInByID: [UInt64: Bool] = [:]
-    private static var retainedDevices: CFMutableArray?
+    private static var attachedDeviceIDs: Set<UInt64> = []
+    private static var retainedDeviceArrays: [CFMutableArray] = []
+
+    private static var createListFn: CreateList?
+    private static var registerFn: Register?
+    private static var startFn: StartDevice?
+    private static var getDeviceIDFn: GetDeviceID?
+    private static var isBuiltInFn: IsBuiltIn?
+
+    private static var ioNotifyPort: IONotificationPortRef?
+    private static var ioIterators: [io_iterator_t] = []
+    private static var hotplugDebounceTimer: CFRunLoopTimer?
+    private static let hotplugDebounceSeconds: CFAbsoluteTime = 0.5
 
     private static let writeLock = NSLock()
     private static var heartbeatTimer: DispatchSourceTimer?
@@ -70,54 +83,20 @@ enum MultitouchHelperMain {
             Darwin._exit(1)
         }
 
-        let createList = unsafeBitCast(symList, to: CreateList.self)
-        let register = unsafeBitCast(symRegister, to: Register.self)
-        let start = unsafeBitCast(symStart, to: StartDevice.self)
-        let getDeviceID = dlsym(lib, "MTDeviceGetDeviceID").map { unsafeBitCast($0, to: GetDeviceID.self) }
-        let isBuiltInFn = dlsym(lib, "MTDeviceIsBuiltIn").map { unsafeBitCast($0, to: IsBuiltIn.self) }
+        createListFn = unsafeBitCast(symList, to: CreateList.self)
+        registerFn = unsafeBitCast(symRegister, to: Register.self)
+        startFn = unsafeBitCast(symStart, to: StartDevice.self)
+        getDeviceIDFn = dlsym(lib, "MTDeviceGetDeviceID").map { unsafeBitCast($0, to: GetDeviceID.self) }
+        isBuiltInFn = dlsym(lib, "MTDeviceIsBuiltIn").map { unsafeBitCast($0, to: IsBuiltIn.self) }
 
-        // 4. 枚举并挂载全部多点触控设备（按硬件 ID 去重）。
-        var seenIDs = Set<UInt64>()
-        var total = 0
-        var builtInCount = 0
-        var externalCount = 0
-
-        if let devices = createList() {
-            retainedDevices = devices
-            let count = CFArrayGetCount(devices)
-            for i in 0..<count {
-                guard let raw = CFArrayGetValueAtIndex(devices, i) else { continue }
-                let ptr = UnsafeMutableRawPointer(mutating: raw)
-                let devID = resolveDeviceID(of: ptr, getDeviceID: getDeviceID)
-                guard seenIDs.insert(devID).inserted else { continue }
-                let builtIn = isBuiltInFn?(ptr) ?? true
-
-                stateLock.lock()
-                devIDByPtr[UInt(bitPattern: ptr)] = devID
-                devBuiltInByID[devID] = builtIn
-                stateLock.unlock()
-
-                register(ptr, contactCallback)
-                start(ptr, 0)
-
-                total += 1
-                if builtIn {
-                    builtInCount += 1
-                } else {
-                    externalCount += 1
-                }
-            }
-        }
-
-        // 5. 立即发送设备摘要与首帧心跳。
-        writePacket(MultitouchWireCodec.encode(.deviceSummary(
-            total: total,
-            builtIn: builtInCount,
-            external: externalCount
-        )))
+        // 4. 首次枚举并挂载全部多点触控设备（按硬件 ID 去重），并发送设备摘要与首帧心跳。
+        rescanAndAttachDevices(isInitial: true)
         writePacket(MultitouchWireCodec.encode(.heartbeat(
             uptimeSec: ProcessInfo.processInfo.systemUptime
         )))
+
+        // 5. 注册 IOKit 热插拔监听（AppleMultitouchDevice / AppleMultitouchHIDEventDriver，0.5s 防抖）。
+        installIOKitHotplugNotifications()
 
         // 6. 每 2s 周期性心跳，辅助主进程观测通道存活。
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
@@ -145,6 +124,159 @@ enum MultitouchHelperMain {
         }
         while true {
             CFRunLoopRun()
+        }
+    }
+
+    // MARK: - 设备扫描与 IOKit 热插拔
+
+    private static func rescanAndAttachDevices(isInitial: Bool) {
+        guard let createList = createListFn,
+              let register = registerFn,
+              let start = startFn else { return }
+
+        var currentIDs = Set<UInt64>()
+        var added = 0
+        var pruned = 0
+        var total = 0
+        var builtInCount = 0
+        var externalCount = 0
+
+        if let devices = createList() {
+            var retainedThisArray = false
+            let count = CFArrayGetCount(devices)
+            for i in 0..<count {
+                guard let raw = CFArrayGetValueAtIndex(devices, i) else { continue }
+                let ptr = UnsafeMutableRawPointer(mutating: raw)
+                let devID = resolveDeviceID(of: ptr, getDeviceID: getDeviceIDFn)
+                guard currentIDs.insert(devID).inserted else { continue }
+
+                stateLock.lock()
+                let alreadyAttached = attachedDeviceIDs.contains(devID)
+                stateLock.unlock()
+                if alreadyAttached { continue }
+
+                let builtIn = isBuiltInFn?(ptr) ?? true
+                stateLock.lock()
+                devIDByPtr[UInt(bitPattern: ptr)] = devID
+                devBuiltInByID[devID] = builtIn
+                attachedDeviceIDs.insert(devID)
+                if !retainedThisArray {
+                    retainedDeviceArrays.append(devices)
+                    retainedThisArray = true
+                }
+                stateLock.unlock()
+
+                register(ptr, contactCallback)
+                start(ptr, 0)
+                added += 1
+            }
+        }
+
+        // 清理已从设备列表消失的旧硬件 ID（不调用可能阻塞的 MTDeviceStop），以便蓝牙重连后可重新补挂。
+        stateLock.lock()
+        let vanishedIDs = attachedDeviceIDs.subtracting(currentIDs)
+        if !vanishedIDs.isEmpty {
+            attachedDeviceIDs.subtract(vanishedIDs)
+            for id in vanishedIDs {
+                devBuiltInByID.removeValue(forKey: id)
+            }
+            devIDByPtr = devIDByPtr.filter { !vanishedIDs.contains($0.value) }
+            pruned = vanishedIDs.count
+        }
+        total = attachedDeviceIDs.count
+        for id in attachedDeviceIDs {
+            if devBuiltInByID[id] ?? true {
+                builtInCount += 1
+            } else {
+                externalCount += 1
+            }
+        }
+        stateLock.unlock()
+
+        if isInitial || added > 0 || pruned > 0 {
+            if !isInitial {
+                logStderr("热插拔重扫完成：新增 \(added) · 移除 \(pruned) · 当前总计 \(total)(内建 \(builtInCount) · 外接 \(externalCount))")
+            }
+            writePacket(MultitouchWireCodec.encode(.deviceSummary(
+                total: total,
+                builtIn: builtInCount,
+                external: externalCount
+            )))
+        }
+    }
+
+    private static func installIOKitHotplugNotifications() {
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else {
+            logStderr("无法创建 IOKit 热插拔通知端口")
+            return
+        }
+        ioNotifyPort = port
+        let rlSource = IONotificationPortGetRunLoopSource(port).takeUnretainedValue()
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), rlSource, .commonModes)
+
+        let classes = ["AppleMultitouchDevice", "AppleMultitouchHIDEventDriver"]
+        let notificationTypes = [kIOMatchedNotification, kIOTerminatedNotification]
+
+        for className in classes {
+            for notifType in notificationTypes {
+                guard let matching = IOServiceMatching(className) else { continue }
+                var iterator: io_iterator_t = 0
+                let kr = IOServiceAddMatchingNotification(
+                    port,
+                    notifType,
+                    matching,
+                    ioHotplugCallback,
+                    nil,
+                    &iterator
+                )
+                if kr == KERN_SUCCESS {
+                    // 必须立刻排空初始迭代器，后续插入/重连/拔出事件才会继续触发回调。
+                    drainIterator(iterator)
+                    ioIterators.append(iterator)
+                } else {
+                    logStderr("注册 IOKit 通知失败(\(className), \(notifType)): kern=\(kr)")
+                }
+            }
+        }
+    }
+
+    private static let ioHotplugCallback: IOServiceMatchingCallback = { _, iterator in
+        drainIterator(iterator)
+        scheduleHotplugRescan()
+    }
+
+    private static func drainIterator(_ iterator: io_iterator_t) {
+        while true {
+            let service = IOIteratorNext(iterator)
+            if service == 0 { break }
+            IOObjectRelease(service)
+        }
+    }
+
+    private static func scheduleHotplugRescan() {
+        if let existing = hotplugDebounceTimer {
+            CFRunLoopTimerInvalidate(existing)
+            hotplugDebounceTimer = nil
+        }
+        let fireDate = CFAbsoluteTimeGetCurrent() + hotplugDebounceSeconds
+        let timer = CFRunLoopTimerCreate(
+            kCFAllocatorDefault,
+            fireDate,
+            0,
+            0,
+            0,
+            { timerRef, _ in
+                if let timerRef {
+                    CFRunLoopTimerInvalidate(timerRef)
+                }
+                MultitouchHelperMain.hotplugDebounceTimer = nil
+                MultitouchHelperMain.rescanAndAttachDevices(isInitial: false)
+            },
+            nil
+        )
+        if let timer {
+            hotplugDebounceTimer = timer
+            CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, .commonModes)
         }
     }
 

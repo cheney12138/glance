@@ -125,12 +125,16 @@ public enum StageGestureTakeoverPlan {
 
     /// 生成共享竖滑手势键（`vertKey`）的精确还原指令；绝不触碰 `TrackpadThreeFingerDrag`。
     /// - 有快照时按 `capturedTargetFingers` 还原内建/蓝牙两域原值（非 `nil` → `.setInt`，`nil` → `.remove`）；
-    /// - 无快照时默认恢复四指竖滑键为 `2`（不盲改三指键）。
-    public static func restoreVertSwipeMutations(from snapshot: StageGestureSnapshot?) -> [StagePrefMutation] {
+    /// - 无快照时按 `fallbackFingers`（默认 `4`）恢复对应竖滑键为 `2`（仅当明确传入 `3` 时才恢复三指键，避免误伤）。
+    public static func restoreVertSwipeMutations(
+        from snapshot: StageGestureSnapshot?,
+        fallbackFingers: Int = 4
+    ) -> [StagePrefMutation] {
         guard let snapshot else {
+            let vertKey = fallbackFingers == 3 ? threeFingerVertKey : fourFingerVertKey
             return [
-                .setInt(domain: .builtInTrackpad, key: fourFingerVertKey, value: 2),
-                .setInt(domain: .bluetoothTrackpad, key: fourFingerVertKey, value: 2),
+                .setInt(domain: .builtInTrackpad, key: vertKey, value: 2),
+                .setInt(domain: .bluetoothTrackpad, key: vertKey, value: 2),
             ]
         }
 
@@ -165,9 +169,12 @@ public enum StageGestureTakeoverPlan {
     /// 生成恢复指令列表：
     /// - 有快照时严格按 `capturedTargetFingers` 只还原自己动过的指型键与 Dock 键（`nil` → `.remove`，有值 → 写回原值）；
     ///   旧快照（`capturedAppExposeKey == false`）不动 `showAppExposeGestureEnabled`。
-    /// - 无快照时按安全默认恢复（四指竖滑 `2`、调度中心与应用 Exposé 手势开启 `true`，不盲改三指键）。
-    public static func restoreMutations(from snapshot: StageGestureSnapshot?) -> [StagePrefMutation] {
-        var mutations = restoreVertSwipeMutations(from: snapshot)
+    /// - 无快照时按 `fallbackFingers`（默认 `4`）与安全默认恢复（对应竖滑键 `2`、调度中心与应用 Exposé 手势开启 `true`）。
+    public static func restoreMutations(
+        from snapshot: StageGestureSnapshot?,
+        fallbackFingers: Int = 4
+    ) -> [StagePrefMutation] {
+        var mutations = restoreVertSwipeMutations(from: snapshot, fallbackFingers: fallbackFingers)
         guard let snapshot else {
             mutations.append(.setBool(domain: .dock, key: dockMissionControlGestureKey, value: true))
             mutations.append(.setBool(domain: .dock, key: dockAppExposeGestureKey, value: true))

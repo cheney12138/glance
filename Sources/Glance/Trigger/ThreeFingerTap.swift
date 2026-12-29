@@ -59,6 +59,8 @@ final class ThreeFingerTap {
     var onDoubleTapConfirm: (() -> Void)?
     /// 四指的落点:唤起 + 直接切到未启动环。接线在 GlanceApp,与 onFire 并排
     var onFireFour: (() -> Void)?
+    /// 检测到未被 Stage 认领的多指系统滑动手势（如切桌面 / 调度中心）时触发（主线程调用，已节流）。
+    var onSystemGestureActivity: (() -> Void)?
 
     // MARK: 自由排窗工作台上滑/下滑手势接线（由 App 层装配，不反向依赖 StageController）
     var isStageSwipeEnabled: (() -> Bool)?
@@ -244,12 +246,26 @@ final class ThreeFingerTap {
     }
     /// 睡醒/屏变化的重挂只装一次 ✓
     private var observing = false
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var appObservers: [NSObjectProtocol] = []
     /// 真硬件触控板活动监听（滚动/压感/手势；仅用于 MT 投递死亡检测，彻底排除外接鼠与跨屏键鼠软件误判 ✓）
     private var trackpadActivityMonitor: Any?
     /// 上次挂设备的时刻(久闲后的第一次唤起会用它做自愈判据 ✓)
     private var lastAttachAt: CFAbsoluteTime = 0
     /// 辅助进程最近一次重挂的原因（用于 `onDeviceSummary` 到来时更新 `reviveAttachAt`）
     private var pendingHelperReviveReason: String?
+    /// 辅助进程最近一次收到心跳的时间戳（受 `attachStateLock` 保护）
+    private var lastHelperHeartbeatAt: CFAbsoluteTime = 0
+    /// 低频心跳看门狗定时器（15s 周期 / 3s leeway，休眠期间暂停，受 `attachStateLock` 保护）
+    private var heartbeatWatchdogTimer: DispatchSourceTimer?
+    private static let heartbeatWatchdogIntervalSeconds: Int = 15
+    private static let heartbeatTimeoutSeconds: CFAbsoluteTime = 10.0
+    /// 系统是否处于睡眠中（受 `attachStateLock` 保护，防止休眠唤醒瞬间误判心跳超时）
+    private var systemIsSleeping = false
+    /// `deviceSummary(total: 0)` 退避重连状态（受 `attachStateLock` 保护）
+    private var zeroDeviceRetryCount = 0
+    private var zeroDeviceRetryWork: DispatchWorkItem?
+    private static let zeroDeviceRetryDelays: [TimeInterval] = [5.0, 15.0, 30.0, 60.0]
     /// 上次发起"投递死亡"重挂的时刻(独立冷却 60s,不被睡醒/屏变/补挂阻塞 ✓)
     private var lastDeadReviveAttemptAt: CFAbsoluteTime = 0
 
@@ -346,10 +362,17 @@ final class ThreeFingerTap {
         log.append(now)
         UserDefaults.standard.set(log, forKey: key)
         let path = Bundle.main.bundlePath
-        glog("[指点按] ⇒ 自动重启 Glance(\(reason)):1 秒后拉起新实例、本进程退出 ✓")
+        let oldPID = ProcessInfo.processInfo.processIdentifier
+        glog("[指点按] ⇒ 自动重启 Glance(\(reason)):等待旧进程退出(pid=\(oldPID))后拉起新实例 ✓")
         let t = Process()
         t.executableURL = URL(fileURLWithPath: "/bin/sh")
-        t.arguments = ["-c", "sleep 1; /usr/bin/open -n \"\(path)\""]
+        t.arguments = [
+            "-c",
+            "pid=$1; app=$2; i=0; while kill -0 \"$pid\" 2>/dev/null && [ $i -lt 40 ]; do sleep 0.1; i=$((i+1)); done; /usr/bin/open -n \"$app\"",
+            "glance-relaunch",
+            String(oldPID),
+            path
+        ]
         do {
             try t.run()
             // 仅在自重启 helper 确实已启动后，才在退出期保留原生 Dock 接管态，避免 1 秒内连续两次 killall Dock 闪菜单栏 ✓
@@ -439,7 +462,7 @@ final class ThreeFingerTap {
         let wakeGrace = now - lastWakeAt
         if revivedAt > 0, revivedAt >= frameAt, now - revivedAt >= 3.0,
            silence > 8.0, wakeGrace > 15 {
-            if usingHelperProcess {
+            if isUsingHelperProcess() {
                 feedLock.lock()
                 let shouldLog = !mtDeliveryDead
                 mtDeliveryDead = true
@@ -530,6 +553,17 @@ final class ThreeFingerTap {
     private var stageSwipeSuppressedDevices: Set<String> = []
     /// 当前持有活跃 Stage 手势的设备 key（多触控板并发时禁止竞争设备抢占/打断）。
     private var activeStageSwipeDeviceKey: String?
+    /// 当前正在进行的 Stage 跟手开启方向（用于断连/剪枝/停用时精准补发 `.cancelOpen` / `.cancelOpenExpose`）。
+    private enum StageOpenKind {
+        case workbench
+        case expose
+    }
+    private var activeStageSwipeOpenKind: StageOpenKind?
+    /// 非 Stage 多指系统手势起手锚点（按设备隔离）与节流时间戳（受 `feedLock` 保护）。
+    private var gestureMotionAnchors: [String: (count: Int, avgX: Double, avgY: Double)] = [:]
+    private var lastEarlySystemGestureNotifyAt: CFAbsoluteTime = 0
+    private static let earlySystemGestureMoveThreshold: Double = 0.035
+    private static let earlySystemGestureThrottleSeconds: CFAbsoluteTime = 0.4
     /// 每个设备最近一次收帧时间，用于清理已断开/超时的陈旧设备状态。
     private var lastDeviceFrameAt: [String: CFAbsoluteTime] = [:]
     private var lastPrunedDevicesAt: CFAbsoluteTime = 0
@@ -657,10 +691,11 @@ final class ThreeFingerTap {
         /// 喂一帧原始 MultitouchSupport 触点缓冲区,解码后复用 `feed(contacts:now:)`
         mutating func feed(nFingers: Int, data: UnsafeMutableRawPointer?) -> Int {
             var contacts: [TapRound.Contact] = []
-            if let data, nFingers > 0 {
-                contacts.reserveCapacity(nFingers)
+            let count = max(0, min(nFingers, MultitouchWireCodec.maxContactsPerFrame))
+            if let data, count > 0 {
+                contacts.reserveCapacity(count)
                 let ptr = data.assumingMemoryBound(to: Finger.self)
-                for i in 0..<nFingers {
+                for i in 0..<count {
                     let f = ptr[i]
                     contacts.append(TapRound.Contact(
                         id: f.identifier,
@@ -694,6 +729,107 @@ final class ThreeFingerTap {
         /// 标记"本轮已生效"(按压触发那条路用;抬手不再按点按重复计)
         mutating func markFired() { tracker.markFired() }
     }
+    private func isUsingHelperProcess() -> Bool {
+        attachStateLock.lock()
+        defer { attachStateLock.unlock() }
+        return usingHelperProcess
+    }
+
+    private func setUsingHelperProcess(_ value: Bool) {
+        attachStateLock.lock()
+        usingHelperProcess = value
+        attachStateLock.unlock()
+    }
+
+    private func startHeartbeatWatchdogLocked() {
+        heartbeatWatchdogTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let interval = Self.heartbeatWatchdogIntervalSeconds
+        timer.schedule(
+            deadline: .now() + .seconds(interval),
+            repeating: .seconds(interval),
+            leeway: .seconds(3)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.checkHelperHeartbeat()
+        }
+        heartbeatWatchdogTimer = timer
+        timer.resume()
+    }
+
+    private func stopHeartbeatWatchdogLocked() {
+        heartbeatWatchdogTimer?.cancel()
+        heartbeatWatchdogTimer = nil
+    }
+
+    private func checkHelperHeartbeat() {
+        guard isDiagnosticActive else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldRestart: Bool
+        attachStateLock.lock()
+        if !usingHelperProcess || systemIsSleeping {
+            shouldRestart = false
+        } else if now - lastWakeAt < 15.0 {
+            shouldRestart = false
+        } else if lastHelperHeartbeatAt > 0 && now - lastHelperHeartbeatAt > Self.heartbeatTimeoutSeconds {
+            // 先重置基准，避免在重启完成前重复触发
+            lastHelperHeartbeatAt = now
+            shouldRestart = true
+        } else {
+            shouldRestart = false
+        }
+        attachStateLock.unlock()
+
+        guard shouldRestart else { return }
+        glog(String(format: "[指点按·辅助] ⚠️ 心跳超时（>%.0fs 未收到心跳且未休眠）⇒ 自动热重启", Self.heartbeatTimeoutSeconds))
+        let cancelEvent: StageSwipeEvent?
+        feedLock.lock()
+        cancelEvent = resetSwipeAndPressStateLocked()
+        feedLock.unlock()
+        emitStageCancelOnMain(cancelEvent)
+        helperClient.restart(reason: "心跳超时")
+    }
+
+    private func scheduleZeroDeviceRetryIfNeeded() {
+        let delay: TimeInterval?
+        let attempt: Int
+        attachStateLock.lock()
+        guard usingHelperProcess else {
+            attachStateLock.unlock()
+            return
+        }
+        zeroDeviceRetryWork?.cancel()
+        zeroDeviceRetryWork = nil
+        guard zeroDeviceRetryCount < Self.zeroDeviceRetryDelays.count else {
+            attachStateLock.unlock()
+            return
+        }
+        delay = Self.zeroDeviceRetryDelays[zeroDeviceRetryCount]
+        zeroDeviceRetryCount += 1
+        attempt = zeroDeviceRetryCount
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.attachStateLock.lock()
+            self.zeroDeviceRetryWork = nil
+            let shouldRetry = self.usingHelperProcess && !self.systemIsSleeping
+            self.attachStateLock.unlock()
+            guard shouldRetry, self.isDiagnosticActive else { return }
+            self.attachDevices(reason: "0设备退避重试 #\(attempt)")
+        }
+        zeroDeviceRetryWork = work
+        attachStateLock.unlock()
+        if let delay {
+            glog(String(format: "[指点按] 当前未发现触控设备，%.0fs 后安排第 %d 次退避重连", delay, attempt))
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func cancelZeroDeviceRetryLocked() {
+        zeroDeviceRetryWork?.cancel()
+        zeroDeviceRetryWork = nil
+        zeroDeviceRetryCount = 0
+    }
+
     func start() {
         feedLock.lock()
         if started {
@@ -704,17 +840,22 @@ final class ThreeFingerTap {
         feedLock.unlock()
         refreshStageSwipeConfig()
         if !DebugFlags.multitouchInProcess {
-            usingHelperProcess = true
             configureHelperCallbacksIfNeeded()
+            let now = CFAbsoluteTimeGetCurrent()
             attachStateLock.lock()
-            lastAttachAt = CFAbsoluteTimeGetCurrent()
+            usingHelperProcess = true
+            lastAttachAt = now
+            lastHelperHeartbeatAt = now
             pendingHelperReviveReason = nil
+            systemIsSleeping = false
+            cancelZeroDeviceRetryLocked()
+            startHeartbeatWatchdogLocked()
             attachStateLock.unlock()
             helperClient.start()
             observeWakeAndScreenChanges()
             return
         }
-        usingHelperProcess = false
+        setUsingHelperProcess(false)
         guard Self.loadFramework() else { return }
         attachDevices(reason: "启动")
         observeWakeAndScreenChanges()
@@ -728,6 +869,12 @@ final class ThreeFingerTap {
             let kind: TrackpadKind = isBuiltIn ? .builtIn : .external
             self.handleContactFrame(deviceKey: deviceKey, kind: kind, contacts: contacts)
         }
+        helperClient.onHeartbeat = { [weak self] _ in
+            guard let self else { return }
+            self.attachStateLock.lock()
+            self.lastHelperHeartbeatAt = CFAbsoluteTimeGetCurrent()
+            self.attachStateLock.unlock()
+        }
         helperClient.onDeviceSummary = { [weak self] total, builtIn, external in
             guard let self else { return }
             let completedAt = CFAbsoluteTimeGetCurrent()
@@ -736,6 +883,9 @@ final class ThreeFingerTap {
             self.attachSucceededAt = completedAt
             let reviveReason = self.pendingHelperReviveReason
             self.pendingHelperReviveReason = nil
+            if total > 0 {
+                self.cancelZeroDeviceRetryLocked()
+            }
             self.attachStateLock.unlock()
             if let reviveReason,
                reviveReason.contains("投递死亡") || reviveReason.contains("重试") {
@@ -744,9 +894,12 @@ final class ThreeFingerTap {
                 self.feedLock.unlock()
             }
             if total == 0 {
+                let cancelEvent: StageSwipeEvent?
                 self.feedLock.lock()
-                self.resetSwipeAndPressStateLocked()
+                cancelEvent = self.resetSwipeAndPressStateLocked()
                 self.feedLock.unlock()
+                self.emitStageCancelOnMain(cancelEvent)
+                self.scheduleZeroDeviceRetryIfNeeded()
             }
             let stageCfg = self.stageSwipeConfigSnapshot()
             glog("[指点按] 辅助进程挂载 \(total) 个设备(内建 \(builtIn) · 外接 \(external)) · 三指=\(self.enabled ? "开" : "关")"
@@ -754,9 +907,13 @@ final class ThreeFingerTap {
         }
         helperClient.onFallbackToInProcess = { [weak self] reason in
             DispatchQueue.main.async {
-                guard let self, self.isDiagnosticActive, self.usingHelperProcess else { return }
+                guard let self, self.isDiagnosticActive, self.isUsingHelperProcess() else { return }
                 glog("[指点按] ⚠️ 辅助进程降级(\(reason)) ⇒ 回退为进程内 MultitouchSupport")
+                self.attachStateLock.lock()
                 self.usingHelperProcess = false
+                self.stopHeartbeatWatchdogLocked()
+                self.cancelZeroDeviceRetryLocked()
+                self.attachStateLock.unlock()
                 guard Self.loadFramework() else { return }
                 self.attachDevices(reason: "辅助进程降级")
             }
@@ -770,51 +927,96 @@ final class ThreeFingerTap {
     /// ⚠️ 本机 MTDeviceStop 永不返回的病例(2026-10-13):拆设备要挪到后台队列,
     /// 不能堵主线程;unregister 回调本身是安全的。
     /// 须在持有 `feedLock` 时调用：彻底清空按压账本、Stage 手势状态机、设备归属与待排空队列。
-    private func resetSwipeAndPressStateLocked() {
+    /// 若清空前正处于活跃的 Stage 开启轮次，返回对应 `.cancelOpen` / `.cancelOpenExpose` 供调用方解锁后补发。
+    @discardableResult
+    private func resetSwipeAndPressStateLocked() -> StageSwipeEvent? {
+        let cancelEvent: StageSwipeEvent?
+        switch activeStageSwipeOpenKind {
+        case .workbench:
+            cancelEvent = .cancelOpen
+        case .expose:
+            cancelEvent = .cancelOpenExpose
+        case nil:
+            cancelEvent = nil
+        }
         presses.removeAll()
         stageSwipeDetectors.removeAll()
         stageSwipeSuppressedDevices.removeAll()
         pendingStageEvents.removeAll()
         stageEventDrainScheduled = false
         activeStageSwipeDeviceKey = nil
+        activeStageSwipeOpenKind = nil
+        gestureMotionAnchors.removeAll()
         lastDeviceFrameAt.removeAll()
         lastPrunedDevicesAt = 0
         stageStateEpoch &+= 1
+        return cancelEvent
+    }
+
+    private func emitStageCancelOnMain(_ event: StageSwipeEvent?) {
+        guard let event else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let wasActive = self.stageOpenRoundActive
+            self.stageOpenBlockedThisRound = false
+            self.stageOpenBlockedAt = 0
+            self.stageOpenRoundActive = false
+            guard wasActive else { return }
+            self.feedLock.lock()
+            let handler = self.onStageSwipeEvent
+            self.feedLock.unlock()
+            handler?(event)
+        }
     }
 
     func stop(reason: String = "权限门禁(授权被删,唤起也是残的)") {
+        let cancelEvent: StageSwipeEvent?
         feedLock.lock()
         guard started else {
             feedLock.unlock()
             return
         }
         started = false
-        resetSwipeAndPressStateLocked()
+        cancelEvent = resetSwipeAndPressStateLocked()
         devIDByPtr.removeAll()
         devKindByID.removeAll()
         feedLock.unlock()
+        emitStageCancelOnMain(cancelEvent)
         glog("[指点按] 拆 Multitouch 通道(\(reason))")
         DispatchQueue.main.async { [weak self] in
             self?.doubleTapMatcher.cancelPending()
         }
         reviveVerifyWork?.cancel()
         reviveVerifyWork = nil
-        if usingHelperProcess {
-            helperClient.stop()
-            usingHelperProcess = false
-            attachStateLock.lock()
-            pendingHelperReviveReason = nil
-            attachStateLock.unlock()
-            return
-        }
+        removeWakeAndScreenObservers()
+
+        attachStateLock.lock()
+        stopHeartbeatWatchdogLocked()
+        cancelZeroDeviceRetryLocked()
+        let wasHelper = usingHelperProcess
+        usingHelperProcess = false
+        pendingHelperReviveReason = nil
+        lastHelperHeartbeatAt = 0
+        systemIsSleeping = false
         let devices = attachedDevices
         attachedDevices = []
+        let keptArrays = retainedDeviceArrays
+        retainedDeviceArrays = []
+        attachStateLock.unlock()
+
+        if wasHelper {
+            helperClient.stop()
+            return
+        }
         let unregister = Self.symbols?.unregister
         let stopDevice = Self.symbols?.stop
         DispatchQueue.global(qos: .utility).async {
-            for d in devices {
-                unregister?(d.ptr, Self.contactFrame)
-                stopDevice?(d.ptr)   // 可能不返回:后台队列里慢慢等,不堵主线程 ✓
+            // 持有 retainedDeviceArrays 直到注销与停止结束，防止 MTDeviceRef 悬垂
+            withExtendedLifetime(keptArrays) {
+                for d in devices {
+                    unregister?(d.ptr, Self.contactFrame)
+                    stopDevice?(d.ptr)   // 可能不返回:后台队列里慢慢等,不堵主线程 ✓
+                }
             }
         }
     }
@@ -886,10 +1088,12 @@ final class ThreeFingerTap {
     ///   ⇒ 重挂改成**先拆后挂**:旧把手逐个 `MTUnregisterContactFrameCallback + MTDeviceStop`,
     ///   再从新列表注册启动 —— 线程不堆积 ✓ 死挂清掉重来 ✓
     private var attachedDevices: [(ptr: UnsafeMutableRawPointer, id: UInt64)] = []
+    /// 保留每次 `MTDeviceCreateList()` 返回的 `CFMutableArray`，防止设备指针在回调期间悬垂（受 `attachStateLock` 保护）
+    private var retainedDeviceArrays: [CFMutableArray] = []
 
     private func attachDevices(reason: String) {
         guard isDiagnosticActive else { return }
-        if usingHelperProcess {
+        if isUsingHelperProcess() {
             let now = CFAbsoluteTimeGetCurrent()
             feedLock.lock()
             let frameAt = lastFrameAt
@@ -906,10 +1110,13 @@ final class ThreeFingerTap {
             attachStateLock.lock()
             pendingHelperReviveReason = isDeadRevive ? reason : nil
             lastAttachAt = now
+            lastHelperHeartbeatAt = now
             attachStateLock.unlock()
+            let cancelEvent: StageSwipeEvent?
             feedLock.lock()
-            resetSwipeAndPressStateLocked()
+            cancelEvent = resetSwipeAndPressStateLocked()
             feedLock.unlock()
+            emitStageCancelOnMain(cancelEvent)
             glog("[指点按] 辅助进程热重启(\(reason))")
             helperClient.restart(reason: reason)
             return
@@ -974,13 +1181,22 @@ final class ThreeFingerTap {
         // 先拆(上一轮的把手还活着 —— 它们的列表从未释放,指针有效 ✓)
         // ⚠️ 轻量路(楔住重试)跳过整段"先拆":`MTUnregister…`/`MTDeviceStop` 正是卡死的调用 ✗
         //   那些把手已经死了 ⇒ 直接丢掉引用、重新 register+start 一遍 ✓
-        let detached = attachedDevices.count
+        attachStateLock.lock()
+        let existingSnapshot = attachedDevices
+        let previousArrays = light ? [] : retainedDeviceArrays
         if !light {
-            for d in attachedDevices {
-                sym.unregister?(d.ptr, Self.contactFrame)
-                sym.stop?(d.ptr)
-            }
             attachedDevices.removeAll()
+            retainedDeviceArrays.removeAll()
+        }
+        attachStateLock.unlock()
+        let detached = existingSnapshot.count
+        if !light {
+            withExtendedLifetime(previousArrays) {
+                for d in existingSnapshot {
+                    sym.unregister?(d.ptr, Self.contactFrame)
+                    sym.stop?(d.ptr)
+                }
+            }
             feedLock.lock()
             devIDByPtr.removeAll()
             devKindByID.removeAll()
@@ -1004,10 +1220,13 @@ final class ThreeFingerTap {
         let shouldRefreshExisting = isDeadRevive || (isSystemRecovery && !recentlyActive)
         var added = 0
         var seenIDs = Set<UInt64>()
+        var retainedThisArray = false
         if !light || shouldRefreshExisting {
+            let cancelEvent: StageSwipeEvent?
             feedLock.lock()
-            resetSwipeAndPressStateLocked()
+            cancelEvent = resetSwipeAndPressStateLocked()
             feedLock.unlock()
+            emitStageCancelOnMain(cancelEvent)
         }
         for i in 0..<count {
             guard let raw = CFArrayGetValueAtIndex(devices, i) else { continue }
@@ -1015,28 +1234,40 @@ final class ThreeFingerTap {
             let devID = Self.deviceID(of: p)
             guard seenIDs.insert(devID).inserted else { continue }
             let devKind = Self.trackpadKind(of: p)
-            if light, attachedDevices.contains(where: { $0.id == devID }) {
-                if !shouldRefreshExisting { continue }
-                for old in attachedDevices where old.id == devID {
+            if light {
+                attachStateLock.lock()
+                let hasSameID = attachedDevices.contains(where: { $0.id == devID })
+                let oldMatches = (hasSameID && shouldRefreshExisting) ? attachedDevices.filter { $0.id == devID } : []
+                if !oldMatches.isEmpty {
+                    attachedDevices.removeAll { $0.id == devID }
+                }
+                attachStateLock.unlock()
+                if hasSameID && !shouldRefreshExisting { continue }
+                for old in oldMatches {
                     sym.unregister?(old.ptr, Self.contactFrame)
                     feedLock.lock()
                     devIDByPtr.removeValue(forKey: UInt(bitPattern: old.ptr))
                     feedLock.unlock()
                 }
-                attachedDevices.removeAll { $0.id == devID }
             }
+            attachStateLock.lock()
+            if !retainedThisArray {
+                retainedDeviceArrays.append(devices)
+                retainedThisArray = true
+            }
+            attachedDevices.append((ptr: p, id: devID))
+            attachStateLock.unlock()
             sym.register(p, Self.contactFrame)
             sym.start(p, 0)
-            attachedDevices.append((ptr: p, id: devID))
             feedLock.lock()
             devIDByPtr[UInt(bitPattern: p)] = devID
             devKindByID[devID] = devKind
             feedLock.unlock()
             added += 1
         }
-        let attached = attachedDevices.count
         let completedAt = CFAbsoluteTimeGetCurrent()
         attachStateLock.lock()
+        let attached = attachedDevices.count
         if added > 0 {
             lastAttachAt = completedAt
             attachSucceededAt = completedAt
@@ -1054,42 +1285,98 @@ final class ThreeFingerTap {
              + " · 四指=\(enabledFour ? "开" : "关") · Stage上滑=\(stageCfg.enabled ? "开" : "关") · Exposé下滑=\(stageCfg.appExposeEnabled ? "开" : "关")")
     }
 
-    func noteWake() { lastWakeAt = CFAbsoluteTimeGetCurrent() }
+    func noteWake() {
+        let now = CFAbsoluteTimeGetCurrent()
+        lastWakeAt = now
+        attachStateLock.lock()
+        systemIsSleeping = false
+        lastHelperHeartbeatAt = now
+        zeroDeviceRetryCount = 0
+        attachStateLock.unlock()
+    }
 
     /// 睡醒 / 息屏唤醒 / 解锁 / 屏参数变化 ⇒ 重挂(这些正是"设备回调会死"的时刻 ✓)
     private func observeWakeAndScreenChanges() {
-        guard !observing else { return }
-        observing = true
-        let c = NSWorkspace.shared.notificationCenter
-        c.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
-            ThreeFingerTap.shared.noteWake()
-            // ★ 醒来那一刻设备列表常常还没登记全(实测:睡前 2 个 ⇒ 醒来只挂到 1 个)⇒ 补挂几次。
-            //   首次(0s)静默时刷新内建板旧句柄；后续补挂(1.5/4/9s)仅补新面孔，无副作用 ✓
-            for delay in [0.0, 1.5, 4.0, 9.0] {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                    ThreeFingerTap.shared.attachDevices(reason: delay == 0 ? "睡醒" : "睡醒补挂 \(Int(delay))s")
+        let install = { [weak self] in
+            guard let self, !self.observing else { return }
+            self.observing = true
+            let c = NSWorkspace.shared.notificationCenter
+            let sleepObs = c.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.attachStateLock.lock()
+                self.systemIsSleeping = true
+                self.attachStateLock.unlock()
+            }
+            let wakeObs = c.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.noteWake()
+                // ★ 醒来那一刻设备列表常常还没登记全(实测:睡前 2 个 ⇒ 醒来只挂到 1 个)⇒ 补挂几次。
+                //   首次(0s)静默时刷新内建板旧句柄；后续补挂(1.5/4/9s)仅补新面孔，无副作用 ✓
+                for delay in [0.0, 1.5, 4.0, 9.0] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        self?.attachDevices(reason: delay == 0 ? "睡醒" : "睡醒补挂 \(Int(delay))s")
+                    }
                 }
             }
+            let screenWakeObs = c.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.noteWake()
+                self.attachDevices(reason: "息屏唤醒")
+            }
+            let sessionObs = c.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.noteWake()
+                self.attachDevices(reason: "会话解锁")
+            }
+            self.workspaceObservers = [sleepObs, wakeObs, screenWakeObs, sessionObs]
+            let screenParamsObs = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.noteWake()
+                self.attachDevices(reason: "屏参数变化")
+            }
+            self.appObservers = [screenParamsObs]
+            let trackpadMask: NSEvent.EventTypeMask = [
+                .scrollWheel, .pressure, .beginGesture, .magnify, .smartMagnify, .rotate, .swipe
+            ]
+            self.trackpadActivityMonitor = NSEvent.addGlobalMonitorForEvents(matching: trackpadMask) { [weak self] event in
+                guard let self, Self.isPhysicalTrackpadActivity(event) else { return }
+                self.reviveIfFramesDead()
+            }
         }
-        c.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { _ in
-            ThreeFingerTap.shared.noteWake()
-            ThreeFingerTap.shared.attachDevices(reason: "息屏唤醒")
+        if Thread.isMainThread {
+            install()
+        } else {
+            DispatchQueue.main.async(execute: install)
         }
-        c.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { _ in
-            ThreeFingerTap.shared.noteWake()
-            ThreeFingerTap.shared.attachDevices(reason: "会话解锁")
+    }
+
+    private func removeWakeAndScreenObservers() {
+        let remove = { [weak self] in
+            guard let self else { return }
+            let wsCenter = NSWorkspace.shared.notificationCenter
+            for obs in self.workspaceObservers {
+                wsCenter.removeObserver(obs)
+            }
+            self.workspaceObservers.removeAll()
+            let defaultCenter = NotificationCenter.default
+            for obs in self.appObservers {
+                defaultCenter.removeObserver(obs)
+            }
+            self.appObservers.removeAll()
+            if let monitor = self.trackpadActivityMonitor {
+                NSEvent.removeMonitor(monitor)
+                self.trackpadActivityMonitor = nil
+            }
+            self.observing = false
         }
-        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
-                                              object: nil, queue: .main) { _ in
-            ThreeFingerTap.shared.noteWake()
-            ThreeFingerTap.shared.attachDevices(reason: "屏参数变化")
-        }
-        let trackpadMask: NSEvent.EventTypeMask = [
-            .scrollWheel, .pressure, .beginGesture, .magnify, .smartMagnify, .rotate, .swipe
-        ]
-        trackpadActivityMonitor = NSEvent.addGlobalMonitorForEvents(matching: trackpadMask) { [weak self] event in
-            guard let self, Self.isPhysicalTrackpadActivity(event) else { return }
-            self.reviveIfFramesDead()
+        if Thread.isMainThread {
+            remove()
+        } else {
+            DispatchQueue.main.async(execute: remove)
         }
     }
 
@@ -1320,8 +1607,8 @@ final class ThreeFingerTap {
         tap.feedLock.unlock()
 
         var contacts: [TapRound.Contact] = []
-        if let data, nFingers > 0 {
-            let count = Int(nFingers)
+        let count = max(0, min(Int(nFingers), MultitouchWireCodec.maxContactsPerFrame))
+        if let data, count > 0 {
             contacts.reserveCapacity(count)
             let ptr = data.assumingMemoryBound(to: Finger.self)
             for i in 0..<count {
@@ -1358,6 +1645,7 @@ final class ThreeFingerTap {
         let detectorKey = String(devKey)
         var shouldScheduleStageDrain = false
         var stageClaimLog: String?
+        var shouldNotifyEarlySystemGesture = false
 
         feedLock.lock()
         guard started else {
@@ -1371,9 +1659,12 @@ final class ThreeFingerTap {
                 (key != detectorKey && frameTime - lastAt > 3.0) ? key : nil
             }
             var didPruneStageState = false
+            var emittedPruneCancel = false
             for key in staleKeys {
                 lastDeviceFrameAt.removeValue(forKey: key)
-                if stageSwipeDetectors.removeValue(forKey: key) != nil {
+                gestureMotionAnchors.removeValue(forKey: key)
+                let prunedDetector = stageSwipeDetectors.removeValue(forKey: key)
+                if prunedDetector != nil {
                     didPruneStageState = true
                 }
                 stageSwipeSuppressedDevices.remove(key)
@@ -1381,11 +1672,21 @@ final class ThreeFingerTap {
                     presses.removeValue(forKey: devID)
                 }
                 if activeStageSwipeDeviceKey == key {
+                    if let openKind = activeStageSwipeOpenKind {
+                        let cancelEvent: StageSwipeEvent = (openKind == .workbench) ? .cancelOpen : .cancelOpenExpose
+                        pendingStageEvents.append(cancelEvent)
+                        if !stageEventDrainScheduled {
+                            stageEventDrainScheduled = true
+                            shouldScheduleStageDrain = true
+                        }
+                        activeStageSwipeOpenKind = nil
+                        emittedPruneCancel = true
+                    }
                     activeStageSwipeDeviceKey = nil
                     didPruneStageState = true
                 }
             }
-            if didPruneStageState {
+            if didPruneStageState && !emittedPruneCancel {
                 stageStateEpoch &+= 1
             }
         }
@@ -1414,12 +1715,20 @@ final class ThreeFingerTap {
             )
             stageSwipeDetectors[detectorKey] = detector
 
-            // 丢抬手帧 / staleTimeout 静默复位：detector 从 claimed 回到未 claimed 且未发终态事件 ⇒ 推进 epoch 复位主线程拦截态
+            // 丢抬手帧 / staleTimeout 静默复位：detector 从 claimed 回到未 claimed 且未发终态事件 ⇒ 补发取消事件并复位拦截态
             if wasClaimed && !detector.isClaimed && swipeEvent == .none {
                 if activeStageSwipeDeviceKey == detectorKey {
+                    if let openKind = activeStageSwipeOpenKind {
+                        let cancelEvent: StageSwipeEvent = (openKind == .workbench) ? .cancelOpen : .cancelOpenExpose
+                        pendingStageEvents.append(cancelEvent)
+                        activeStageSwipeOpenKind = nil
+                    } else {
+                        stageStateEpoch &+= 1
+                    }
                     activeStageSwipeDeviceKey = nil
+                } else {
+                    stageStateEpoch &+= 1
                 }
-                stageStateEpoch &+= 1
             }
 
             var eventToEnqueue: StageSwipeEvent = .none
@@ -1484,18 +1793,21 @@ final class ThreeFingerTap {
             case .none:
                 break
             case .interactiveProgress:
+                activeStageSwipeOpenKind = .workbench
                 if case .interactiveProgress = pendingStageEvents.last {
                     pendingStageEvents[pendingStageEvents.count - 1] = eventToEnqueue
                 } else {
                     pendingStageEvents.append(eventToEnqueue)
                 }
             case .interactiveExposeProgress:
+                activeStageSwipeOpenKind = .expose
                 if case .interactiveExposeProgress = pendingStageEvents.last {
                     pendingStageEvents[pendingStageEvents.count - 1] = eventToEnqueue
                 } else {
                     pendingStageEvents.append(eventToEnqueue)
                 }
             case .commitOpen, .cancelOpen, .commitOpenExpose, .cancelOpenExpose, .commitDismiss:
+                activeStageSwipeOpenKind = nil
                 pendingStageEvents.append(eventToEnqueue)
             }
             if !stageEventDrainScheduled && !pendingStageEvents.isEmpty {
@@ -1505,20 +1817,64 @@ final class ThreeFingerTap {
         } else if !stageSwipeDetectors.isEmpty
                     || !stageSwipeSuppressedDevices.isEmpty
                     || !pendingStageEvents.isEmpty
-                    || activeStageSwipeDeviceKey != nil {
-            stageSwipeDetectors.removeAll()
-            stageSwipeSuppressedDevices.removeAll()
-            pendingStageEvents.removeAll()
-            stageEventDrainScheduled = false
-            activeStageSwipeDeviceKey = nil
-            stageStateEpoch &+= 1
+                    || activeStageSwipeDeviceKey != nil
+                    || activeStageSwipeOpenKind != nil {
+            if let openKind = activeStageSwipeOpenKind {
+                let cancelEvent: StageSwipeEvent = (openKind == .workbench) ? .cancelOpen : .cancelOpenExpose
+                stageSwipeDetectors.removeAll()
+                stageSwipeSuppressedDevices.removeAll()
+                pendingStageEvents = [cancelEvent]
+                activeStageSwipeDeviceKey = nil
+                activeStageSwipeOpenKind = nil
+                if !stageEventDrainScheduled {
+                    stageEventDrainScheduled = true
+                    shouldScheduleStageDrain = true
+                }
+            } else {
+                stageSwipeDetectors.removeAll()
+                stageSwipeSuppressedDevices.removeAll()
+                pendingStageEvents.removeAll()
+                stageEventDrainScheduled = false
+                activeStageSwipeDeviceKey = nil
+                stageStateEpoch &+= 1
+            }
         }
 
         if skipTapRound {
+            gestureMotionAnchors.removeValue(forKey: detectorKey)
             feedLock.unlock()
             if let stageClaimLog { glog(stageClaimLog) }
             dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
             return
+        }
+
+        // 未被 Stage 认领的 ≥3 指 / 5 指滑动起手阶段：位移超阈值即节流通知 NativeDockGuard，
+        // 不再等待 TapRound 抬手通过时长/重量门。
+        let activeForSystemGesture = contacts.filter {
+            $0.state >= 1 && $0.state <= 4 && $0.size > 0.08 && $0.majorAxis < 22.0
+        }
+        if activeForSystemGesture.count >= 3 {
+            let invCount = 1.0 / Double(activeForSystemGesture.count)
+            var sumX = 0.0
+            var sumY = 0.0
+            for c in activeForSystemGesture {
+                sumX += c.normalized.x
+                sumY += c.normalized.y
+            }
+            let avgX = sumX * invCount
+            let avgY = sumY * invCount
+            if let anchor = gestureMotionAnchors[detectorKey], anchor.count == activeForSystemGesture.count {
+                let move = hypot(avgX - anchor.avgX, avgY - anchor.avgY)
+                if move >= Self.earlySystemGestureMoveThreshold,
+                   frameTime - lastEarlySystemGestureNotifyAt >= Self.earlySystemGestureThrottleSeconds {
+                    lastEarlySystemGestureNotifyAt = frameTime
+                    shouldNotifyEarlySystemGesture = true
+                }
+            } else {
+                gestureMotionAnchors[detectorKey] = (activeForSystemGesture.count, avgX, avgY)
+            }
+        } else {
+            gestureMotionAnchors.removeValue(forKey: detectorKey)
         }
 
         let touching = presses[devKey, default: Press()].feed(contacts: contacts)
@@ -1539,6 +1895,12 @@ final class ThreeFingerTap {
             //   "按住"这个意图改由时长窗口 `pressHoldRange` 在抬手时认领 ✓
             //   (LumaRing 的原文只剩一句:`if (!activeCount) { fire = matched && ... }` ✓)
             feedLock.unlock()
+            if shouldNotifyEarlySystemGesture {
+                NativeDockGuard.shared.notifySystemGesture(reason: "多指系统手势")
+                DispatchQueue.main.async {
+                    ThreeFingerTap.shared.onSystemGestureActivity?()
+                }
+            }
             if let stageClaimLog { glog(stageClaimLog) }
             dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
             return
@@ -1572,6 +1934,12 @@ final class ThreeFingerTap {
         }
         presses[devKey]?.endRound()          // 再清账(id 跨轮累计 ⇒ 手指数算成 11 ✗)
         feedLock.unlock()
+        if shouldNotifyEarlySystemGesture {
+            NativeDockGuard.shared.notifySystemGesture(reason: "多指系统手势")
+            DispatchQueue.main.async {
+                ThreeFingerTap.shared.onSystemGestureActivity?()
+            }
+        }
         if let stageClaimLog { glog(stageClaimLog) }
         dispatchStageSwipeOutputs(scheduleDrain: shouldScheduleStageDrain)
         if case .rejected(let reason) = outcome, reason.isEmpty {
@@ -1584,6 +1952,13 @@ final class ThreeFingerTap {
             let now = CFAbsoluteTimeGetCurrent()
             switch outcome {
             case let .fireThree(held, norm, absMove, maxSize, maxMajor):
+                // 开关关闭 / 截图会话 / 前台应用黑名单：必须先于冷却状态机、触感与拖拽撤销监听拦截。
+                guard tap.enabled else { return }
+                if ThreeFingerTap.gestureBlockedByCapture("三指点按")
+                    || ThreeFingerTap.gestureBlockedByFrontmostApp("三指点按") {
+                    tap.doubleTapMatcher.cancelPending()
+                    return
+                }
                 let canConfirm = tap.canConfirmDoubleTap?() ?? false
                 switch tap.doubleTapMatcher.handleThreeFingerTap(
                     at: now,
@@ -1595,25 +1970,13 @@ final class ThreeFingerTap {
                     glog(String(format: "[指点按] 三指 %.0fms → 防抖(距上次 %.2fs),不重复动作", held, since))
                     return
                 case .fireDoubleTapConfirm(let interval):
-                    if ThreeFingerTap.gestureBlockedByCapture("三指双击")
-                        || ThreeFingerTap.gestureBlockedByFrontmostApp("三指双击") {
-                        tap.doubleTapMatcher.cancelPending()
-                        return
-                    }
                     ThreeFingerTap.cancelActiveDragWatch()
                     tap.onDoubleTapConfirm?()
                     glog(String(format: "[指点按] 三指双击 %.0fms(间隔 %.0fms) → 快速切换上一应用", held, interval * 1000))
                     Haptics.fire(.summonThreeFinger)
                 case .fireSingleTap:
-                    if ThreeFingerTap.gestureBlockedByCapture("三指点按")
-                        || ThreeFingerTap.gestureBlockedByFrontmostApp("三指点按") {
-                        tap.doubleTapMatcher.cancelPending()
-                        return
-                    }
-                    if tap.enabled {
-                        DiagnosticRingBuffer.shared.recordThreeFingerFire(fourFinger: false)
-                        tap.onFire?()
-                    }
+                    DiagnosticRingBuffer.shared.recordThreeFingerFire(fourFinger: false)
+                    tap.onFire?()
                     // ★ 2026-11-25:日志**挪到唤起之后** —— `glog` 是同步 stdout 写(可能几毫秒),
                     //   放在 `onFire?()` 之前会直接拖慢面板首帧。判卷本身已经在上面了(不影响可观测性)✓
                     glog(String(format: "[指点按] 三指 %.0fms[state %@] 位移 norm=%.4f abs=%.1f size=%.1f major=%.1f → 唤起(钉住)%@",
@@ -1623,16 +1986,16 @@ final class ThreeFingerTap {
                     ThreeFingerTap.cancelIfDragStarted(reason: "三指点按", deviceKey: devKey)
                 }
             case let .fireFour(held, norm, absMove, maxSize, maxMajor):
+                // 开关关闭 / 截图会话 / 前台应用黑名单：必须先于冷却状态机与触感拦截。
+                guard tap.enabledFour else { return }
+                if ThreeFingerTap.gestureBlockedByCapture("四指点按")
+                    || ThreeFingerTap.gestureBlockedByFrontmostApp("四指点按") { return }
                 guard tap.doubleTapMatcher.handleFourFingerTap(at: now) else {
                     glog(String(format: "[指点按] 四指 %.0fms → 防抖冷却中,不重复动作", held))
                     return
                 }
-                if ThreeFingerTap.gestureBlockedByCapture("四指点按")
-                    || ThreeFingerTap.gestureBlockedByFrontmostApp("四指点按") { return }
-                if tap.enabledFour {
-                    DiagnosticRingBuffer.shared.recordThreeFingerFire(fourFinger: true)
-                    tap.onFireFour?()
-                }
+                DiagnosticRingBuffer.shared.recordThreeFingerFire(fourFinger: true)
+                tap.onFireFour?()
                 // ★ 2026-11-25:同三指那一支 —— 日志让位给唤起首帧 ✓
                 glog(String(format: "[指点按] 四指 %.0fms[state %@] 位移 norm=%.4f abs=%.1f size=%.1f major=%.1f → 唤起并直接进未启动环(钉住)%@",
                             held, states, norm, absMove, maxSize, maxMajor, graceNote))
@@ -1643,6 +2006,7 @@ final class ThreeFingerTap {
                 glog(String(format: "[指点按] 滑动(位移 norm=%.3f > %.2f)→ 让给系统,不动作",
                             norm, ThreeFingerTap.maxMove))
                 NativeDockGuard.shared.notifySystemGesture(reason: "多指滑动")
+                tap.onSystemGestureActivity?()
             case let .rejected(reason):
                 if !reason.isEmpty { glog("[指点按] \(reason)") }
             }

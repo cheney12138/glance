@@ -168,6 +168,22 @@ public enum NativeDockGuardPolicy {
         return false
     }
 
+    /// 判定 `CoreDockGetRect` 返回的原生 Dock 矩形是否侵入任意屏幕（先与 `displayFrames` 求交再按阈值判定，避免屏外非零矩形误杀）。
+    public static func isCoreDockRectIntruding(
+        rect: CGRect,
+        displayFrames: [CGRect],
+        orientation: String
+    ) -> Bool {
+        guard !rect.isNull, !rect.isInfinite, rect.width > 1, rect.height > 1, !displayFrames.isEmpty else {
+            return false
+        }
+        return isDockIntruding(
+            dockListFrame: rect,
+            displayFrames: displayFrames,
+            orientation: orientation
+        )
+    }
+
     public static func shouldRecoverStuckDock(
         autohideEnabled: Bool,
         inMissionControl: Bool,
@@ -260,7 +276,7 @@ public enum NativeDockGuardPolicy {
         keyCode == 2 && command && option && !control && !shift
     }
 
-    /// 判定是否为调度中心 / 应用 Exposé 快捷键（`F3` keyCode = 160 无修饰，或 `⌃↑` = 126 / `⌃↓` = 125 仅 Control）。
+    /// 判定是否为调度中心 / 应用 Exposé 快捷键（`F3` / `⌥F3` keyCode = 160 或 99，不含 Command/Control/Shift；或 `⌃↑` = 126 / `⌃↓` = 125 仅 Control）。
     public static func isMissionControlShortcut(
         keyCode: UInt16,
         command: Bool,
@@ -268,7 +284,7 @@ public enum NativeDockGuardPolicy {
         control: Bool,
         shift: Bool
     ) -> Bool {
-        if keyCode == 160 && !command && !option && !control && !shift {
+        if (keyCode == 160 || keyCode == 99) && !command && !control && !shift {
             return true
         }
         if (keyCode == 126 || keyCode == 125) && control && !command && !option && !shift {

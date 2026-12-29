@@ -12,8 +12,10 @@ public enum NativeHotkeys {
         case commandTab = 1
         /// 反向切换器。**关 ⌘⇥ 必须连它一起关**,否则原生反向那一发照旧会弹
         case commandShiftTab = 2
-        /// ⌘`:系统"下一个窗口"。键位随输入法变(keyAboveTab),单列出来防误伤
-        case commandKeyAboveTab = 6
+        /// ⌘`:系统"下一个窗口"(macOS 26.7.3 `CGSGetSymbolicHotKeyValue` 实测: 0x32, 0x100000, ch=96)
+        case commandKeyAboveTab = 27
+        /// ⌘⇧`:系统"上一个窗口"(macOS 26.7.3 实测: 0x32, 0x120000, ch=96)
+        case commandShiftKeyAboveTab = 220
     }
 
     // MARK: - 纯计算(确定性,不依赖任何全局状态)
@@ -24,16 +26,24 @@ public enum NativeHotkeys {
         return trigger.keyCode == Int64(kVK_Tab) || trigger.keyCode == Int64(kVK_ANSI_Grave)
     }
 
-    /// 按触发键配置算出该关/该开的原生热键。
+    /// 按触发键配置与独立 `⌘\`` 接管开关算出该关/该开的原生热键。
     ///
-    /// **两个条件同时满足才动系统**:① 用户在设置里显式开了"接管系统切换器";② 触发键确实与系统热键重叠。
-    /// 默认触发键是 ⌥Tab,两条都不满足 → 一行都不改系统。
+    /// - `graveTakeover == true` 时，必禁用 `.commandKeyAboveTab`(27) 与 `.commandShiftKeyAboveTab`(220)；
+    /// - `takeover && overlapsNativeHotkey(trigger)` 时，`⌘Tab` 禁用 1/2，`⌘\`` 禁用 27/220。
     ///
     /// 参考实现里这个 kernel 是被一个真实 bug 逼出来的(#5653):他们原来用 `.first { }` 遍历字典挑匹配,
     /// 而 **Swift 字典迭代顺序跨进程不稳定**,一个和弦同时匹配两个谓词时会随机丢一个 → 整个会话
     /// 原生 ⌘⇥ 没被关掉。这里的口径是"收集,不要挑":每条重叠都收进来,enable 取补集。
-    public static func plan(for trigger: TriggerConfig, takeover: Bool) -> (disable: [Key], enable: [Key]) {
+    public static func plan(
+        for trigger: TriggerConfig,
+        takeover: Bool,
+        graveTakeover: Bool = false
+    ) -> (disable: [Key], enable: [Key]) {
         var disable: Set<Key> = []
+        if graveTakeover {
+            disable.insert(.commandKeyAboveTab)
+            disable.insert(.commandShiftKeyAboveTab)
+        }
         if takeover, overlapsNativeHotkey(trigger) {
             let isCommand = trigger.modifierMask.contains(.maskCommand)
             if isCommand, trigger.keyCode == Int64(kVK_Tab) {
@@ -42,6 +52,7 @@ public enum NativeHotkeys {
             }
             if isCommand, trigger.keyCode == Int64(kVK_ANSI_Grave) {
                 disable.insert(.commandKeyAboveTab)
+                disable.insert(.commandShiftKeyAboveTab) // 配对规则
             }
         }
         let enable = Set(Key.allCases).subtracting(disable)
@@ -50,31 +61,68 @@ public enum NativeHotkeys {
 
     // MARK: - 落地
 
-    /// 应用配置:与触发键重叠的原生热键关掉,其余恢复开着(用户把触发键改回 ⌥Tab 时,⌘Tab 就该还给他)
-    public static func apply(trigger: TriggerConfig, takeover: Bool) {
-        let (disable, enable) = plan(for: trigger, takeover: takeover)
+    /// 应用配置:与触发键重叠或被 `graveTakeover` 接管的原生热键关掉,其余按原始快照还原(无快照回退 `true`)
+    public static func apply(trigger: TriggerConfig, takeover: Bool, graveTakeover: Bool = false) {
+        let (disable, enable) = plan(for: trigger, takeover: takeover, graveTakeover: graveTakeover)
+        let inTakeover = FileManager.default.fileExists(atPath: takeoverMarkerURL().path)
+        var snapshot = inTakeover ? loadTakeoverSnapshot() : [:]
+        var snapshotChanged = false
+
+        // 首次禁用某条热键前先备份其原始 enabled 状态，避免退出/关闭接管时破坏用户原本的配置
+        for key in disable {
+            let id = String(key.rawValue)
+            if !inTakeover || snapshot[id] == nil {
+                snapshot[id] = cgsIsEnabled(key)
+                snapshotChanged = true
+            }
+        }
+        if snapshotChanged, !disable.isEmpty {
+            saveTakeoverSnapshot(snapshot)
+        }
+
         for key in disable { _ = cgsSet(key, false) }
-        for key in enable { _ = cgsSet(key, true) }
-        if disable.isEmpty { clearTakeoverMarker() } else { markTakeoverActive() }
+        for key in enable {
+            let id = String(key.rawValue)
+            let target = snapshot[id] ?? true
+            _ = cgsSet(key, target)
+            if snapshot.removeValue(forKey: id) != nil {
+                snapshotChanged = true
+            }
+        }
+
+        if disable.isEmpty {
+            clearTakeoverSnapshot()
+            clearTakeoverMarker()
+        } else {
+            if snapshotChanged {
+                saveTakeoverSnapshot(snapshot)
+            }
+            markTakeoverActive()
+        }
         print("[T13] 原生热键:关 \(disable.map(\.rawValue)) / 开 \(enable.map(\.rawValue))"
               + (disable.isEmpty ? "(未接管或触发键不重叠 —— 系统热键全部归还)" : ""))
     }
 
-    /// 全恢复。启动自愈、退出、崩溃兜底都走它
+    /// 全恢复。启动自愈、退出、崩溃兜底都走它（按快照还原，无快照时回退 `true`，并清除快照与标记）
     public static func restoreAll() {
-        for key in Key.allCases { _ = cgsSet(key, true) }
+        let snapshot = loadTakeoverSnapshot()
+        for key in Key.allCases {
+            let target = snapshot[String(key.rawValue)] ?? true
+            _ = cgsSet(key, target)
+        }
+        clearTakeoverSnapshot()
         clearTakeoverMarker()
     }
 
-    // MARK: - "脏退出"标记(2026-09-15 病例:改工程名期间 Xcode Stop 把 ⌘Tab 留死)
+    // MARK: - "脏退出"标记与原始状态快照(2026-09-15 病例:改工程名期间 Xcode Stop 把 ⌘Tab 留死)
     //
     // 关掉的是**系统级**热键,状态存在 WindowServer 里、跨进程退出持久化;而 SIGKILL(Xcode 的 Stop 按钮、
     // 强制退出)谁都拦不住 —— 那一次运行来不及走到恢复守卫,用户的 ⌘Tab 就一直死着,而且**看不出原因**。
     //
-    // 无法阻止,但可以让它**可见**:接管期间落一个标记文件,恢复时删掉。下次启动时若标记还在,
+    // 无法阻止,但可以让它**可见**:接管期间落一个标记文件 + 原始 enabled 快照,恢复时删掉。下次启动时若标记还在,
     // 说明上次是被强杀带走的 —— 打一行说明,并顺手自愈(restoreAll)。
 
-    /// 标记文件所在目录(可注入,便于单测)
+    /// 标记与快照文件所在目录(可注入,便于单测)
     public static var supportDirectory: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
@@ -84,6 +132,32 @@ public enum NativeHotkeys {
     public static func takeoverMarkerURL(in directory: URL? = nil) -> URL {
         let dir = directory ?? supportDirectory
         return dir.appendingPathComponent("native-takeover.active")
+    }
+
+    public static func takeoverSnapshotURL(in directory: URL? = nil) -> URL {
+        let dir = directory ?? supportDirectory
+        return dir.appendingPathComponent("native-takeover-snapshot.json")
+    }
+
+    private static func loadTakeoverSnapshot(in directory: URL? = nil) -> [String: Bool] {
+        let url = takeoverSnapshotURL(in: directory)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([String: Bool].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private static func saveTakeoverSnapshot(_ snapshot: [String: Bool], in directory: URL? = nil) {
+        let url = takeoverSnapshotURL(in: directory)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private static func clearTakeoverSnapshot(in directory: URL? = nil) {
+        try? FileManager.default.removeItem(at: takeoverSnapshotURL(in: directory))
     }
 
     /// 接管生效时落标记(写失败不致命:它只影响下次启动的一句提示)
@@ -113,6 +187,17 @@ public enum NativeHotkeys {
 @discardableResult
 private func CGSSetSymbolicHotKeyEnabled(_ hotKey: Int32, _ isEnabled: Bool) -> CGError
 
+@_silgen_name("CGSIsSymbolicHotKeyEnabled")
+private func CGSIsSymbolicHotKeyEnabled(_ hotKey: Int32) -> Bool
+
 private func cgsSet(_ key: NativeHotkeys.Key, _ enabled: Bool) -> CGError {
-    CGSSetSymbolicHotKeyEnabled(key.rawValue, enabled)
+    let error = CGSSetSymbolicHotKeyEnabled(key.rawValue, enabled)
+    if error != .success {
+        print("[T13] CGSSetSymbolicHotKeyEnabled 失败: key=\(key.rawValue) enabled=\(enabled) err=\(error.rawValue)")
+    }
+    return error
+}
+
+private func cgsIsEnabled(_ key: NativeHotkeys.Key) -> Bool {
+    CGSIsSymbolicHotKeyEnabled(key.rawValue)
 }

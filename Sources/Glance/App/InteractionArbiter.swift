@@ -94,8 +94,12 @@ final class InteractionArbiter {
         hotkeys.onStageKeyDown = { [weak stageController] keyCode, flags in
             stageController?.handleGlobalKeyDown(keyCode: keyCode, cgFlags: flags) ?? false
         }
-        NativeDockGuard.shared.onMissionControlShortcut = { [weak stageController] in
+        NativeDockGuard.shared.onMissionControlShortcut = { [weak stageController, weak dockController] in
             stageController?.dismiss()
+            dockController?.notifySpaceTransitionHint()
+        }
+        ThreeFingerTap.shared.onSystemGestureActivity = { [weak dockController] in
+            dockController?.notifySpaceTransitionHint()
         }
 
         dockController.onWillOpen = { [weak self] in

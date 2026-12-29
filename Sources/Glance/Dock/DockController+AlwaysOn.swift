@@ -264,9 +264,17 @@ extension DockController {
         alwaysOnLeaveStartedAt = nil
         alwaysOnRefreshWork?.cancel()
         alwaysOnRefreshWork = nil
+        alwaysOnRefreshScheduledFireAt = 0
+        alwaysOnRefreshPendingFollowUpDelay = nil
         autoHideRefreshWork?.cancel()
         autoHideRefreshWork = nil
+        autoHideRefreshScheduledFireAt = 0
+        autoHideRefreshPendingFollowUpDelay = nil
         autoHideNeedsCandidatesRefresh = false
+        openEmptyRetryWork?.cancel()
+        openEmptyRetryWork = nil
+        openEmptyRetryCount = 0
+        transientEmptyConfirmCount = 0
         alwaysOnEvaluateWork?.cancel()
         alwaysOnEvaluateWork = nil
         pendingAlwaysOnGroups = nil
@@ -468,11 +476,18 @@ extension DockController {
     }
 
     /// 后台刷来的新名单落地；交互期间不动已有图标顺序（防鼠标底下重排），仅把新启动 App 平滑追加到尾部。
+    @discardableResult
     private func applyAlwaysOnGroups(
         _ ordered: [AppGroup],
-        launchables newLaunchables: [DockAppsProvider.LaunchableApp]
-    ) {
-        guard isShowingPersistentStrip else { return }
+        launchables newLaunchables: [DockAppsProvider.LaunchableApp],
+        isBackgroundRefresh: Bool = false,
+        displayID: CGDirectDisplayID? = nil,
+        epochAtStart: Int = 0,
+        sigWIDs: Set<CGWindowID>? = nil,
+        previousWindowsHaveLiveSpace: Bool = false,
+        pendingFollowUpDelay: TimeInterval? = nil
+    ) -> Bool {
+        guard isShowingPersistentStrip else { return false }
         let orderedWithLaunching = appendingLaunchingPlaceholders(to: ordered)
         let merged: [AppGroup]
         if let displayID = alwaysOnDisplayID {
@@ -481,18 +496,56 @@ extension DockController {
                 displayID: displayID,
                 fallbackBase: pendingAlwaysOnGroups
             )
-            lastOrderedGroupsByDisplay[displayID] = merged
         } else {
             merged = orderByNativeDockPreservingTail(orderedWithLaunching)
         }
         let partitioned = applyWindowlessPartition(ordered: merged, unlaunched: newLaunchables)
+
+        if isBackgroundRefresh {
+            let nowEnd = CFAbsoluteTimeGetCurrent()
+            let decision = DockEmptyRefreshPolicy.evaluate(
+                currentIsNonEmpty: !groups.isEmpty,
+                newIsEmpty: partitioned.groups.isEmpty,
+                consecutiveEmptyCount: transientEmptyConfirmCount,
+                now: nowEnd,
+                lastSpaceTransitionAt: lastSpaceTransitionAt,
+                previousWindowsHaveLiveSpace: previousWindowsHaveLiveSpace
+            )
+            if case .deferAndRecheck(let retryDelay) = decision {
+                transientEmptyConfirmCount += 1
+                let delay = min(pendingFollowUpDelay ?? retryDelay, retryDelay)
+                refreshAlwaysOnGroupsSoon(includeCandidates: false, delay: delay)
+                return false
+            }
+            transientEmptyConfirmCount = 0
+            if let sigWIDs {
+                lastObservedLayer0WIDs = sigWIDs
+            }
+            if let displayID,
+               epochAtStart == cacheEpoch,
+               !DockEmptyRefreshPolicy.shouldRejectEmptyCacheWrite(
+                   newIsEmpty: ordered.isEmpty,
+                   now: nowEnd,
+                   lastSpaceTransitionAt: lastSpaceTransitionAt
+               ) {
+                freshGroupsByDisplay[displayID] = CachedGroups(
+                    groups: ordered,
+                    updatedAt: nowEnd,
+                    isFresh: true
+                )
+            }
+        }
+
+        if let displayID = alwaysOnDisplayID {
+            lastOrderedGroupsByDisplay[displayID] = merged
+        }
 
         let interacting = isInAlwaysOnInteraction
         if interacting {
             guard !showingLaunchSegment, !segmentFlipTarget, segmentFlipAngle == 0 else {
                 pendingAlwaysOnGroups = merged
                 pendingAlwaysOnLaunchables = newLaunchables
-                return
+                return true
             }
 
             let hoveredPIDNow: pid_t? = hoveredAppIndex.flatMap {
@@ -514,7 +567,7 @@ extension DockController {
                     on: activeScreen
                 )
                 relayoutAlwaysOnStripInPlace()
-                return
+                return true
             }
 
             let oldHasToggle = showsTailToggleButton
@@ -536,7 +589,7 @@ extension DockController {
             if launchablesChanged && oldHasToggle != showsTailToggleButton {
                 relayoutAlwaysOnStripInPlace()
             }
-            return
+            return true
         }
 
         pendingAlwaysOnGroups = nil
@@ -558,6 +611,7 @@ extension DockController {
             on: activeScreen
         )
         relayoutAlwaysOnStripInPlace()
+        return true
     }
 
     /// 收到启动状态瞬时变化时，立即在常驻条带上同步启动占位槽位（不等 0.25s 防抖枚举）。
@@ -634,6 +688,7 @@ extension DockController {
         let inGroups = groups.contains(where: { $0.pid == pid })
         let inLaunchables = launchables.contains(where: { $0.runningPID == pid })
         guard inGroups || inLaunchables else { return }
+        transientEmptyConfirmCount = 0
 
         let oldHasToggle = showsTailToggleButton
         let prunedLaunchables = launchables.filter { $0.runningPID != pid }
@@ -1246,6 +1301,14 @@ extension DockController {
         alwaysOnDisplayID = targetDisplayID
         activeScreen = targetScreen
         activeDisplayID = targetDisplayID
+        alwaysOnRefreshWork?.cancel()
+        alwaysOnRefreshWork = nil
+        alwaysOnRefreshScheduledFireAt = 0
+        alwaysOnRefreshPendingFollowUpDelay = nil
+        openEmptyRetryWork?.cancel()
+        openEmptyRetryWork = nil
+        openEmptyRetryCount = 0
+        transientEmptyConfirmCount = 0
         position = Keys.currentDockPosition
         glassEpoch &+= 1
         screenScale = targetScreen.backingScaleFactor
@@ -1384,34 +1447,48 @@ extension DockController {
         if isShowingPersistentStrip { relayoutAlwaysOnStripInPlace() }
     }
 
-    /// 后台防抖（0.25s）刷新常驻条带名单；同屏同时只跑一个真实枚举（`alwaysOnRefreshInFlight` 去重）。
+    /// 后台防抖（默认 0.25s，切桌面传极短延迟）刷新常驻条带名单；同屏同时只跑一个真实枚举（`alwaysOnRefreshInFlight` 去重）。
     ///
     /// - Parameter includeCandidates: 是否要重扫「Dock plist + LaunchServices」（这轮最重的两件活）。
     ///   切 App / 切 Space / 取消隐藏**不需要**（只刷窗口名单）；开关常驻、换屏、启/退 App、
     ///   屏参变化、休眠回插才需要 ✓
-    ///   期间多次请求会合并：只要有一次要，下一轮就带上（`alwaysOnNeedsCandidatesRefresh`）
-    func refreshAlwaysOnGroupsSoon(includeCandidates: Bool = false) {
+    ///   期间多次请求会合并：只要有一次要，下一轮就带上（`alwaysOnNeedsCandidatesRefresh`），
+    ///   且慢防抖不会推迟已挂载的快刷新。
+    func refreshAlwaysOnGroupsSoon(includeCandidates: Bool = false, delay: TimeInterval = 0.25) {
         guard isAlwaysOnActive, isShowingPersistentStrip else { return }
         if includeCandidates { alwaysOnNeedsCandidatesRefresh = true }
+        if alwaysOnRefreshInFlight {
+            alwaysOnRefreshPendingFollowUpDelay = min(alwaysOnRefreshPendingFollowUpDelay ?? .infinity, delay)
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        let targetFireAt = now + delay
+        if alwaysOnRefreshWork != nil,
+           alwaysOnRefreshScheduledFireAt > now,
+           targetFireAt > alwaysOnRefreshScheduledFireAt {
+            return
+        }
         alwaysOnRefreshWork?.cancel()
+        alwaysOnRefreshScheduledFireAt = targetFireAt
         let work = DispatchWorkItem { [weak self] in
             self?.startAlwaysOnRefresh()
         }
         alwaysOnRefreshWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func startAlwaysOnRefresh(includeCandidates: Bool = false) {
         alwaysOnRefreshWork = nil
+        alwaysOnRefreshScheduledFireAt = 0
         guard isAlwaysOnActive, isShowingPersistentStrip,
               let displayID = alwaysOnDisplayID else { return }
         // 需求合并：期间攒下的 candidates 需求不能因为这一轮没显式传就丢掉
         let needsCandidates = includeCandidates || alwaysOnNeedsCandidatesRefresh
         alwaysOnNeedsCandidatesRefresh = false
         guard !alwaysOnRefreshInFlight else {
-            // 在途期间又来请求 ⇒ 把 candidates 需求寄存到下一轮（防抖后再起）✓
+            // 在途期间又来请求 ⇒ 把 candidates 需求寄存到下一轮（等本轮落地后补跑）✓
             if needsCandidates { alwaysOnNeedsCandidatesRefresh = true }
-            refreshAlwaysOnGroupsSoon(includeCandidates: needsCandidates)
+            alwaysOnRefreshPendingFollowUpDelay = min(alwaysOnRefreshPendingFollowUpDelay ?? .infinity, 0.25)
             return
         }
         guard let screen = Self.screen(for: displayID) ?? activeScreen else { return }
@@ -1419,20 +1496,32 @@ extension DockController {
         alwaysOnRefreshInFlight = true
         let epochAtStart = cacheEpoch
         let startedAt = CFAbsoluteTimeGetCurrent()
+        let existingWIDs = Set(groups.flatMap { $0.windows.map(\.wid) })
 
         Task.detached(priority: .userInitiated) {
             let sigWIDs = Self.captureOnScreenLayer0WIDs()
             let raw = WindowEnumerator.rawGroups(on: screen, includeMinimized: true)
-            // 只有真要的时候才碰 Dock plist / LaunchServices（同步 IO + Bundle 解析，很贵）
+            let rawHasWindowed = raw.contains { !$0.windows.isEmpty }
+            let previousWindowsHaveLiveSpace: Bool = (!rawHasWindowed && !existingWIDs.isEmpty)
+                ? WindowFocuser.anyWindowHasLiveSpace(existingWIDs)
+                : false
+            // 只有真要的时候才碰 Dock plist / LaunchServices（同步 IO + Bundle 解析，很贵）；
+            // 过渡期读空复检直接复用运行集缓存，避免 0.14s 重试期反复同步 com.apple.dock plist ✓
+            let skipAuxiliaryScans = !needsCandidates && !rawHasWindowed && !existingWIDs.isEmpty
             let candidates = needsCandidates ? DockAppsProvider.computeCandidates() : nil
-            if !needsCandidates { _ = DockAppsProvider.refreshNativePinnedApps() }
-            let running = DockAppsProvider.computeRunningSet()
+            if !needsCandidates && !skipAuxiliaryScans {
+                _ = DockAppsProvider.refreshNativePinnedApps()
+            }
+            let running = skipAuxiliaryScans
+                ? DockAppsProvider.runningSet()
+                : DockAppsProvider.computeRunningSet()
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.alwaysOnRefreshInFlight = false
+                let pendingFollowUp = self.alwaysOnRefreshPendingFollowUpDelay
+                self.alwaysOnRefreshPendingFollowUpDelay = nil
                 guard self.isAlwaysOnActive, self.alwaysOnDisplayID == displayID else { return }
-                self.lastObservedLayer0WIDs = sigWIDs
 
                 let targetScreen = Self.screen(for: displayID) ?? self.activeScreen ?? screen
                 var ordered = WindowEnumerator.orderByMRU(raw, on: targetScreen)
@@ -1442,22 +1531,39 @@ extension DockController {
                         ordered.removeAll { pruned.contains($0.pid) }
                     }
                 }
+
+                // 切桌面前的在途枚举晚到且返回空/全无窗 ⇒ 拒绝落盘，立刻补跑极短复检
+                if startedAt < self.lastSpaceTransitionAt,
+                   !ordered.contains(where: { !$0.windows.isEmpty }),
+                   !self.groups.isEmpty {
+                    let retryDelay = min(
+                        pendingFollowUp ?? DockEmptyRefreshPolicy.spaceChangeFastRefreshDelay,
+                        DockEmptyRefreshPolicy.spaceChangeFastRefreshDelay
+                    )
+                    self.refreshAlwaysOnGroupsSoon(includeCandidates: false, delay: retryDelay)
+                    return
+                }
+
                 // 新冒出来的 App 先派后台预热图标（与 open 路径同一条纪律）
                 IconProvider.prewarmMissing(for: ordered.map { (pid: $0.pid, bundleID: $0.bundleID) })
                 // 本轮没重扫 candidates ⇒ 缓存原样留用（切 App 不该每次重扫 Dock plist / LaunchServices）
                 if let candidates = candidates { DockAppsProvider.storeCandidates(candidates) }
-                DockAppsProvider.storeRunningSet(running)
-                if epochAtStart == self.cacheEpoch {
-                    self.freshGroupsByDisplay[displayID] = CachedGroups(
-                        groups: ordered,
-                        updatedAt: CFAbsoluteTimeGetCurrent(),
-                        isFresh: true
-                    )
+                if !skipAuxiliaryScans {
+                    DockAppsProvider.storeRunningSet(running)
                 }
-                self.applyAlwaysOnGroups(
+                let applied = self.applyAlwaysOnGroups(
                     ordered,
-                    launchables: DockAppsProvider.launchables(excluding: self.effectiveRunningSet(base: running))
+                    launchables: DockAppsProvider.launchables(excluding: self.effectiveRunningSet(base: running)),
+                    isBackgroundRefresh: true,
+                    displayID: displayID,
+                    epochAtStart: epochAtStart,
+                    sigWIDs: sigWIDs,
+                    previousWindowsHaveLiveSpace: previousWindowsHaveLiveSpace,
+                    pendingFollowUpDelay: pendingFollowUp
                 )
+                if applied, let pendingFollowUp {
+                    self.refreshAlwaysOnGroupsSoon(includeCandidates: false, delay: pendingFollowUp)
+                }
             }
         }
     }

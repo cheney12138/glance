@@ -32,9 +32,13 @@ final class FocusReturnOnWindowClose {
     private var generation: UInt64 = 0
     private var trackingState = FocusReturnPolicy.TrackingState()
     private var refreshFullscreenAfterVisible = false
+    private var lastKnownContextScreenFrame: CGRect?
+    private var cachedActiveSpaceFullscreen = false
     private var lastSpaceChangeAt: CFAbsoluteTime = 0
     private var lastRestoreAt: CFAbsoluteTime = 0
 
+    private var activeSpaceObserver: NSObjectProtocol?
+    private var userDefaultsObserver: NSObjectProtocol?
     private var hubToken: FrontmostAXHub.SubscriptionToken?
     private var globalEventMonitor: Any?
 
@@ -45,11 +49,16 @@ final class FocusReturnOnWindowClose {
     private init() {}
 
     func start() {
-        guard !started else { return }
+        if started {
+            cachedActiveSpaceFullscreen = WindowFocuser.isActiveSpaceFullscreen()
+            syncEnabledState()
+            return
+        }
         started = true
+        cachedActiveSpaceFullscreen = WindowFocuser.isActiveSpaceFullscreen()
 
         let ws = NSWorkspace.shared.notificationCenter
-        ws.addObserver(
+        activeSpaceObserver = ws.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil,
             queue: .main
@@ -58,7 +67,7 @@ final class FocusReturnOnWindowClose {
                 self?.handleActiveSpaceChanged()
             }
         }
-        NotificationCenter.default.addObserver(
+        userDefaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: nil,
             queue: .main
@@ -71,10 +80,27 @@ final class FocusReturnOnWindowClose {
         syncEnabledState()
     }
 
+    func stop() {
+        guard started else { return }
+        started = false
+        if let activeSpaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activeSpaceObserver)
+            self.activeSpaceObserver = nil
+        }
+        if let userDefaultsObserver {
+            NotificationCenter.default.removeObserver(userDefaultsObserver)
+            self.userDefaultsObserver = nil
+        }
+        enabled = false
+        removeHubSubscription()
+        teardownTracking()
+        removeGlobalEventMonitor()
+    }
+
     // MARK: - 开关同步
 
     private func syncEnabledState() {
-        let shouldEnable = Keys.autoReturnFocus
+        let shouldEnable = started && Keys.autoReturnFocus && AXIsProcessTrusted()
         guard shouldEnable != enabled else { return }
         enabled = shouldEnable
         if enabled {
@@ -92,6 +118,7 @@ final class FocusReturnOnWindowClose {
 
     private func handleActiveSpaceChanged() {
         let now = CFAbsoluteTimeGetCurrent()
+        cachedActiveSpaceFullscreen = WindowFocuser.isActiveSpaceFullscreen()
         lastSpaceChangeAt = now
         pendingDebounce?.cancel()
         pendingDebounce = nil
@@ -139,7 +166,7 @@ final class FocusReturnOnWindowClose {
                 let delay = FocusReturnPolicy.disappearanceDelay(
                     for: .axNotification,
                     state: trackingState,
-                    activeSpaceIsFullscreen: WindowFocuser.isActiveSpaceFullscreen(),
+                    activeSpaceIsFullscreen: cachedActiveSpaceFullscreen,
                     now: CFAbsoluteTimeGetCurrent()
                 )
                 scheduleDisappearanceCheck(for: pid, generation: currentGen, delay: delay, reason: notification)
@@ -152,7 +179,7 @@ final class FocusReturnOnWindowClose {
                 let delay = FocusReturnPolicy.disappearanceDelay(
                     for: .axNotification,
                     state: trackingState,
-                    activeSpaceIsFullscreen: WindowFocuser.isActiveSpaceFullscreen(),
+                    activeSpaceIsFullscreen: cachedActiveSpaceFullscreen,
                     now: CFAbsoluteTimeGetCurrent()
                 )
                 scheduleDisappearanceCheck(for: pid, generation: currentGen, delay: delay, reason: notification)
@@ -246,7 +273,7 @@ final class FocusReturnOnWindowClose {
             let delay = FocusReturnPolicy.disappearanceDelay(
                 for: .userInput,
                 state: trackingState,
-                activeSpaceIsFullscreen: WindowFocuser.isActiveSpaceFullscreen(),
+                activeSpaceIsFullscreen: cachedActiveSpaceFullscreen,
                 now: CFAbsoluteTimeGetCurrent()
             )
             scheduleDisappearanceCheck(
@@ -270,6 +297,7 @@ final class FocusReturnOnWindowClose {
         trackedPID = nil
         trackingState = FocusReturnPolicy.TrackingState()
         refreshFullscreenAfterVisible = false
+        lastKnownContextScreenFrame = nil
     }
 
     // MARK: - 可见性探测与归还决策
@@ -337,6 +365,7 @@ final class FocusReturnOnWindowClose {
         reason: String = ""
     ) {
         guard enabled,
+              AXIsProcessTrusted(),
               trackedPID == pid,
               self.generation == generation,
               let front = NSWorkspace.shared.frontmostApplication,
@@ -355,6 +384,7 @@ final class FocusReturnOnWindowClose {
 
         let mruSnapshot = MruEvidence.shared.order
         let screenQuartzFrames = NSScreen.screens.map { WindowEnumerator.quartzFrame(of: $0) }
+        let preferredScreenFrame = lastKnownContextScreenFrame
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let closedName = front.localizedName ?? "?"
         let knownRealSnapshot = trackingState.knownRealWIDs
@@ -368,6 +398,7 @@ final class FocusReturnOnWindowClose {
                 ownPID: ownPID,
                 mruOrder: mruSnapshot,
                 screenQuartzFrames: screenQuartzFrames,
+                preferredScreenFrame: preferredScreenFrame,
                 knownRealWIDs: knownRealSnapshot,
                 liveSpaceCandidateWIDs: liveSpaceCandidateSnapshot,
                 previouslyFullscreen: previouslyFullscreen,
@@ -377,8 +408,14 @@ final class FocusReturnOnWindowClose {
             DispatchQueue.main.async {
                 guard let self,
                       self.enabled,
+                      AXIsProcessTrusted(),
                       self.trackedPID == pid,
                       self.generation == generation else { return }
+
+                self.cachedActiveSpaceFullscreen = outcome.activeSpaceIsFullscreen
+                if let trackedFrame = outcome.trackedWindowScreenFrame {
+                    self.lastKnownContextScreenFrame = trackedFrame
+                }
 
                 if let blockReason = outcome.guardBlockReason, isTraceEnabled {
                     glog("[归还焦点·拦截] \(closedName) \(blockReason) (\(reason)) · \(outcome.diagnosticSummary)")
@@ -441,6 +478,7 @@ final class FocusReturnOnWindowClose {
         let facts: FocusReturnPolicy.ProbeFacts
         let returnTarget: WindowRecord?
         let activeSpaceIsFullscreen: Bool
+        let trackedWindowScreenFrame: CGRect?
         let guardBlockReason: String?
         let diagnosticSummary: String
     }
@@ -456,6 +494,7 @@ final class FocusReturnOnWindowClose {
         ownPID: pid_t,
         mruOrder: [pid_t],
         screenQuartzFrames: [CGRect],
+        preferredScreenFrame: CGRect?,
         knownRealWIDs: Set<CGWindowID>,
         liveSpaceCandidateWIDs: Set<CGWindowID>,
         previouslyFullscreen: Bool,
@@ -478,6 +517,7 @@ final class FocusReturnOnWindowClose {
                 ),
                 returnTarget: nil,
                 activeSpaceIsFullscreen: activeSpaceIsFullscreen,
+                trackedWindowScreenFrame: nil,
                 guardBlockReason: nil,
                 diagnosticSummary: ""
             )
@@ -510,6 +550,10 @@ final class FocusReturnOnWindowClose {
             }
         }
 
+        let trackedWindowScreenFrame = normalWindows.first.flatMap {
+            owningScreenFrame(for: $0.bounds, screenQuartzFrames: screenQuartzFrames)
+        }
+
         // 1. 快速通路：若此前已通过 AX 核验的真实窗口此刻仍在屏幕可见列表中，无需每次鼠标点击重复打跨进程 AX IPC。
         // ★ 2026-12-08 病例（刘海屏 Chrome 全屏窗高 1084 < 整屏 1117）：
         //   快路径没查 AX，绝不能拿 `coversScreen == false` 把此前 AX 已证实的 `hadFullscreenWindow` 抹成 false。
@@ -517,6 +561,9 @@ final class FocusReturnOnWindowClose {
             let stillOnScreenReal = normalWindows.filter { knownRealWIDs.contains($0.wid) }
             if !stillOnScreenReal.isEmpty {
                 let coversScreen = stillOnScreenReal.contains { coversAnyScreen($0.bounds, screenQuartzFrames: screenQuartzFrames) }
+                let realScreenFrame = stillOnScreenReal.first.flatMap {
+                    owningScreenFrame(for: $0.bounds, screenQuartzFrames: screenQuartzFrames)
+                }
                 return ProbeOutcome(
                     facts: FocusReturnPolicy.ProbeFacts(
                         hasVisibleNormalWindow: true,
@@ -527,6 +574,7 @@ final class FocusReturnOnWindowClose {
                     ),
                     returnTarget: nil,
                     activeSpaceIsFullscreen: activeSpaceIsFullscreen,
+                    trackedWindowScreenFrame: realScreenFrame ?? trackedWindowScreenFrame,
                     guardBlockReason: nil,
                     diagnosticSummary: ""
                 )
@@ -545,8 +593,12 @@ final class FocusReturnOnWindowClose {
                 axAvailable: axPresence != nil
             )
             if !trustedWIDs.isEmpty {
-                let coversScreen = normalWindows.contains {
-                    trustedWIDs.contains($0.wid) && coversAnyScreen($0.bounds, screenQuartzFrames: screenQuartzFrames)
+                let trustedWindows = normalWindows.filter { trustedWIDs.contains($0.wid) }
+                let coversScreen = trustedWindows.contains {
+                    coversAnyScreen($0.bounds, screenQuartzFrames: screenQuartzFrames)
+                }
+                let trustedScreenFrame = trustedWindows.first.flatMap {
+                    owningScreenFrame(for: $0.bounds, screenQuartzFrames: screenQuartzFrames)
                 }
                 return ProbeOutcome(
                     facts: FocusReturnPolicy.ProbeFacts(
@@ -558,6 +610,7 @@ final class FocusReturnOnWindowClose {
                     ),
                     returnTarget: nil,
                     activeSpaceIsFullscreen: activeSpaceIsFullscreen,
+                    trackedWindowScreenFrame: trustedScreenFrame ?? trackedWindowScreenFrame,
                     guardBlockReason: nil,
                     diagnosticSummary: ""
                 )
@@ -579,6 +632,7 @@ final class FocusReturnOnWindowClose {
                 ),
                 returnTarget: nil,
                 activeSpaceIsFullscreen: activeSpaceIsFullscreen,
+                trackedWindowScreenFrame: trackedWindowScreenFrame,
                 guardBlockReason: nil,
                 diagnosticSummary: ""
             )
@@ -601,6 +655,7 @@ final class FocusReturnOnWindowClose {
                 ),
                 returnTarget: nil,
                 activeSpaceIsFullscreen: activeSpaceIsFullscreen,
+                trackedWindowScreenFrame: trackedWindowScreenFrame,
                 guardBlockReason: "跨Space实窗存活 surviving=\(surviving.sorted())",
                 diagnosticSummary: diagnosticSummary
             )
@@ -636,13 +691,21 @@ final class FocusReturnOnWindowClose {
                 ),
                 returnTarget: nil,
                 activeSpaceIsFullscreen: activeSpaceIsFullscreen,
+                trackedWindowScreenFrame: trackedWindowScreenFrame,
                 guardBlockReason: "全屏Space实窗存活 candidates=\(allSpaceCandidates.sorted())",
                 diagnosticSummary: diagnosticSummary
             )
         }
 
         let target = (resolveFallbackTarget && !hasPopupOrModal)
-            ? pickReturnTarget(excludingPID: pid, ownPID: ownPID, mruOrder: mruOrder, allInfos: allInfos)
+            ? pickReturnTarget(
+                excludingPID: pid,
+                ownPID: ownPID,
+                mruOrder: mruOrder,
+                allInfos: allInfos,
+                screenQuartzFrames: screenQuartzFrames,
+                preferredScreenFrame: preferredScreenFrame
+            )
             : nil
         return ProbeOutcome(
             facts: FocusReturnPolicy.ProbeFacts(
@@ -654,9 +717,23 @@ final class FocusReturnOnWindowClose {
             ),
             returnTarget: target,
             activeSpaceIsFullscreen: activeSpaceIsFullscreen,
+            trackedWindowScreenFrame: trackedWindowScreenFrame,
             guardBlockReason: nil,
             diagnosticSummary: diagnosticSummary
         )
+    }
+
+    private nonisolated static func owningScreenFrame(
+        for bounds: CGRect,
+        screenQuartzFrames: [CGRect]
+    ) -> CGRect? {
+        screenQuartzFrames.max { a, b in
+            let ra = bounds.intersection(a)
+            let rb = bounds.intersection(b)
+            let aa = ra.isNull ? 0 : ra.width * ra.height
+            let ab = rb.isNull ? 0 : rb.width * rb.height
+            return aa < ab
+        }
     }
 
     private nonisolated static func coversAnyScreen(_ bounds: CGRect, screenQuartzFrames: [CGRect]) -> Bool {
@@ -666,11 +743,47 @@ final class FocusReturnOnWindowClose {
         }
     }
 
+    private nonisolated static func selectCandidateWindow(
+        candidateOrder: [pid_t],
+        windowsByPID: [pid_t: [WindowRecord]],
+        restrictedToScreen preferredScreenFrame: CGRect?,
+        screenQuartzFrames: [CGRect]
+    ) -> WindowRecord? {
+        for candidatePID in candidateOrder {
+            guard let allRecords = windowsByPID[candidatePID], !allRecords.isEmpty else { continue }
+            let records: [WindowRecord]
+            if let preferredScreenFrame {
+                records = allRecords.filter {
+                    owningScreenFrame(for: $0.bounds, screenQuartzFrames: screenQuartzFrames)?.equalTo(preferredScreenFrame) == true
+                }
+                guard !records.isEmpty else { continue }
+            } else {
+                records = allRecords
+            }
+            // 最前窗有明确标题时直接落焦，省掉对 Chrome/IDEA 的跨进程 AX IPC（约 15–50ms）；
+            // 若最前窗是 "(无标题)"（哪怕只有一扇），仍须经过 AX admission 校验，
+            // 防止纯空壳幽灵窗被误选为回焦目标。
+            if records[0].title != "(无标题)" {
+                return records[0]
+            }
+            if let admission = AXWindowList.admission(ofPID: candidatePID) {
+                if let valid = records.first(where: { admission.admitted.contains($0.wid) }) {
+                    return valid
+                }
+                continue
+            }
+            return records[0]
+        }
+        return nil
+    }
+
     private nonisolated static func pickReturnTarget(
         excludingPID closedPID: pid_t,
         ownPID: pid_t,
         mruOrder: [pid_t],
-        allInfos: [[String: Any]]
+        allInfos: [[String: Any]],
+        screenQuartzFrames: [CGRect],
+        preferredScreenFrame: CGRect?
     ) -> WindowRecord? {
         let runningApps = NSWorkspace.shared.runningApplications
         var regularAppByPID: [pid_t: NSRunningApplication] = [:]
@@ -718,22 +831,21 @@ final class FocusReturnOnWindowClose {
             if added.insert(pid).inserted { candidateOrder.append(pid) }
         }
 
-        for candidatePID in candidateOrder {
-            guard let records = windowsByPID[candidatePID], !records.isEmpty else { continue }
-            // 最前窗有明确标题时直接落焦，省掉对 Chrome/IDEA 的跨进程 AX IPC（约 15–50ms）；
-            // 若最前窗是 "(无标题)"（哪怕只有一扇），仍须经过 AX admission 校验，
-            // 防止纯空壳幽灵窗被误选为回焦目标。
-            if records[0].title != "(无标题)" {
-                return records[0]
-            }
-            if let admission = AXWindowList.admission(ofPID: candidatePID) {
-                if let valid = records.first(where: { admission.admitted.contains($0.wid) }) {
-                    return valid
-                }
-                continue
-            }
-            return records[0]
+        // 优先从被关窗 App 所在语境屏的候选中选回焦目标（不轻易双屏跨屏抢焦），本屏无候选时才退回其余屏。
+        if let preferredScreenFrame, screenQuartzFrames.count > 1,
+           let sameScreenTarget = selectCandidateWindow(
+               candidateOrder: candidateOrder,
+               windowsByPID: windowsByPID,
+               restrictedToScreen: preferredScreenFrame,
+               screenQuartzFrames: screenQuartzFrames
+           ) {
+            return sameScreenTarget
         }
-        return nil
+        return selectCandidateWindow(
+            candidateOrder: candidateOrder,
+            windowsByPID: windowsByPID,
+            restrictedToScreen: nil,
+            screenQuartzFrames: screenQuartzFrames
+        )
     }
 }

@@ -94,6 +94,8 @@ final class HotkeyTapCenter {
     private var navTap: CFMachPort?
     private var hotKeyRef: EventHotKeyRef?
     private var reverseHotKeyRef: EventHotKeyRef?
+    private var graveForwardHotKeyRef: EventHotKeyRef?
+    private var graveReverseHotKeyRef: EventHotKeyRef?
     /// 跨屏送窗(ADR-0016)的注册句柄
     private var moveWindowHotKeyRef: EventHotKeyRef?
     private var moveAppWindowsHotKeyRef: EventHotKeyRef?
@@ -103,6 +105,11 @@ final class HotkeyTapCenter {
     private var handlerRef: EventHandlerRef?
     private var appliedTrigger: TriggerConfig?
     private var appliedTakeover = false
+    private var appliedGraveTakeover = false
+    private var cachedGraveTakeoverEnabled = false
+    /// 当前导航会话实际跟踪的修饰键（`⌘\`` 开局时为 `.maskCommand` / `[55, 54]`，主触发键开局时为 `config` 的修饰键）。
+    private var activeSessionModifierMask: CGEventFlags?
+    private var activeSessionModifierKeyCodes: Set<Int64>?
     private var appliedMoveWindow: TriggerConfig?
     private var appliedMoveAppWindows: TriggerConfig?
     private var appliedStageToggle: TriggerConfig?
@@ -110,6 +117,8 @@ final class HotkeyTapCenter {
     private var appliedStageQuickApplyEnabled = false
     private var defaultsObserver: NSObjectProtocol?
     private var stageHotkeysObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var screenLockObserver: NSObjectProtocol?
 
     /// 自家 Carbon 热键的签名与 id(签名用来挡住别人的热键事件串门)
     private static let hotKeySignature = OSType(0x676C6E63) // 'glnc'
@@ -118,6 +127,8 @@ final class HotkeyTapCenter {
         case reverse = 2
         case moveWindow = 3
         case moveAppWindows = 4
+        case graveForward = 5
+        case graveReverse = 6
         case stageToggle = 10
         case stageUndoClear = 11
         case stageQuickApply1 = 21
@@ -215,19 +226,14 @@ final class HotkeyTapCenter {
         keyF: .toggleFullscreen, keyH: .hideApp,
     ]
     
-    /// `(kVK_ANSI_Grave = 0x32):会话期可选地接管"当前 App 的窗口循环"。
-    ///
-    /// 为什么这个键值得单独说:它同时是 macOS **全局**的"同 App 窗口循环"(⌘`) ——
-    /// 我们**不去关系统热键**(DockDoor 的做法,源码实证):靠 navTap 会话期吞键即可,
-    /// 系统那条热键在 WindowServer 层是更晚的环节,吞掉就收不到。
-    /// 代价与 Tab 循环同一条:tap 若被系统停用那一瞬,这一发会漏给系统(见 ADR-0005 的取舍)。
-    /// 默认**关**:它动的是系统级快捷键的肌肉记忆,只能用户显式开(与接管 ⌘Tab 同一纪律)。
+    /// `(kVK_ANSI_Grave = 0x32):全局接管走 Carbon RegisterEventHotKey + NativeHotkeys(27, 220)，
+    /// 不再常开 `.cghidEventTap`(`navTap`)；会话期仍由 `navTap` 处理连按 `` ` `` 切换同 App 窗口。
+    /// 默认**开**:由 `KeyDefaults.takeoverGraveCyclesWindows` / `KeyDefaults.graveCyclesWindows` 统一定义。
     private static let keyGrave: Int64 = 0x32
     /// ⌘` 的**新语义**(2026-10-27 用户口径):触发时直接唤起"只有窗口/轨道的托盘"(没有环),
     /// 默认先切一扇(预览下一次切换),**松手才真正切窗**;Esc / 点空白 = 放弃。
-    /// (旧语义"当前屏内循环同 App 窗口"由 `onRaisePreview` 那条路保留,开关切换)
     /// 返回 `true` = 这一发我们接了(进入会话);`false` = **不接**(例如前台 App 只有 1 扇窗,
-    /// 那就没有可切的东西 ⇒ 面板不弹、键也放行给系统)✓
+    /// 单窗不开盘，但 Carbon + CGS 27/220 已拦截，绝不漏给系统原生 ⌘` 跨屏抢焦)✓
     var onWindowsSession: ((Bool) -> Bool)?
     /// 接管系统 ⌘` 的开关(opt-in;`object(forKey:)` 区分"没写过"与"写成 false" ✓ —— 同 `Keys` 其它开关)
     private static var graveTakeoverEnabled: Bool {
@@ -278,15 +284,11 @@ final class HotkeyTapCenter {
         //   否则 updateNavTap 会按旧状态把吞键 tap 无条件拉起来 ✗
         pinnedSession = false
         state = .idle
-        selfDisabledNavTap = false   // 旧 tap 的回显不再来,旗标复位
-        // 启动自愈:上一次运行如果被 SIGKILL(谁也拦不住的那种),原生 ⌘Tab 会一直死着 —— 先全恢复。
-        // 标记文件还在 = 上次确实是被强杀带走的(见 `NativeHotkeys` 的"脏退出标记"):明说一句,
-        // 否则"⌘Tab 死了"这件事在日志里完全不可见,只能靠猜。
-        if NativeHotkeys.consumeTakeoverMarker() {
-            DiagnosticRingBuffer.shared.markDirtyExitRecovered()
-            print("[T13] 上次退出没来得及归还原生热键(强杀)——本次启动已自愈")
-        }
-        NativeHotkeys.restoreAll()
+        activeSessionModifierMask = nil
+        activeSessionModifierKeyCodes = nil
+        selfDisabledNavTapAt = 0   // 旧 tap 的回显不再来,时间戳复位
+        // 脏退出标记消费与启动归还已收口至 `NativeHotkeyGuards.recoverDirtyExitOnLaunch()`（且撤权时 `closePermissionGate()` 已归还）；
+        // 这里不再无条件 `restoreAll()`，避免无快照回退 `true` 覆写用户原本关闭的 1/2/27/220。
         normalizeLegacyTakeoverState()
 
         installEventHandler()
@@ -299,14 +301,19 @@ final class HotkeyTapCenter {
             print("[Glance] 触发层创建失败——辅助功能权限未就绪,触发层不工作")
             return
         }
-        registerTrigger(TriggerConfig.load())
-        NativeHotkeys.apply(trigger: TriggerConfig.load(), takeover: TriggerConfig.takeoverEnabled)
+        let initialTrigger = TriggerConfig.load()
+        cachedGraveTakeoverEnabled = Self.graveTakeoverEnabled
+        registerTrigger(initialTrigger)
+        NativeHotkeys.apply(
+            trigger: initialTrigger,
+            takeover: TriggerConfig.takeoverEnabled,
+            graveTakeover: cachedGraveTakeoverEnabled
+        )
         observeTriggerChanges()
+        observeLifecycleChanges()
         // ★ 2026-11-09 病例(用户实报「赋权之后 ⌘Tab 能唤起但 Tab 不能移动」):
         //   门禁重装后 navTap 是 **disabled 创建的**(makeTap 里 enable: options == .listenOnly,
-        //   navTap 是 defaultTap ⇒ false),而开它的唯一入口是 setState 变化 ——
-        //   重装时状态可能已经在 navigating(或 ⌘` 接管要求常开)⇒ 没人调 updateNavTap
-        //   ⇒ navTap 永远不亮,Tab 键没人吞。重装完必须立刻对账一次。
+        //   navTap 是 defaultTap ⇒ false),重装完必须立刻对账一次。
         //   ⚠️ 此时 permissionGateOpen 已在 start() 开头置回 true ✓
         updateNavTap()
         print("[Glance] 触发层上线(Carbon 热键 + 3 tap;只有会话期的 navTap 有吞键权)")
@@ -341,6 +348,14 @@ final class HotkeyTapCenter {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
         }
         tapSources = []
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        if let screenLockObserver {
+            DistributedNotificationCenter.default().removeObserver(screenLockObserver)
+            self.screenLockObserver = nil
+        }
         flagsTap = nil
         mouseTap = nil
         navTap = nil
@@ -360,7 +375,7 @@ final class HotkeyTapCenter {
         )
     }
 
-    /// 权限门禁:关上 = 拆 tap + 任何重开调用都被拒
+    /// 权限门禁:关上 = 拆 tap + 反注册热键 + 归还原生系统热键 + 任何重开调用都被拒
     func closePermissionGate() {
         permissionGateOpen = false
         // ★ 不 tapEnable(false) —— 2026-11-09 病例:授权被删后 tapEnable 可能同步 XPC
@@ -370,12 +385,14 @@ final class HotkeyTapCenter {
             CFMachPortInvalidate(tap)
         }
         teardownTaps()
+        unregisterHotKeys()
+        NativeHotkeys.restoreAll()
         // 复位会话状态(reviewer M1):门禁关后 flagsTap 死了,没有任何事件能把
         // 状态机拉回 idle ⇒ 卡死在 navigating 到下一次 start()。先置门禁再 setState
         // (C2 修后 setState→updateNavTap 已被守卫挡住,顺序只是防御性保险)
         pinnedSession = false
         setState(.idle)
-        glog("[T13] 权限门禁关闭:全部 tap 已拆(授权被删,继续重开会冻死全系统事件)")
+        glog("[T13] 权限门禁关闭:全部 tap 已拆、Carbon 热键已反注册、原生热键已归还")
         // 另一半(2026-11-09 用户实报「没给权限三指还能唤起」):三指/四指走 MultitouchSupport
         // 私有框架,**不需要辅助功能权限** —— 门禁只拆 CGEvent tap 拆不到它。同层直呼,全拆。
         ThreeFingerTap.shared.stop()
@@ -431,17 +448,39 @@ final class HotkeyTapCenter {
         unregisterHotKeys()
         hotKeyRef = registerHotKey(config, extras: [], id: .forward)
         reverseHotKeyRef = registerHotKey(config, extras: [.maskShift], id: .reverse)
-        // ★ 跨屏送窗(ADR-0016):**独立**的和弦(默认 ⌘⇧M ✓),与触发键各注册各的 ✓
-        let moveCfg = TriggerConfig.loadMoveWindow()
-        moveWindowHotKeyRef = registerHotKey(moveCfg, extras: [], id: .moveWindow)
-        glog("[热键] 送窗键注册 = \(moveCfg.display)")
         var registeredChords: [(Int64, CGEventFlags)] = [
             (config.keyCode, config.modifierMask),
             (config.keyCode, config.modifierMask.union(.maskShift)),
-            (moveCfg.keyCode, moveCfg.modifierMask),
         ]
         let hasCollision: (TriggerConfig) -> Bool = { candidate in
             registeredChords.contains { $0.0 == candidate.keyCode && $0.1 == candidate.modifierMask }
+        }
+        // ★ ⌘` / ⌘⇧` 接管迁至 Carbon + NativeHotkeys(27, 220)，非会话期不再常开 navTap
+        if cachedGraveTakeoverEnabled,
+           let graveCfg = TriggerConfig.make(keyCode: Int64(kVK_ANSI_Grave), modifier: "command") {
+            if hasCollision(graveCfg) {
+                glog("[热键] ⌘` 接管与主触发键冲突，跳过 Carbon 注册")
+            } else {
+                graveForwardHotKeyRef = registerHotKey(graveCfg, extras: [], id: .graveForward)
+                registeredChords.append((graveCfg.keyCode, graveCfg.modifierMask))
+            }
+            let graveShiftMask = graveCfg.modifierMask.union(.maskShift)
+            if registeredChords.contains(where: { $0.0 == graveCfg.keyCode && $0.1 == graveShiftMask }) {
+                glog("[热键] ⌘⇧` 接管与已注册热键冲突，跳过 Carbon 注册")
+            } else {
+                graveReverseHotKeyRef = registerHotKey(graveCfg, extras: [.maskShift], id: .graveReverse)
+                registeredChords.append((graveCfg.keyCode, graveShiftMask))
+            }
+            glog("[热键] ⌘` / ⌘⇧` Carbon 接管注册完成 (forward=\(graveForwardHotKeyRef != nil) reverse=\(graveReverseHotKeyRef != nil))")
+        }
+        // ★ 跨屏送窗(ADR-0016):**独立**的和弦(默认 ⌘⇧M ✓),与触发键各注册各的 ✓
+        let moveCfg = TriggerConfig.loadMoveWindow()
+        if hasCollision(moveCfg) {
+            glog("[热键] 送窗键 \(moveCfg.display) 与已注册热键冲突，跳过 Carbon 注册")
+        } else {
+            moveWindowHotKeyRef = registerHotKey(moveCfg, extras: [], id: .moveWindow)
+            registeredChords.append((moveCfg.keyCode, moveCfg.modifierMask))
+            glog("[热键] 送窗键注册 = \(moveCfg.display)")
         }
         let moveAllCfg = TriggerConfig.loadMoveAppWindows()
         if hasCollision(moveAllCfg) {
@@ -487,12 +526,17 @@ final class HotkeyTapCenter {
         }
         appliedTrigger = config
         appliedTakeover = TriggerConfig.takeoverEnabled
+        appliedGraveTakeover = cachedGraveTakeoverEnabled
         appliedMoveWindow = moveCfg
         appliedMoveAppWindows = moveAllCfg
         appliedStageToggle = stageToggleCfg
         appliedStageUndoClear = stageUndoCfg
         appliedStageQuickApplyEnabled = stageQuickEnabled
-        let take = NativeHotkeys.plan(for: config, takeover: appliedTakeover).disable.isEmpty ? "否" : "是"
+        let take = NativeHotkeys.plan(
+            for: config,
+            takeover: appliedTakeover,
+            graveTakeover: appliedGraveTakeover
+        ).disable.isEmpty ? "否" : "是"
         print("[T13] 触发键注册:\(config.display)(+ ⇧ 反向);接管原生 = \(take)")
         // ★ 2026-09-22 加:这条原来只 print 到 stdout ⇒ trace.log 里**看不到** ✗
         //   病例:「单指单击怎么也唤起了」—— 我先要能确认"到底注册的是哪个和弦" ✓
@@ -515,6 +559,8 @@ final class HotkeyTapCenter {
     private func unregisterHotKeys() {
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
         if let reverseHotKeyRef { UnregisterEventHotKey(reverseHotKeyRef) }
+        if let graveForwardHotKeyRef { UnregisterEventHotKey(graveForwardHotKeyRef) }
+        if let graveReverseHotKeyRef { UnregisterEventHotKey(graveReverseHotKeyRef) }
         if let moveWindowHotKeyRef { UnregisterEventHotKey(moveWindowHotKeyRef) }
         if let moveAppWindowsHotKeyRef { UnregisterEventHotKey(moveAppWindowsHotKeyRef) }
         if let stageToggleHotKeyRef { UnregisterEventHotKey(stageToggleHotKeyRef) }
@@ -522,6 +568,8 @@ final class HotkeyTapCenter {
         for ref in stageQuickApplyHotKeyRefs { UnregisterEventHotKey(ref) }
         hotKeyRef = nil
         reverseHotKeyRef = nil
+        graveForwardHotKeyRef = nil
+        graveReverseHotKeyRef = nil
         moveWindowHotKeyRef = nil
         moveAppWindowsHotKeyRef = nil
         stageToggleHotKeyRef = nil
@@ -541,26 +589,40 @@ final class HotkeyTapCenter {
     /// 最近一次 `navTap` 处理掉触发键续按的时间戳（双保险去重，防 Secure Input 解除临界拍双跳）
     private var lastNavRepeatAt: CFAbsoluteTime = 0
 
-    /// 实时查询触发修饰键此刻是否仍处于物理按住态(会话合成态 ∪ 硬件 HID 态)。
+    /// 实时查询会话/触发修饰键此刻是否仍处于物理按住态(会话合成态 ∪ 硬件 HID 态)。
     /// Carbon `RegisterEventHotKey` 与 `CGEventTap`(`flagsChanged`)分属两条独立事件通道:
     /// 超快点按(4ms 内松开 ⌘)时,`flagsChanged(down=false)` 会先于 `kEventHotKeyPressed` 到达主循环。
-    private func isTriggerModifierCurrentlyHeld() -> Bool {
-        let config = appliedTrigger ?? TriggerConfig.load()
-        guard !config.modifierMask.isEmpty else { return false }
-        if CGEventSource.flagsState(.combinedSessionState).contains(config.modifierMask) {
+    private func isTriggerModifierCurrentlyHeld(mask overrideMask: CGEventFlags? = nil) -> Bool {
+        let mask: CGEventFlags
+        if let overrideMask {
+            mask = overrideMask
+        } else if state == .navigating, let activeMask = activeSessionModifierMask {
+            mask = activeMask
+        } else {
+            mask = (appliedTrigger ?? TriggerConfig.load()).modifierMask
+        }
+        guard !mask.isEmpty else { return false }
+        if CGEventSource.flagsState(.combinedSessionState).contains(mask) {
             return true
         }
-        return CGEventSource.flagsState(.hidSystemState).contains(config.modifierMask)
+        return CGEventSource.flagsState(.hidSystemState).contains(mask)
     }
 
     /// Carbon 热键事件回调(主线程,由主 runLoop 的事件分发器投递)
     fileprivate func handleHotKey(_ id: UInt32, pressed: Bool) {
+        guard permissionGateOpen else { return }
         guard let hotKey = HotKeyId(rawValue: id) else { return }
         if !pressed {
             guard hotKey != .moveWindow && hotKey != .moveAppWindows && !hotKey.isStageHotKey else { return }
+            let releaseHeld: Bool
+            if hotKey == .graveForward || hotKey == .graveReverse {
+                releaseHeld = isTriggerModifierCurrentlyHeld(mask: activeSessionModifierMask ?? .maskCommand)
+            } else {
+                releaseHeld = isTriggerModifierCurrentlyHeld()
+            }
             if HotkeySessionRule.shouldReconcileConfirmWhileNavigating(
                 isNavigating: state == .navigating,
-                modifierCurrentlyHeld: isTriggerModifierCurrentlyHeld(),
+                modifierCurrentlyHeld: releaseHeld,
                 pinOnRelease: pinPanel,
                 pinnedSession: pinnedSession
             ) {
@@ -570,6 +632,8 @@ final class HotkeyTapCenter {
             }
             return
         }
+        // 按下任意热键先标脏双击 ⌥ 状态，根治 `⌥Tab` 等热键与双击 `⌥` 撞车
+        DoubleOptionTap.shared.markDirty()
         trace("hotkey \(hotKey) pressed state=\(state)")
         // ★ 送窗键(ADR-0016)与面板/会话状态**完全无关** ⇒ 在动状态机之前分派掉 ✓
         //   (它不该把 state 设成 navigating,也不该因为"正在导航"而被丢掉 ✗)
@@ -601,6 +665,48 @@ final class HotkeyTapCenter {
         // ★ 久闲后的第一发触发键:先问一句"多指设备还活着吗"——
         //   合盖一夜后 Multitouch 回调会死,而自愈原来住在喂帧路径里(没帧 ⇒ 永远不触发 ✗)
         ThreeFingerTap.shared.recoverIfStale()
+        // ★ ⌘` / ⌘⇧` 窗口切换局（Carbon + NativeHotkeys 27/220，零常开 navTap）
+        if hotKey == .graveForward || hotKey == .graveReverse {
+            let forward = hotKey == .graveForward
+            if state == .navigating {
+                let secure = IsSecureEventInputEnabled()
+                let navDisabled = navTap.map { !CGEvent.tapIsEnabled(tap: $0) } ?? true
+                if (secure || navDisabled), CFAbsoluteTimeGetCurrent() - lastNavRepeatAt > 0.04 {
+                    DiagnosticRingBuffer.shared.recordSecureInputFallback()
+                    glog("[热键] Carbon ⌘` 续按兜底 → \(forward ? "cycleWindowNext" : "cycleWindowPrev")(secure=\(secure) navDisabled=\(navDisabled))")
+                    emit(forward ? .cycleWindowNext : .cycleWindowPrev)
+                }
+                if HotkeySessionRule.shouldReconcileConfirmWhileNavigating(
+                    isNavigating: state == .navigating,
+                    modifierCurrentlyHeld: isTriggerModifierCurrentlyHeld(),
+                    pinOnRelease: pinPanel,
+                    pinnedSession: pinnedSession
+                ) {
+                    glog("[热键] ⌘` 续按到达时修饰键已松开 ⇒ 立即确认收场")
+                    setState(.idle)
+                    emit(.confirm)
+                }
+                return
+            }
+            CaptureSessionProbe.prewarmAsync()
+            pinnedSession = false
+            let cmdHeld = isTriggerModifierCurrentlyHeld(mask: .maskCommand)
+            if onWindowsSession?(forward) == true {
+                if !cmdHeld && !pinPanel {
+                    glog("[热键] ⌘` \(forward ? "正向" : "反向") 到达时 ⌘ 已松开 — 即刻快切兑现(进之前的状态=\(state))")
+                    setState(.idle)
+                    emit(.confirm)
+                } else {
+                    glog("[热键] ⌘` \(forward ? "正向" : "反向") 开窗口局 — 进之前的状态=\(state)")
+                    activeSessionModifierMask = .maskCommand
+                    activeSessionModifierKeyCodes = [55, 54]
+                    setState(.navigating)
+                }
+            } else {
+                glog("[热键] ⌘` \(forward ? "正向" : "反向") 单窗不开盘（已由 Carbon+CGS 27/220 拦截）")
+            }
+            return
+        }
         // ★ 2026-11-21 病例(用户实报「重启后 ⌘Tab 能唤起但 Tab 无法移动」):
         //   实机铁证(`trace.log` 2204s→2522s + `ioreg`):Google Chrome(pid=1021) 占着 macOS
         //   Secure Event Input(`IsSecureEventInputEnabled() == true`),WindowServer 静默屏蔽全部
@@ -631,8 +737,10 @@ final class HotkeyTapCenter {
             return
         }
         // 方向要传下去:「唤起即切换」开着时,正向落"上一个 App"、反向落"最后一个"
+        CaptureSessionProbe.prewarmAsync()
         let forward = hotKey != .reverse
-        let modifierHeld = isTriggerModifierCurrentlyHeld()
+        let config = appliedTrigger ?? TriggerConfig.load()
+        let modifierHeld = isTriggerModifierCurrentlyHeld(mask: config.modifierMask)
         pinnedSession = false
         switch HotkeySessionRule.decideOnHotKeyOpen(
             modifierCurrentlyHeld: modifierHeld,
@@ -650,6 +758,8 @@ final class HotkeyTapCenter {
         case .enterNavigating:
             // ★ 热键开面板会**大声报一行**(手势那条另有日志);两条互斥出现 ⇒ 一眼知道是谁按的 ✓
             glog("[热键] \(forward ? "正向" : "反向") 触发键开面板 — 进之前的状态=\(state)")
+            activeSessionModifierMask = config.modifierMask
+            activeSessionModifierKeyCodes = config.modifierKeyCodes
             setState(.navigating)
             emit(forward ? .begin : .beginReverse)
         }
@@ -689,45 +799,36 @@ final class HotkeyTapCenter {
         //   重新拉起来 —— 无权 tap 吞导航键 = 用户按键凭空消失。门禁关 = 这里只许说不。
         guard permissionGateOpen else { return }
         guard let navTap else { return }
-        // ⚠️ 开了"接管 ⌘`"之后,这个 tap 要**常开** —— 否则面板没开的时候收不到那颗键 ✗。
-        //   代价诚实说:从此每个 keyDown 都要过一遍 `handleNavKey`,所以那里面**先判状态与键码**、
-        //   不匹配立刻 return false(放行)✓;真正耗时的聚焦动作挪到 async(见上面那条分支)✓
+        // 非会话期 `.cghidEventTap` (`navTap`) 100% 关闭：⌘` 接管已迁至 Carbon + NativeHotkeys(27, 220)。
         // ★★ 2026-11-09 第二次死机病例:**CGEvent.tapEnable 本身在授权被删后会挂死主线程**。
-        //   证据:日志停在『导航吞键 tap:开』(tapEnable 调用没返回),此后主线程看门狗/全系统
-        //   事件派发全死。铁律:**运行期不许对系统停掉的 tap 重开** —— enable 只允许两种:
-        //   ① makeTap 创建时的初装;② 自己主动关之后的重开(updateSelfDisabledNavTap)。
         //   系统停的(权限出问题签名)一律走 closePermissionGate,不走 tapEnable。
-        let shouldEnable = state == .navigating || stageKeyboardActive || Self.graveTakeoverEnabled
+        let shouldEnable = state == .navigating || stageKeyboardActive
         if CGEvent.tapIsEnabled(tap: navTap) != shouldEnable {
             if !shouldEnable {
-                selfDisabledNavTap = true   // 自己关的:下文回显不算警报
+                selfDisabledNavTapAt = CFAbsoluteTimeGetCurrent()   // 自己关的:0.15s 内回显不算警报
                 CGEvent.tapEnable(tap: navTap, enable: false)
-            } else if selfDisabledNavTap {
-                selfDisabledNavTap = false
-                CGEvent.tapEnable(tap: navTap, enable: true)
             } else if navTapFreshlyCreated {
                 // ★ 初装 enable(start()/重装后第一次):tap 刚由 makeTap 建好(disabled),
                 //   这次 enable 不是「重开系统停的 tap」,不触发关门 —— 否则启动即自杀
                 //   (2026-11-09 病例:重装后 191ms 被自己的关门逻辑误杀 ✗)
                 navTapFreshlyCreated = false
+                selfDisabledNavTapAt = 0
                 CGEvent.tapEnable(tap: navTap, enable: true)
-            }
-            // !shouldEnable == false 且旗标都不在 = **系统停的 tap 要重开**
-            //   ⇒ 权限缺 = 不许 tapEnable(第二次死机的挂点),走关门路径;
-            //     权限在 = 常态超时,安全重开(见 reEnableTapIfNeeded 的分叉注释)
-            else if !AXIsProcessTrusted() {
+            } else if !AXIsProcessTrusted() {
                 glog("[T13] 系统 tap 停用 + AX 已无权 ⇒ 关门(不 tapEnable)")
                 closePermissionGate()
                 return
             } else {
+                selfDisabledNavTapAt = 0
                 CGEvent.tapEnable(tap: navTap, enable: true)
             }
             trace("[T13] 导航吞键 tap:\(shouldEnable ? "开" : "关")")
         }
     }
 
-    /// 我们自己关 navTap 的旗标(会话结束的停用回显是常态噪音,不算警报)
-    private var selfDisabledNavTap = false
+    /// 自己主动关闭 navTap 的时间戳（仅 `< 0.15s` 内的停用回显视为自己的噪音，绝不吞掉真实超时停用）
+    private var selfDisabledNavTapAt: CFAbsoluteTime = 0
+    private static let selfDisableEchoWindow: CFAbsoluteTime = 0.15
     /// navTap 刚创建(初装 enable 用,见 updateNavTap 的 freshlyCreated 分支)
     private var navTapFreshlyCreated = true
 
@@ -744,6 +845,10 @@ final class HotkeyTapCenter {
     private func setState(_ new: State) {
         guard state != new else { return }
         state = new
+        if new == .idle {
+            activeSessionModifierMask = nil
+            activeSessionModifierKeyCodes = nil
+        }
         updateNavTap()
     }
 
@@ -778,10 +883,21 @@ final class HotkeyTapCenter {
 
     /// 只听修饰键:撑起 hold 语义。**这个 tap 永不吞键**(`.listenOnly`),返回 false
     private func handleFlags(_ event: CGEvent) -> Bool {
-        let config = TriggerConfig.load()
+        let config = appliedTrigger ?? TriggerConfig.load()
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        guard config.modifierKeyCodes.contains(keyCode) else { return false }
-        let modifierDown = event.flags.contains(config.modifierMask)
+        let trackedMask: CGEventFlags
+        let trackedKeyCodes: Set<Int64>
+        if state == .navigating,
+           let activeMask = activeSessionModifierMask,
+           let activeKeys = activeSessionModifierKeyCodes {
+            trackedMask = activeMask
+            trackedKeyCodes = activeKeys
+        } else {
+            trackedMask = config.modifierMask
+            trackedKeyCodes = config.modifierKeyCodes
+        }
+        guard trackedKeyCodes.contains(keyCode) else { return false }
+        let modifierDown = event.flags.contains(trackedMask)
         if Self.traceEnabled {
             let lagSuffix: String
             if event.timestamp > 0 {
@@ -819,7 +935,8 @@ final class HotkeyTapCenter {
         // ⚠️ 2026-11-28: 不再在 `leftMouseDown` 里调 `reviveIfFramesDead()`！
         //   外接普通鼠与跨屏键鼠共享工具的左键点击均无 MT 帧，曾导致一晚误判自重启 25 次 + 菜单栏黑闪；
         //   投递死亡检测已收口到 `ThreeFingerTap` 自己的真硬件触控板滚动监听（`hasPreciseScrollingDeltas` + active phase + `sourcePID == 0`）✓
-        if event.flags.contains(.maskCommand), state != .navigating {
+        if event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl]) == [.maskCommand],
+           state != .navigating {
             onCmdClick?(event.location)
         }
         return false
@@ -840,45 +957,6 @@ final class HotkeyTapCenter {
            event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]) == [.maskCommand] {
             glog("[热键] tap 看见 ⌘Tab(面板没开)")
         }
-        // ★★ 接管系统 ⌘`(2026-09-22 用户要求:「能拦截系统的 cmd+`(只在当前屏幕内容的同类型app跳转)」)
-        //   口径:**只在面板没开**的时候接管 —— 面板开着时 ⌘` / ` 照旧走"会话内窗口循环" ✓
-        //   修饰键**精确匹配** {⌘} 或 {⌘,⇧}:多一个(⌃/⌥)都是别人的快捷键 ⇒ 放行 ✗(见下面那把门禁的病例)
-        //   ⚠️ 回调必须**立刻返回**:tap 回调超时会被系统摘掉 ⇒ 真正的活挪到 async ✓
-        //   ⚠️ 这一支必须在**下面那道 `guard state == .navigating` 之前** —— 第一版写在它后面 ⇒
-        //      面板没开时永远到不了这里(实机:注入 ⌘` 日志里一行都没有)✗
-        if isTraceEnabled, __kc == Self.keyGrave {
-            glog("[热键] tap 看见 ` state=\(state) takeover=\(Self.graveTakeoverEnabled) mods=\(event.flags.rawValue) tapEnabled=\(navTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false)")
-        }
-        if Self.graveTakeoverEnabled, __kc == Self.keyGrave, state != .navigating {
-            let mods = event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
-            if mods == [.maskCommand] || mods == [.maskCommand, .maskShift] {
-                let forward = !event.flags.contains(.maskShift)
-                // ★ 不直接调 App 层的循环器(Trigger 不许反向依赖 ✗ 架构脚本会报 ✓)
-                //   ⇒ 走**闭包钩子**,由 GlanceApp 装配 ✓(输入管线的既有约定:onFire / onScroll 同一套 ✓)
-                // ★★★ 2026-10-27 用户口径(本分支的新功能):
-                //   ⌘` = 直接唤起"只有窗口"(托盘/芯片轨道,**没有环**)的一局;
-                //   默认先切一扇(预览下一次切换),**松手才真正切窗**;
-                //   Esc / 点空白 = 放弃(走既有的 `.cancel` / 面板外点击)
-                //   ⇒ 这是 **hold 语义**(pinnedSession = false):松 ⌘ 时 `handleFlags` 会发 `.confirm` ✓
-                //   连着按 ` 在同一局里继续前后选(见 `handleNavKey` 里的 keyGrave 分支)✓
-                if state == .idle || state == .armed {
-                    // ★ 2026-10-27 用户:「单窗口不唤起卡片, 多窗口 App 才有意义」
-                    // ★★ 2026-12-15 病例：开启「接管 ⌘`」后，只要修饰键精确命中 ⌘` / ⌘⇧`，
-                    //   无论窗口局是否开盘都必须吞掉该键（return true），绝不放行给 macOS 原生 ⌘`
-                    //   （双屏时某 App 本屏 1 窗、另一屏 2 窗，放行会被系统原生 ⌘` 直接跨屏抢焦）✓
-                    pinnedSession = false
-                    if onWindowsSession?(forward) == true {
-                        setState(.navigating)
-                    }
-                    return true
-                }
-                onRaisePreview?(forward)   // (兜底:理论上到不了)
-                return true                                    // 吞掉:系统那条 ⌘` 不再执行 ✓
-            }
-            return false       // 夹了别的修饰键 ⇒ 别人的快捷键,放行 ✓
-        }
-        // ⚠️ 开了"接管 ⌘`"之后这个 tap **常开** ⇒ 这行不能无条件打 ✗
-        //    (否则全系统每一次按键都写一行日志 —— 正是之前刚修过的"刷屏"病 ✓)
         if isTraceEnabled, state == .navigating {
             glog("[键账] kc=\(__kc) state=\(state) pinned=\(pinnedSession) mods=\(event.flags.rawValue)")
         }
@@ -916,7 +994,8 @@ final class HotkeyTapCenter {
             emit(act)
             return true
         }
-        let allowedMods: CGEventFlags = pinnedSession ? [] : config.modifierMask
+        let sessionModMask = activeSessionModifierMask ?? config.modifierMask
+        let allowedMods: CGEventFlags = pinnedSession ? [] : sessionModMask
         let extraMods = event.flags.intersection([.maskCommand, .maskControl, .maskAlternate])
         if !extraMods.subtracting(allowedMods).isEmpty {
             if pinnedSession { onElsewhereInput?() }
@@ -933,7 +1012,7 @@ final class HotkeyTapCenter {
         //   Q/W/M/F/H 只认 ⌘+键(已在上方 cmdActionKeys 处理)或正在按住触发修饰键(如 ⌥Tab 按住 ⌥)；
         //   绝不认裸按的 q/w/m/f/h —— 在钉住态视同"打别的字",关面板并放行 ✓。
         if Self.cmdActionKeys[keyCode] != nil {
-            let holdingTriggerMod = !pinnedSession && !config.modifierMask.isEmpty && modSet == config.modifierMask
+            let holdingTriggerMod = !pinnedSession && !sessionModMask.isEmpty && modSet == sessionModMask
             guard holdingTriggerMod else {
                 if pinnedSession { onElsewhereInput?() }
                 return false
@@ -945,10 +1024,6 @@ final class HotkeyTapCenter {
         switch keyCode {
         case Self.keyReturn: setState(.idle); emit(.confirm) // 钉住模式的确认键
         case Self.keySpace: setState(.idle); emit(.confirm)  // 空格 = 同一个动作(见 keySpace 的两条边界)
-        case Self.keyGrave:
-            // 会话内再按 `(或 ⇧`)= 在这一局的窗口里前后挪一格(步长 1)✓
-            let back = event.flags.contains(.maskShift)
-            emit(back ? .cycleWindowPrev : .cycleWindowNext)
         case Self.keyEsc: setState(.idle); emit(.cancel)
         case Self.keySlash:
             pinnedSession = false
@@ -1027,14 +1102,15 @@ final class HotkeyTapCenter {
     fileprivate func handleTapDisabled(_ type: CGEventType) -> Bool {
         let byTimeout = type == .tapDisabledByTimeout
         // ★★ 2026-11-09:区分"自己关的"与"系统停的" ——
-        //   会话结束我们主动关 navTap,系统会回显一条禁用(实测每局必来,**常态噪音**);
-        //   除此之外的停用回显 = 权限异常签名 ⇒ 关门拆 tap(绝不重开 —— tapEnable 会挂死,
-        //   见 reEnableTapIfNeeded 的病例注释)。
-        if selfDisabledNavTap {
-            selfDisabledNavTap = false
-            trace("[T13] tap 停用回显(自己关的,常态,已忽略)")
+        //   会话结束我们主动关 navTap,系统会在 0.15s 内回显一条禁用(常态噪音);
+        //   超过 0.15s 的停用回显一律视为真实超时/权限异常,绝不吞掉。
+        if selfDisabledNavTapAt > 0,
+           CFAbsoluteTimeGetCurrent() - selfDisabledNavTapAt < Self.selfDisableEchoWindow {
+            selfDisabledNavTapAt = 0
+            trace("[T13] tap 停用回显(0.15s 窗内,自己关的,常态,已忽略)")
             return false
         }
+        selfDisabledNavTapAt = 0
         DiagnosticRingBuffer.shared.recordTapDisabled(byTimeout: byTimeout)
         if state == .navigating {
             print("[T13] ⚠️ 导航中 tap 被系统停用(\(byTimeout ? "超时" : "用户输入")) → 关门")
@@ -1085,7 +1161,6 @@ final class HotkeyTapCenter {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.reloadTriggerIfChanged()
-                    self?.updateNavTap()      // ★ ⌘` 接管开关是"现读"的 ⇒ tap 开/关要跟着设置走 ✓
                 }
             }
         }
@@ -1094,29 +1169,65 @@ final class HotkeyTapCenter {
                 forName: .glanceStageHotkeysDidChange, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.registerTrigger(TriggerConfig.load())
+                    guard let self, self.permissionGateOpen else { return }
+                    self.registerTrigger(TriggerConfig.load())
                 }
             }
         }
     }
 
+    private func observeLifecycleChanges() {
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleWakeOrScreenLock("系统唤醒")
+                }
+            }
+        }
+        if screenLockObserver == nil {
+            screenLockObserver = DistributedNotificationCenter.default().addObserver(
+                forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleWakeOrScreenLock("屏幕锁定")
+                }
+            }
+        }
+    }
+
+    private func handleWakeOrScreenLock(_ reason: String) {
+        guard state == .armed || state == .navigating else { return }
+        let wasNavigating = state == .navigating
+        glog("[T13] \(reason)：触发层复位 \(state) → idle")
+        pinnedSession = false
+        setState(.idle)
+        if wasNavigating { emit(.cancel) }
+    }
+
     func reloadTriggerIfChanged() {
+        guard permissionGateOpen else { return }
         let config = TriggerConfig.load()
         let takeover = TriggerConfig.takeoverEnabled
+        let graveTakeover = Self.graveTakeoverEnabled
         let moveCfg = TriggerConfig.loadMoveWindow()
         let moveAllCfg = TriggerConfig.loadMoveAppWindows()
         let stageToggleCfg = TriggerConfig.loadStageToggle()
         let stageUndoCfg = TriggerConfig.loadStageUndoClear()
         let stageQuickEnabled = StagePolicy.isQuickApplyEnabled()
-        let triggerChanged = config != appliedTrigger || takeover != appliedTakeover
+        let triggerChanged = config != appliedTrigger
+            || takeover != appliedTakeover
+            || graveTakeover != appliedGraveTakeover
         let moveChanged = moveCfg != appliedMoveWindow || moveAllCfg != appliedMoveAppWindows
         let stageChanged = stageToggleCfg != appliedStageToggle
             || stageUndoCfg != appliedStageUndoClear
             || stageQuickEnabled != appliedStageQuickApplyEnabled
         guard triggerChanged || moveChanged || stageChanged else { return }
+        cachedGraveTakeoverEnabled = graveTakeover
         registerTrigger(config)
         if triggerChanged {
-            NativeHotkeys.apply(trigger: config, takeover: takeover)
+            NativeHotkeys.apply(trigger: config, takeover: takeover, graveTakeover: graveTakeover)
         }
     }
 

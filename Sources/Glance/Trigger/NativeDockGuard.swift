@@ -130,12 +130,17 @@ final class NativeDockGuard {
         let sessionToStop = activeTapSession
         activeTapSession = nil
 
+        let axTrusted = AXIsProcessTrusted()
         if let tap = tapToInvalidate {
-            CGEvent.tapEnable(tap: tap, enable: false)
+            if axTrusted {
+                CGEvent.tapEnable(tap: tap, enable: false)
+            }
             CFMachPortInvalidate(tap)
         }
         if let kTap = keyTapToInvalidate {
-            CGEvent.tapEnable(tap: kTap, enable: false)
+            if axTrusted {
+                CGEvent.tapEnable(tap: kTap, enable: false)
+            }
             CFMachPortInvalidate(kTap)
         }
 
@@ -283,7 +288,7 @@ final class NativeDockGuard {
             let shouldReenable = keyTapRunning
             let tap = cachedKeyTap
             edgeLock.unlock()
-            if shouldReenable, let tap {
+            if shouldReenable, let tap, AXIsProcessTrusted() {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return
@@ -299,7 +304,7 @@ final class NativeDockGuard {
             let shouldReenable = tapRunning
             let tap = cachedEventTap
             edgeLock.unlock()
-            if shouldReenable, let tap {
+            if shouldReenable, let tap, AXIsProcessTrusted() {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
@@ -718,16 +723,28 @@ final class NativeDockGuard {
             return
         }
 
-        guard let dockListFrame = axState?.listFrame else {
+        let dockListFrame = axState?.listFrame
+        let axIntruding = dockListFrame.map {
+            NativeDockGuardPolicy.isDockIntruding(
+                dockListFrame: $0,
+                displayFrames: displayFrames,
+                orientation: parkedOrientation
+            )
+        } ?? false
+        let coreDockRect = Self.readCoreDockRect()
+        let coreRectIntruding = coreDockRect.map {
+            NativeDockGuardPolicy.isCoreDockRectIntruding(
+                rect: $0,
+                displayFrames: displayFrames,
+                orientation: parkedOrientation
+            )
+        } ?? false
+        if dockListFrame == nil && coreDockRect == nil {
             resetConsecutiveCountOnQueue()
             return
         }
 
-        let intruding = NativeDockGuardPolicy.isDockIntruding(
-            dockListFrame: dockListFrame,
-            displayFrames: displayFrames,
-            orientation: parkedOrientation
-        )
+        let intruding = axIntruding || coreRectIntruding
         guard intruding else {
             resetConsecutiveCountOnQueue()
             return
@@ -758,7 +775,13 @@ final class NativeDockGuard {
                 item.cancel()
             }
             postMissionControlWorkItems.removeAll()
-            glog("[Dock守卫] 检测到原生 Dock 异常弹出/卡住(\(reason)): AXList=(\(Int(dockListFrame.minX)),\(Int(dockListFrame.minY)) \(Int(dockListFrame.width))x\(Int(dockListFrame.height))) parked=\(parkedOrientation) ⇒ 自动自愈收起")
+            let axDesc = dockListFrame.map {
+                "AXList=(\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height)))"
+            } ?? "AXList=nil"
+            let coreDesc = coreDockRect.map {
+                "CoreRect=(\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height)))"
+            } ?? "CoreRect=nil"
+            glog("[Dock守卫] 检测到原生 Dock 异常弹出/卡住(\(reason)): \(axDesc) \(coreDesc) parked=\(parkedOrientation) ⇒ 自动自愈收起")
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning else { return }
                 NativeDockTakeover.forceRehideStuckDock(glancePosition: glancePos)
@@ -781,6 +804,13 @@ final class NativeDockGuard {
             if let number = raw as? NSNumber { return number.boolValue }
         }
         return true
+    }
+
+    private nonisolated static func readCoreDockRect() -> CGRect? {
+        guard let fn = HIServicesDockBridge.getRect else { return nil }
+        var rect = CGRect.zero
+        fn(&rect)
+        return rect
     }
 
     private nonisolated static func inspectDockAXState(dockPID: pid_t) -> (listFrame: CGRect?, hasExposeOrLaunchpad: Bool) {
@@ -876,6 +906,7 @@ final class NativeDockGuard {
 private enum HIServicesDockBridge {
     typealias GetAutoHideFn = @convention(c) () -> Bool
     typealias SetAutoHideFn = @convention(c) (Bool) -> Void
+    typealias GetRectFn = @convention(c) (UnsafeMutablePointer<CGRect>) -> Void
 
     private static let handle: UnsafeMutableRawPointer? = dlopen(
         "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/HIServices",
@@ -890,6 +921,11 @@ private enum HIServicesDockBridge {
     static let setAutoHideEnabled: SetAutoHideFn? = {
         guard let handle, let sym = dlsym(handle, "CoreDockSetAutoHideEnabled") else { return nil }
         return unsafeBitCast(sym, to: SetAutoHideFn.self)
+    }()
+
+    static let getRect: GetRectFn? = {
+        guard let handle, let sym = dlsym(handle, "CoreDockGetRect") else { return nil }
+        return unsafeBitCast(sym, to: GetRectFn.self)
     }()
 }
 
@@ -1139,7 +1175,9 @@ private final class TapThreadSession: @unchecked Sendable {
             CFRunLoopRemoveSource(currentRunLoop, source, .commonModes)
             CFRunLoopSourceInvalidate(source)
             if CFMachPortIsValid(tap) {
-                CGEvent.tapEnable(tap: tap, enable: false)
+                if AXIsProcessTrusted() {
+                    CGEvent.tapEnable(tap: tap, enable: false)
+                }
                 CFMachPortInvalidate(tap)
             }
             lock.lock()
@@ -1173,12 +1211,15 @@ private final class TapThreadSession: @unchecked Sendable {
         keyTapSource = nil
         lock.unlock()
 
+        let axTrusted = AXIsProcessTrusted()
         if let rl, let eSource {
             CFRunLoopRemoveSource(rl, eSource, .commonModes)
             CFRunLoopSourceInvalidate(eSource)
         }
         if let eTap, CFMachPortIsValid(eTap) {
-            CGEvent.tapEnable(tap: eTap, enable: false)
+            if axTrusted {
+                CGEvent.tapEnable(tap: eTap, enable: false)
+            }
             CFMachPortInvalidate(eTap)
         }
 
@@ -1187,7 +1228,9 @@ private final class TapThreadSession: @unchecked Sendable {
             CFRunLoopSourceInvalidate(kSource)
         }
         if let kTap, CFMachPortIsValid(kTap) {
-            CGEvent.tapEnable(tap: kTap, enable: false)
+            if axTrusted {
+                CGEvent.tapEnable(tap: kTap, enable: false)
+            }
             CFMachPortInvalidate(kTap)
         }
 
