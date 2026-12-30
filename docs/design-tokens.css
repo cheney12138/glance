@@ -1,0 +1,376 @@
+/* ============================================================================
+ * Glance Design Tokens — CSS Custom Properties (1:1 Swift Source of Truth)
+ * Version: 1.3.5.2 | Platform: macOS 14–26 (Native Liquid Glass on macOS 26+)
+ *
+ * Swift Sources:
+ *   - Sources/Glance/Design/PanelTokens.swift     (PanelMetrics, PanelColors, PanelElevation)
+ *   - Sources/Glance/Design/PanelGlass.swift      (RingGlassSurface, GlassBackground)
+ *   - Sources/Glance/Design/PanelMotion.swift     (MotionPolicy, PanelMotion)
+ *   - Sources/Glance/Dock/DockMetrics.swift       (DockMetrics, DockIconSizePolicy)
+ *   - Sources/Glance/Dock/DockContextMenuView.swift
+ *   - Sources/Glance/Stage/StageMetrics.swift     (StageMetrics, StageColors, StageGlassSurface)
+ *   - Sources/Glance/App/QuickSettingsPopover.swift (PopoverGlassBackdrop)
+ *   - Sources/Glance/Settings/SettingsTheme.swift (SettingsTheme, SettingsMetrics, SettingsMotion)
+ * ============================================================================ */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* ── 1. Accent & Semantic Colors (Only 2 Color Sources on Panel: Accent + Traffic Lights) ── */
+  --color-accent: #007AFF;
+  --color-accent-hover: #0066E5;
+  --color-accent-soft: rgba(0, 122, 255, 0.14);
+  --color-accent-border: rgba(0, 122, 255, 0.44);
+
+  --color-tl-close: #FF5F57;
+  --color-tl-min: #FEBC2E;
+  --color-tl-zoom: #28C840;
+  --color-tl-stroke: rgba(0, 0, 0, 0.12);
+  --color-tl-seat: rgba(255, 255, 255, 0.45);
+  --color-tl-seat-hover: rgba(255, 255, 255, 0.62);
+  --color-tl-seat-edge: rgba(22, 22, 28, 0.20);
+
+  --color-stage-amber: #FF9F0A;
+  --color-stage-cyan: #32ADE6;
+  --color-destructive: #FF3B30;
+  --color-destructive-soft: rgba(255, 59, 48, 0.16);
+
+  /* ── 2. Text & Label Hierarchy (PanelColors & SettingsTheme) ── */
+  --color-txt-1: rgba(22, 22, 28, 0.92);       /* PanelColors.txt1 */
+  --color-txt-2: rgba(22, 22, 28, 0.56);       /* PanelColors.txt2 */
+  --color-chip-fg-on: rgba(22, 22, 28, 0.86);  /* PanelColors.chipFgOn */
+  --color-chip-fg-off: rgba(22, 22, 28, 0.52); /* PanelColors.chipFgOff */
+  --color-thumb-title: rgba(20, 20, 25, 0.75); /* PanelColors.thumbTitle */
+  --color-tally-dot: rgba(22, 22, 28, 0.55);   /* PanelColors.dot */
+  --color-separator: rgba(22, 22, 28, 0.30);   /* PanelColors.entrySeparator */
+
+  --color-settings-paper: #ECEEF2;             /* SettingsTheme.paper */
+  --color-settings-ink: #16171C;               /* SettingsTheme.ink */
+  --color-settings-ink-2: rgba(22, 23, 28, 0.56);
+  --color-settings-hairline: rgba(22, 23, 28, 0.09);
+  --color-settings-tab-rail: rgba(22, 23, 28, 0.05);
+  --color-settings-puck: rgba(255, 255, 255, 0.55);
+  --color-settings-puck-lip: rgba(255, 255, 255, 0.80);
+  --color-settings-track-off: rgba(22, 23, 28, 0.14);
+  --color-settings-key-bg: rgba(22, 23, 28, 0.06);
+
+  /* ── 3. Five Physical Liquid Glass & Material Surfaces ── */
+
+  /* 01. RingGlassSurface (Switcher Ring, Dock Strip, Bubble Context Menu) */
+  --mat-ring-top: rgba(255, 255, 255, 0.30);
+  --mat-ring-bottom: rgba(255, 255, 255, 0.16);
+  --mat-ring-lip: rgba(255, 255, 255, 0.82);
+  --mat-ring-border: rgba(0, 0, 0, 0.09);
+  --mat-ring-belly: rgba(0, 0, 0, 0.03);
+  --mat-ring-blur: 28px;
+  --mat-ring-saturate: 195%;
+  --mat-ring-shadow-contact: 0 1px 3.6px rgba(0, 0, 0, 0.14);
+  --mat-ring-shadow-lift: 0 6px 28px rgba(0, 0, 0, 0.12);
+  --mat-ring-shadow-lift-compact: 0 3px 16px rgba(0, 0, 0, 0.08);
+
+  /* 02. PuckPalette.running (Active Sliding Glass Puck, gain = 0.75) */
+  --mat-puck-top: rgba(255, 255, 255, 0.54);
+  --mat-puck-bottom: rgba(255, 255, 255, 0.39);
+  --mat-puck-lip: rgba(255, 255, 255, 0.92);
+  --mat-puck-border: rgba(255, 255, 255, 0.46);
+  --mat-puck-belly: rgba(0, 0, 0, 0.04);
+  --mat-puck-shadow-contact: 0 1px 3.6px rgba(0, 0, 0, 0.16);
+  --mat-puck-shadow-lift: 0 5px 14px rgba(0, 0, 0, 0.14);
+
+  /* 02b. PuckPalette.launch (Unlaunched Segment Puck, gain = 0.75) */
+  --mat-puck-launch-top: rgba(255, 255, 255, 0.435);
+  --mat-puck-launch-bottom: rgba(255, 255, 255, 0.30);
+  --mat-puck-launch-lip: rgba(255, 255, 255, 0.82);
+  --mat-puck-launch-border: rgba(255, 255, 255, 0.38);
+
+  /* 03. StageGlassSurface (.glassEffect(.regular) Live Bars & Pool Tray) */
+  --mat-stage-top: rgba(255, 255, 255, 0.64);
+  --mat-stage-bottom: rgba(255, 255, 255, 0.52);
+  --mat-stage-lip: rgba(255, 255, 255, 0.36);
+  --mat-stage-frame-lip: rgba(255, 255, 255, 0.36);
+  --mat-stage-border: rgba(0, 0, 0, 0.09);
+  --mat-stage-belly: rgba(0, 0, 0, 0.017);
+  --mat-stage-blur: 32px;
+
+  /* 03b. StageFrostedFrameBackdrop (Pure-GPU Canvas Frame, useLiveGlass = false) */
+  --mat-stage-frame-top: rgba(255, 255, 255, 0.76);
+  --mat-stage-frame-bottom: rgba(255, 255, 255, 0.66);
+
+  /* 03c. StageLiquidSlidingPill (Neutral Liquid Glass Segmented Pill) */
+  --stage-pill-top: rgba(255, 255, 255, 0.92);
+  --stage-pill-bottom: rgba(255, 255, 255, 0.78);
+  --stage-pill-lip: rgba(255, 255, 255, 0.95);
+  --stage-pill-border: rgba(22, 22, 28, 0.09);
+  --stage-pill-shadow: 0 1px 6px rgba(0, 0, 0, 0.10);
+
+  /* 04. PopoverGlassBackdrop (Quick Settings 246pt Popover, no lip, 0.5pt border) */
+  --mat-popover-top: rgba(255, 255, 255, 0.72);
+  --mat-popover-bottom: rgba(255, 255, 255, 0.58);
+  --mat-popover-border: rgba(0, 0, 0, 0.08);
+  --mat-popover-shadow: 0 1px 3.6px rgba(0, 0, 0, 0.14), 0 4px 20px rgba(0, 0, 0, 0.08);
+
+  /* 05. Settings Paper + Prism Edge */
+  --prism-gradient: linear-gradient(90deg,
+    #FF6B6B 0%, #FFB648 16%, #FFE066 32%, #4ADE80 48%, #38BDF8 66%, #8B7CF6 84%, #FF6B6B 100%);
+
+  /* ── 4. Specialized Surfaces (Chips, Cards, Folder, Trash, Stage Slots) ── */
+  --surface-thumb-bg: #ECEFF3;                 /* PanelColors.thumbBg */
+  --surface-thumb-haze: rgba(255, 255, 255, 0.32);
+  --surface-chip-bg: rgba(255, 255, 255, 0.90);/* PanelColors.chipBg */
+  --surface-chip-border: rgba(22, 22, 28, 0.10);
+  --surface-chip-border-off: rgba(22, 22, 28, 0.055);
+  --surface-chip-dot-off: rgba(22, 22, 28, 0.18);
+  --surface-chip-rail-on: rgba(255, 255, 255, 0.92);
+
+  /* Side Dock collapsed chip stack opaque depth ladder */
+  --surface-chip-stack-0: rgb(251, 251, 251);
+  --surface-chip-stack-1: rgb(237, 237, 237);
+  --surface-chip-stack-2: rgb(223, 223, 223);
+  --surface-chip-stack-border-0: rgba(22, 22, 28, 0.11);
+  --surface-chip-stack-border-1: rgba(22, 22, 28, 0.085);
+  --surface-chip-stack-border-2: rgba(22, 22, 28, 0.065);
+
+  /* Dock 2x2 Launcher Folder & Option C Trash */
+  --surface-folder-top: rgba(255, 255, 255, 0.62);
+  --surface-folder-bottom: rgba(255, 255, 255, 0.30);
+  --surface-folder-rim-top: rgba(255, 255, 255, 0.85);
+  --surface-folder-rim-bottom: rgba(0, 0, 0, 0.10);
+  --color-trash-empty: rgba(30, 34, 42, 0.62);
+  --color-trash-full: rgba(24, 28, 36, 0.84);
+  --surface-trash-hover: rgba(0, 0, 0, 0.055);
+
+  /* Stage Workbench Surfaces */
+  --stage-veil-center: rgba(234, 238, 244, 0.74);
+  --stage-veil-edge: rgba(218, 224, 234, 0.85);
+  --stage-well-fill: rgba(22, 22, 28, 0.08);
+  --stage-slot-blueprint: rgba(244, 245.5, 248, 0.88);
+  --stage-slot-blueprint-sel: rgba(255, 255, 255, 0.96);
+  --stage-slot-border: rgba(22, 22, 28, 0.11);
+  --stage-hairline: rgba(22, 22, 28, 0.11);
+  --stage-subtle-track: rgba(0, 0, 0, 0.07);
+  --stage-micro-badge-bg: rgba(22, 22, 28, 0.055);
+  --stage-micro-badge-border: rgba(22, 22, 28, 0.09);
+  --stage-keycap-bg: rgba(22, 22, 28, 0.06);
+  --stage-keycap-border: rgba(22, 22, 28, 0.12);
+  --stage-divider-idle: rgba(22, 22, 28, 0.30);
+  --stage-divider-active: rgba(22, 22, 28, 0.62);
+  --stage-card-scrim-mid: rgba(0, 0, 0, 0.22);
+  --stage-card-scrim-bottom: rgba(0, 0, 0, 0.68);
+  --stage-pool-card-border: rgba(22, 22, 28, 0.10);
+
+  /* ── 5. Elevation Ladder (PanelElevation: CSS blur = 2 * Swift radius) ── */
+  --elev-strip: 0 8px 20px rgba(0, 0, 0, 0.13);
+  --elev-tray: 0 6px 16px rgba(0, 0, 0, 0.11);
+  --elev-puck: 0 1px 3.6px rgba(0, 0, 0, 0.16), 0 5px 14px rgba(0, 0, 0, 0.14);
+  --elev-icon: 0 5px 10px rgba(0, 0, 0, 0.18);
+  --elev-thumb: 0 9px 20px rgba(0, 0, 0, 0.22);
+  --elev-thumb-lift: 0 16px 36px rgba(0, 0, 0, 0.30);
+  --elev-chip-active: 0 2px 8px rgba(0, 0, 0, 0.14);
+
+  /* ── 6. Continuous Corner Radii (pt = px @1x) ── */
+  --r-keycap: 5px;
+  --r-menu-row: 7px;
+  --r-control: 8px;
+  --r-pool-card: 10px;
+  --r-thumb-base: 10px;
+  --r-thumb-12: 12px;
+  --r-slot: 12px;
+  --r-topbar: 14px;
+  --r-menu: 14px;
+  --r-popover: 16px;
+  --r-canvas: 20px;
+  --r-pool-tray: 20px;
+  --r-dock-panel-56: 21.6px;
+  --r-puck-12: 28.8px;
+  --r-panel-12: 40.8px;
+  --r-pill: 999px;
+
+  /* ── 7. Geometry & Scale Metrics ── */
+  --art-fill: 1.242;
+  --switcher-scale: 1.2;
+  --switcher-icon: 105.6px;
+  --switcher-icon-scale: 1.14;
+  --switcher-icon-lift: 9.6px;
+  --switcher-icon-gap: 22.992px;
+  --switcher-pitch: 128.592px;
+  --switcher-pad-x: 31.2px;
+  --switcher-pad-y: 26.4px;
+  --switcher-ring-h: 158.4px;
+  --switcher-puck-h: 132px;
+  --switcher-shot-h: 146.4px;
+  --switcher-tray-ring-gap: 15px;
+  --switcher-chip-h: 28.8px;
+  --switcher-chip-gap: 7.2px;
+
+  --dock-icon-min: 20px;
+  --dock-icon-default: 56px;
+  --dock-icon-max: 96px;
+  --dock-strip-thickness-56: 84px;
+  --dock-pitch-56: 68.2px;
+  --dock-tray-gap: 14px;
+
+  --stage-gap-none: 0px;
+  --stage-gap-cozy: 6px;
+  --stage-gap-spacious: 10px;
+  --stage-bezel-pad: 8px;
+  --stage-stack-gap: 12px;
+  --stage-edge-margin: 24px;
+  --stage-pool-card-w: 152px;
+  --stage-pool-card-h: 92px;
+  --stage-pool-card-gap: 8px;
+
+  --qs-width: 246px;
+  --qs-pad: 10px;
+  --qs-block-gap: 6px;
+
+  /* ── 8. Motion & Physics Approximations (Critically Damped Springs & Timing) ── */
+  --ease-spring-crit: cubic-bezier(0.22, 1, 0.36, 1);         /* ζ = 1.0 zero-overshoot CSS approx */
+  --ease-spring-bubble: cubic-bezier(0.22, 1.28, 0.36, 1);    /* DockContextMenu ζ = 0.68 */
+  --ease-spring-liquid: cubic-bezier(0.22, 1.14, 0.36, 1);    /* StageLiquidMorph ζ = 0.78 */
+  --dur-summon: 35ms;
+  --dur-stage-exit: 140ms;
+  --dur-quick-fade: 160ms;
+  --dur-card-swap: 175ms;
+  --dur-select: 220ms;
+  --dur-slide: 260ms;
+  --dur-bubble-open: 300ms;
+  --dur-stage-morph: 340ms;
+
+  /* ── 9. Typography ── */
+  --font-sans: "SF Pro Display", "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+}
+
+/* ============================================================================
+ * DarkAqua Theme Override (Absolute Luminance Axis — Not Alpha-Reduced Light)
+ * ============================================================================ */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-accent: #0A84FF;
+  --color-accent-hover: #2A94FF;
+  --color-accent-soft: rgba(10, 132, 255, 0.18);
+  --color-accent-border: rgba(10, 132, 255, 0.48);
+
+  --color-tl-seat: rgba(255, 255, 255, 0.16);
+  --color-tl-seat-hover: rgba(255, 255, 255, 0.26);
+  --color-tl-seat-edge: rgba(22, 22, 28, 0.30);
+
+  --color-destructive: #FF453A;
+  --color-destructive-soft: rgba(255, 69, 58, 0.18);
+
+  --color-txt-1: rgba(255, 255, 255, 0.95);
+  --color-txt-2: rgba(255, 255, 255, 0.62);
+  --color-chip-fg-on: rgba(255, 255, 255, 0.94);
+  --color-chip-fg-off: rgba(255, 255, 255, 0.60);
+  --color-thumb-title: rgba(255, 255, 255, 0.92);
+  --color-tally-dot: rgba(255, 255, 255, 0.72);
+  --color-separator: rgba(255, 255, 255, 0.34);
+
+  --color-settings-paper: #101116;
+  --color-settings-ink: #EEF0F4;
+  --color-settings-ink-2: rgba(238, 240, 244, 0.55);
+  --color-settings-hairline: rgba(255, 255, 255, 0.09);
+  --color-settings-tab-rail: rgba(255, 255, 255, 0.05);
+  --color-settings-puck: rgba(255, 255, 255, 0.07);
+  --color-settings-puck-lip: rgba(255, 255, 255, 0.14);
+  --color-settings-track-off: rgba(255, 255, 255, 0.18);
+  --color-settings-key-bg: rgba(255, 255, 255, 0.09);
+
+  /* 01. RingGlassSurface (Dark smoked obsidian glass) */
+  --mat-ring-top: rgba(30, 31.5, 34, 0.56);
+  --mat-ring-bottom: rgba(18, 19.5, 22, 0.50);
+  --mat-ring-lip: rgba(255, 255, 255, 0.42);
+  --mat-ring-border: rgba(255, 255, 255, 0.24);
+  --mat-ring-belly: rgba(0, 0, 0, 0.18);
+  --mat-ring-shadow-contact: 0 1px 3.6px rgba(0, 0, 0, 0.38);
+  --mat-ring-shadow-lift: 0 6px 28px rgba(0, 0, 0, 0.34);
+  --mat-ring-shadow-lift-compact: 0 3px 16px rgba(0, 0, 0, 0.24);
+
+  /* 02. PuckPalette.running (High-stability dark smoked glass) */
+  --mat-puck-top: rgba(108, 109.5, 112, 0.64);
+  --mat-puck-bottom: rgba(80, 81.5, 84, 0.58);
+  --mat-puck-lip: rgba(255, 255, 255, 0.58);
+  --mat-puck-border: rgba(255, 255, 255, 0.26);
+  --mat-puck-belly: rgba(0, 0, 0, 0.16);
+  --mat-puck-shadow-contact: 0 1px 3.6px rgba(0, 0, 0, 0.30);
+  --mat-puck-shadow-lift: 0 5px 14px rgba(0, 0, 0, 0.28);
+
+  --mat-puck-launch-top: rgba(102, 103.5, 106, 0.46);
+  --mat-puck-launch-bottom: rgba(76, 77.5, 80, 0.40);
+  --mat-puck-launch-lip: rgba(255, 255, 255, 0.46);
+  --mat-puck-launch-border: rgba(255, 255, 255, 0.22);
+
+  /* 03. StageGlassSurface & Frosted Frame (Dark borders heavily restrained — zero white wireframe) */
+  --mat-stage-top: rgba(30, 31.5, 34, 0.66);
+  --mat-stage-bottom: rgba(20, 21.5, 24, 0.58);
+  --mat-stage-lip: rgba(255, 255, 255, 0.0);
+  --mat-stage-frame-lip: rgba(255, 255, 255, 0.045);
+  --mat-stage-border: rgba(255, 255, 255, 0.08);
+  --mat-stage-belly: rgba(0, 0, 0, 0.10);
+  --mat-stage-frame-top: rgba(26, 27.5, 30, 0.78);
+  --mat-stage-frame-bottom: rgba(18, 19.5, 22, 0.72);
+
+  /* 03c. StageLiquidSlidingPill (Dark Neutral Smoked Glass Puck) */
+  --stage-pill-top: rgba(255, 255, 255, 0.15);
+  --stage-pill-bottom: rgba(255, 255, 255, 0.09);
+  --stage-pill-lip: rgba(255, 255, 255, 0.16);
+  --stage-pill-border: rgba(255, 255, 255, 0.10);
+  --stage-pill-shadow: 0 1px 6px rgba(0, 0, 0, 0.28);
+
+  /* 04. PopoverGlassBackdrop */
+  --mat-popover-top: rgba(32, 34, 40, 0.72);
+  --mat-popover-bottom: rgba(20, 22, 28, 0.64);
+  --mat-popover-border: rgba(255, 255, 255, 0.08);
+  --mat-popover-shadow: 0 1px 3.6px rgba(0, 0, 0, 0.38), 0 4px 20px rgba(0, 0, 0, 0.24);
+
+  /* 4. Specialized Surfaces */
+  --surface-thumb-bg: #2B3037;
+  --surface-thumb-haze: rgba(0, 0, 0, 0.28);
+  --surface-chip-bg: rgba(18, 19.5, 22, 0.90);
+  --surface-chip-border: rgba(255, 255, 255, 0.10);
+  --surface-chip-border-off: rgba(255, 255, 255, 0.055);
+  --surface-chip-dot-off: rgba(255, 255, 255, 0.32);
+  --surface-chip-rail-on: rgba(255, 255, 255, 0.16);
+
+  --surface-chip-stack-0: rgb(34, 35.5, 38);
+  --surface-chip-stack-1: rgb(24, 25.5, 28);
+  --surface-chip-stack-2: rgb(15, 16.5, 19);
+  --surface-chip-stack-border-0: rgba(255, 255, 255, 0.16);
+  --surface-chip-stack-border-1: rgba(255, 255, 255, 0.10);
+  --surface-chip-stack-border-2: rgba(255, 255, 255, 0.065);
+
+  --surface-folder-top: rgba(255, 255, 255, 0.16);
+  --surface-folder-bottom: rgba(255, 255, 255, 0.07);
+  --surface-folder-rim-top: rgba(255, 255, 255, 0.24);
+  --surface-folder-rim-bottom: rgba(255, 255, 255, 0.06);
+  --color-trash-empty: rgba(240, 244, 252, 0.56);
+  --color-trash-full: rgba(248, 250, 255, 0.88);
+  --surface-trash-hover: rgba(255, 255, 255, 0.095);
+
+  --stage-veil-center: rgba(16, 18, 24, 0.72);
+  --stage-veil-edge: rgba(10, 12, 17, 0.85);
+  --stage-well-fill: rgba(12, 13.5, 16, 0.44);
+  --stage-slot-blueprint: rgba(24, 25.5, 28, 0.86);
+  --stage-slot-blueprint-sel: rgba(32, 33.5, 36, 0.90);
+  --stage-slot-border: rgba(255, 255, 255, 0.06);
+  --stage-hairline: rgba(255, 255, 255, 0.08);
+  --stage-subtle-track: rgba(255, 255, 255, 0.065);
+  --stage-micro-badge-bg: rgba(255, 255, 255, 0.07);
+  --stage-micro-badge-border: rgba(255, 255, 255, 0.07);
+  --stage-keycap-bg: rgba(255, 255, 255, 0.08);
+  --stage-keycap-border: rgba(255, 255, 255, 0.09);
+  --stage-divider-idle: rgba(255, 255, 255, 0.42);
+  --stage-divider-active: rgba(255, 255, 255, 0.88);
+  --stage-pool-card-border: rgba(255, 255, 255, 0.07);
+
+  /* 5. Dark Elevation Ladder */
+  --elev-strip: 0 8px 20px rgba(0, 0, 0, 0.62);
+  --elev-tray: 0 6px 16px rgba(0, 0, 0, 0.55);
+  --elev-puck: 0 1px 3.6px rgba(0, 0, 0, 0.30), 0 5px 14px rgba(0, 0, 0, 0.28);
+  --elev-icon: 0 5px 10px rgba(0, 0, 0, 0.45);
+  --elev-thumb: 0 9px 20px rgba(0, 0, 0, 0.52);
+  --elev-thumb-lift: 0 16px 36px rgba(0, 0, 0, 0.66);
+  --elev-chip-active: 0 2px 8px rgba(0, 0, 0, 0.48);
+}

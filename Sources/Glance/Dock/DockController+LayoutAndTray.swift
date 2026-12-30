@@ -8,7 +8,10 @@ extension DockController {
     func hoverApp(at index: Int?) {
         guard isVisible, !showingLaunchSegment else { return }
         guard let index, groups.indices.contains(index) else {
-            if hoveredAppIndex != nil { hoveredAppIndex = nil }
+            if hoveredAppIndex != nil {
+                hoveredAppIndex = nil
+                Haptics.cancelPending()
+            }
             if selectedWindowIndex != 0 { selectedWindowIndex = 0 }
             if isSideChipStackExpanded { isSideChipStackExpanded = false }
             hideTray()
@@ -532,7 +535,7 @@ extension DockController {
         if let morphTarget = stripMorphTargetWindowFrame,
            Self.frameIsClose(morphTarget, windowFrame) {
             if segmentFlipMidWork == nil {
-                metrics = updatedMetrics
+                if metrics != updatedMetrics { metrics = updatedMetrics }
                 stripHostingView?.pad = updatedMetrics.shadowPadStrip
             }
             syncPanelMousePassthrough()
@@ -542,8 +545,8 @@ extension DockController {
         // 渲染槽立即同步成 `groups`（没有幽灵槽），再正常落位 ✓
         syncRunningSlotsImmediately()
 
-        metrics = updatedMetrics
-        stripContentSize = contentSize
+        if metrics != updatedMetrics { metrics = updatedMetrics }
+        if stripContentSize != contentSize { stripContentSize = contentSize }
         updateStripContentRect(contentRect, preserveShrinkCorridor: hasRevealedInSession)
         // 条带内容区变了 ⇒ 占位厚度跟着变（图标增减 / 位置切换 / 屏参变化都会走到这里）
         if isShowingPersistentStrip { syncWindowReserveGuard() }
@@ -623,10 +626,10 @@ extension DockController {
     }
 
     func resetFluidEnvelopeState() {
-        isFluidEnvelopeActive = false
-        trayEnvelopeSize = .zero
-        trayTargetOriginInEnvelope = .zero
-        trayTargetContentSize = .zero
+        if isFluidEnvelopeActive { isFluidEnvelopeActive = false }
+        if trayEnvelopeSize != .zero { trayEnvelopeSize = .zero }
+        if trayTargetOriginInEnvelope != .zero { trayTargetOriginInEnvelope = .zero }
+        if trayTargetContentSize != .zero { trayTargetContentSize = .zero }
         currentEnvelopeContentRect = nil
         lastEnvelopePosition = nil
         lastEnvelopeDisplayID = nil
@@ -689,11 +692,19 @@ extension DockController {
         lastEnvelopePosition = position
         lastEnvelopeDisplayID = displayID
         currentEnvelopeContentRect = envelope.envelopeContentRect
-        isFluidEnvelopeActive = true
-        trayEnvelopeSize = envelope.envelopeContentRect.size
-        trayTargetContentSize = activeLayout.targetContentSize
-        trayTargetOriginInEnvelope = placement.swiftUIOrigin
-        trayContentSize = activeLayout.targetContentSize
+        if !isFluidEnvelopeActive { isFluidEnvelopeActive = true }
+        if trayEnvelopeSize != envelope.envelopeContentRect.size {
+            trayEnvelopeSize = envelope.envelopeContentRect.size
+        }
+        if trayTargetContentSize != activeLayout.targetContentSize {
+            trayTargetContentSize = activeLayout.targetContentSize
+        }
+        if trayTargetOriginInEnvelope != placement.swiftUIOrigin {
+            trayTargetOriginInEnvelope = placement.swiftUIOrigin
+        }
+        if trayContentSize != activeLayout.targetContentSize {
+            trayContentSize = activeLayout.targetContentSize
+        }
         return envelope.envelopeWindowFrame
     }
 
@@ -713,7 +724,7 @@ extension DockController {
             stripSize: stripContentSize,
             position: position
         )
-        trayAvailableSize = avail
+        if trayAvailableSize != avail { trayAvailableSize = avail }
         let size = metrics.trayContentSize(
             windows: group.windows,
             layout: .rail,
@@ -740,9 +751,11 @@ extension DockController {
         )
         let placement = DockTraySlideGeometry.placement(of: trayRect, inside: envelopeContentRect)
         currentTrayContentRect = trayRect
-        trayContentSize = size
-        trayTargetContentSize = size
-        trayTargetOriginInEnvelope = placement.swiftUIOrigin
+        if trayContentSize != size { trayContentSize = size }
+        if trayTargetContentSize != size { trayTargetContentSize = size }
+        if trayTargetOriginInEnvelope != placement.swiftUIOrigin {
+            trayTargetOriginInEnvelope = placement.swiftUIOrigin
+        }
         syncPanelMousePassthrough()
         syncLivePreview(for: group)
         return true
@@ -931,8 +944,8 @@ extension DockController {
             forEnvelopeBounds: false
         )
         let updatedMetrics = activeLayout.metrics
-        metrics = updatedMetrics
-        trayAvailableSize = activeLayout.availableSize
+        if metrics != updatedMetrics { metrics = updatedMetrics }
+        if trayAvailableSize != activeLayout.availableSize { trayAvailableSize = activeLayout.availableSize }
         expandedSideTrayContentRect = activeLayout.expandedSideRect
         currentTrayContentRect = activeLayout.activeContentRect
 
@@ -1000,7 +1013,9 @@ extension DockController {
                     )
                 } else {
                     resetFluidEnvelopeState()
-                    trayContentSize = activeLayout.targetContentSize
+                    if trayContentSize != activeLayout.targetContentSize {
+                        trayContentSize = activeLayout.targetContentSize
+                    }
                     targetFrame = activeLayout.panelLayoutRect
                         .insetBy(dx: -updatedMetrics.shadowPadPop, dy: -updatedMetrics.shadowPadPop)
                         .integral
@@ -1008,7 +1023,9 @@ extension DockController {
             }
         } else {
             resetFluidEnvelopeState()
-            trayContentSize = activeLayout.targetContentSize
+            if trayContentSize != activeLayout.targetContentSize {
+                trayContentSize = activeLayout.targetContentSize
+            }
             targetFrame = activeLayout.panelLayoutRect
                 .insetBy(dx: -updatedMetrics.shadowPadPop, dy: -updatedMetrics.shadowPadPop)
                 .integral
@@ -1119,9 +1136,9 @@ extension DockController {
         trayPanel?.ignoresMouseEvents = true
         currentTrayContentRect = nil
         expandedSideTrayContentRect = nil
-        trayContentSize = .zero
+        if trayContentSize != .zero { trayContentSize = .zero }
         resetFluidEnvelopeState()
-        isSideChipStackExpanded = false
+        if isSideChipStackExpanded { isSideChipStackExpanded = false }
         syncPanelMousePassthrough()
         // 托盘不在了 ⇒ 斜向移入的宽限态一并作废（`toggleLaunchSegment` 也经由此处清理）
         resetDiagonalGuard()

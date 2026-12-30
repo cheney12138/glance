@@ -28,6 +28,11 @@ struct StageBottomPoolView: View {
         let slotIndexByWID = makeSlotIndexByWID()
         let appFilters = makeAppFilters()
         let displayedWindows = controller.filteredPoolWindows
+        let showDoubleClickTip = controller.showPoolDoubleClickTip
+            && !controller.showOuterEdgeTip
+            && !controller.isCommittingFlyIn
+            && !controller.isShowingSavePrompt
+            && !displayedWindows.isEmpty
 
         StageGlassSurface(
             cornerRadius: StageMetrics.poolTrayRadius,
@@ -50,9 +55,7 @@ struct StageBottomPoolView: View {
                     slotIndexByWID: slotIndexByWID,
                     iconEpoch: iconEpoch,
                     onClickWindow: { wid in
-                        withAnimation(StageMetrics.selectAnimation) {
-                            controller.clickPoolWindow(wid)
-                        }
+                        controller.handlePoolWindowTap(wid)
                     }
                 )
             }
@@ -60,6 +63,22 @@ struct StageBottomPoolView: View {
             .padding(.vertical, StageMetrics.poolTrayPadY)
         }
         .frame(maxWidth: clampedMax)
+        .overlay(alignment: .topLeading) {
+            StagePoolDoubleClickOnboardingBubble {
+                withAnimation(StageMetrics.quickFade) {
+                    controller.dismissPoolDoubleClickTip()
+                }
+            }
+            .fixedSize()
+            .scaleEffect(showDoubleClickTip ? 1.0 : 0.96, anchor: .bottomLeading)
+            .opacity(showDoubleClickTip ? 1.0 : 0.0)
+            .offset(
+                x: StageMetrics.poolTrayPadX + 2,
+                y: showDoubleClickTip ? -44 : -40
+            )
+            .animation(StageMetrics.quickFade, value: showDoubleClickTip)
+            .allowsHitTesting(showDoubleClickTip)
+        }
     }
 
     private func makeAppFilters() -> [PoolAppFilter] {
@@ -96,6 +115,13 @@ struct StageBottomPoolView: View {
         return result
     }
 
+    private enum SecondaryUtilityAction: Hashable {
+        case restoreAll
+        case fillAll
+        case swapDual
+        case saveTemplate
+    }
+
     // MARK: - 顶行：统一控制条
 
     private func topControlBar(
@@ -108,6 +134,7 @@ struct StageBottomPoolView: View {
         let isFiltering = controller.filterAppPID != nil && displayedCount < controller.poolWindows.count
         let showKeyHints = !showAppFilter && clampedMax >= 920 && !controller.isShowingSavePrompt
         let trayButtonPadX: CGFloat = clampedMax < 1180 ? 9 : 10
+        let utilityActions = visibleUtilityActions()
 
         return HStack(spacing: 8) {
             // 左侧信息区
@@ -161,59 +188,18 @@ struct StageBottomPoolView: View {
 
             // 右侧统一操作区（高度 28pt、controlRadius = 8）
             HStack(spacing: 6) {
-                if controller.minimizedPoolCount > 0 {
-                    StageRestoreAllButton(
-                        count: controller.minimizedPoolCount,
-                        allMinimized: !controller.poolWindows.isEmpty
-                            && controller.minimizedPoolCount == controller.poolWindows.count,
-                        undoShortcut: undoShortcut
-                    ) {
-                        withAnimation(StageMetrics.selectAnimation) {
-                            controller.restoreAllMinimizedWindows()
-                        }
-                    }
-                }
-
                 StageFocusClearToggleButton(isOn: $controller.focusClearEnabled, undoShortcut: undoShortcut)
 
-                if controller.canFillAllCurrentScreenWindows {
-                    StageTrayControlButton(
-                        systemImage: "arrow.up.left.and.arrow.down.right",
-                        title: "全部撑满",
-                        help: "将本屏全部可见窗口一键撑满可用工作区（⌘F，6 秒内可恢复原位）",
-                        horizontalPadding: trayButtonPadX
-                    ) {
-                        controller.fillAllCurrentScreenWindows()
-                    }
-                }
-
-                if controller.hasMultipleScreens {
-                    StageTrayControlButton(
-                        systemImage: "arrow.left.arrow.right",
-                        title: "两屏互换",
-                        help: "将左右两块屏幕上的已排窗口整屏对调",
-                        horizontalPadding: trayButtonPadX
-                    ) {
-                        controller.swapDualScreensNow()
-                    }
+                if !utilityActions.isEmpty {
+                    secondaryUtilityActionGroup(
+                        actions: utilityActions,
+                        undoShortcut: undoShortcut,
+                        horizontalPadding: max(6, trayButtonPadX - 1)
+                    )
                 }
 
                 if controller.isShowingSavePrompt {
                     inlineSaveTemplatePrompt
-                } else {
-                    StageTrayControlButton(
-                        systemImage: "plus",
-                        title: "保存版式",
-                        help: "将当前切分结构保存为本屏专属自定义版式",
-                        horizontalPadding: trayButtonPadX
-                    ) {
-                        withAnimation(StageMetrics.selectAnimation) {
-                            controller.beginSaveTemplatePrompt()
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                            isSaveFieldFocused = true
-                        }
-                    }
                 }
 
                 StageApplyPrimaryButton(
@@ -228,11 +214,104 @@ struct StageBottomPoolView: View {
         .frame(height: 30)
     }
 
+    private func visibleUtilityActions() -> [SecondaryUtilityAction] {
+        var actions: [SecondaryUtilityAction] = []
+        if controller.minimizedPoolCount > 0 {
+            actions.append(.restoreAll)
+        }
+        if controller.canFillAllCurrentScreenWindows {
+            actions.append(.fillAll)
+        }
+        if controller.hasMultipleScreens {
+            actions.append(.swapDual)
+        }
+        if !controller.isShowingSavePrompt {
+            actions.append(.saveTemplate)
+        }
+        return actions
+    }
+
+    private func secondaryUtilityActionGroup(
+        actions: [SecondaryUtilityAction],
+        undoShortcut: String,
+        horizontalPadding: CGFloat
+    ) -> some View {
+        let wellShape = RoundedRectangle(cornerRadius: StageMetrics.controlRadius + 2, style: .continuous)
+
+        return HStack(spacing: 2) {
+            ForEach(Array(actions.enumerated()), id: \.element) { index, action in
+                if index > 0 {
+                    Rectangle()
+                        .fill(StageColors.hairline)
+                        .frame(width: 0.5, height: 12)
+                }
+
+                switch action {
+                case .restoreAll:
+                    StageRestoreAllButton(
+                        count: controller.minimizedPoolCount,
+                        allMinimized: !controller.poolWindows.isEmpty
+                            && controller.minimizedPoolCount == controller.poolWindows.count,
+                        undoShortcut: undoShortcut,
+                        horizontalPadding: horizontalPadding
+                    ) {
+                        withAnimation(StageMetrics.selectAnimation) {
+                            controller.restoreAllMinimizedWindows()
+                        }
+                    }
+
+                case .fillAll:
+                    StageTrayControlButton(
+                        systemImage: "arrow.up.left.and.arrow.down.right",
+                        title: "全部撑满",
+                        help: "将本屏全部可见窗口一键撑满可用工作区（⌘F，6 秒内可恢复原位）",
+                        horizontalPadding: horizontalPadding
+                    ) {
+                        controller.fillAllCurrentScreenWindows()
+                    }
+
+                case .swapDual:
+                    StageTrayControlButton(
+                        systemImage: "arrow.left.arrow.right",
+                        title: "两屏互换",
+                        help: "将左右两块屏幕上的已排窗口整屏对调",
+                        horizontalPadding: horizontalPadding
+                    ) {
+                        controller.swapDualScreensNow()
+                    }
+
+                case .saveTemplate:
+                    StageTrayControlButton(
+                        systemImage: "plus",
+                        title: "保存版式",
+                        help: "将当前切分结构保存为本屏专属自定义版式",
+                        horizontalPadding: horizontalPadding
+                    ) {
+                        withAnimation(StageMetrics.selectAnimation) {
+                            controller.beginSaveTemplatePrompt()
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                            isSaveFieldFocused = true
+                        }
+                    }
+                }
+            }
+        }
+        .padding(2)
+        .background(wellShape.fill(StageColors.subtleTrack))
+        .overlay(
+            wellShape
+                .strokeBorder(StageColors.recessedTrackBorder, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
+    }
+
     private func appFilterRail(appFilters: [PoolAppFilter], isFiltering: Bool) -> some View {
         let activePID = isFiltering ? controller.filterAppPID : nil
+        let wellShape = RoundedRectangle(cornerRadius: StageMetrics.controlRadius + 2, style: .continuous)
 
         return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 if isFiltering {
                     StagePoolFilterAllButton {
                         withAnimation(StageMetrics.hoverAnimation) {
@@ -275,10 +354,15 @@ struct StageBottomPoolView: View {
                     showShadow: false
                 )
             }
-            .padding(.horizontal, 1)
-            .padding(.vertical, 1)
+            .padding(2)
+            .background(wellShape.fill(StageColors.subtleTrack))
+            .overlay(
+                wellShape
+                    .strokeBorder(StageColors.recessedTrackBorder, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
         }
-        .frame(height: 30)
+        .frame(height: 28)
     }
 
     private func keycapHint(_ key: String, label: String) -> some View {
@@ -398,6 +482,21 @@ private struct StagePoolCardStripView: View {
                 }
             }
             .frame(height: StageMetrics.poolCardHeight + 4)
+            .mask {
+                if windows.count >= 6 {
+                    HStack(spacing: 0) {
+                        Rectangle().fill(.black)
+                        LinearGradient(
+                            colors: [.black, .black.opacity(0.18)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 28)
+                    }
+                } else {
+                    Rectangle().fill(.black)
+                }
+            }
         }
     }
 
@@ -433,9 +532,8 @@ private struct StagePoolFilterAllButton: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(isHovered ? StageColors.textPrimary : StageColors.textSecondary)
                 .padding(.horizontal, 8)
-                .frame(height: 28)
-                .background(shape.fill(isHovered ? StageColors.pillHoverBg : StageColors.subtleTrack.opacity(0.65)))
-                .overlay(shape.strokeBorder(StageColors.hairline.opacity(isHovered ? 0.9 : 0.65), lineWidth: 0.7))
+                .frame(height: 24)
+                .background(shape.fill(isHovered ? StageColors.pillHoverBg : Color.clear))
                 .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -464,7 +562,7 @@ private struct StagePoolAppFilterChip: View {
                 StageAppIcon(
                     pid: pid,
                     bundleID: bundleID,
-                    size: 22,
+                    size: 18,
                     iconEpoch: iconEpoch
                 )
                 .opacity(iconOpacity)
@@ -473,13 +571,13 @@ private struct StagePoolAppFilterChip: View {
                     Text("\(count)")
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(isSelected ? Color.accentColor : StageColors.textSecondary)
+                        .foregroundStyle(isSelected ? StageColors.textPrimary : StageColors.textSecondary)
                         .opacity(isDimmed && !isHovered ? 0.62 : 1.0)
                 }
             }
             .padding(.leading, count > 1 ? 5 : 4)
-            .padding(.trailing, count > 1 ? 7 : 4)
-            .frame(height: 28)
+            .padding(.trailing, count > 1 ? 6 : 4)
+            .frame(height: 24)
             .background(shape.fill(backgroundColor))
             .overlay(shape.strokeBorder(borderColor, lineWidth: 0.75))
             .contentShape(shape)
@@ -514,42 +612,43 @@ private struct StagePoolAppFilterChip: View {
 
 private struct StagePoolCardVisual: View, Equatable {
     let item: StageWindowItem
-    let assignedSlotIndex: Int?
     let snapshotImage: NSImage?
     let iconEpoch: Int
 
     static func == (lhs: StagePoolCardVisual, rhs: StagePoolCardVisual) -> Bool {
         lhs.item == rhs.item
-            && lhs.assignedSlotIndex == rhs.assignedSlotIndex
             && lhs.snapshotImage === rhs.snapshotImage
             && lhs.iconEpoch == rhs.iconEpoch
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: StageMetrics.poolCardRadius, style: .continuous)
-        let badgeShape = RoundedRectangle(cornerRadius: 5, style: .continuous)
 
         ZStack(alignment: .bottomLeading) {
-            if let snapshotImage {
-                Image(nsImage: snapshotImage)
-                    .resizable()
-                    .interpolation(.medium)
-                    .scaledToFill()
+            Group {
+                if let snapshotImage {
+                    Image(nsImage: snapshotImage)
+                        .resizable()
+                        .interpolation(.medium)
+                        .scaledToFill()
+                        .frame(width: StageMetrics.poolCardWidth, height: StageMetrics.poolCardHeight)
+                        .clipped()
+                } else {
+                    ZStack {
+                        StageColors.slotFilledBg
+                        StageAppIcon(
+                            pid: item.pid,
+                            bundleID: item.bundleID,
+                            size: 30,
+                            iconEpoch: iconEpoch
+                        )
+                        .opacity(0.72)
+                    }
                     .frame(width: StageMetrics.poolCardWidth, height: StageMetrics.poolCardHeight)
-                    .clipped()
-            } else {
-                ZStack {
-                    StageColors.slotFilledBg
-                    StageAppIcon(
-                        pid: item.pid,
-                        bundleID: item.bundleID,
-                        size: 30,
-                        iconEpoch: iconEpoch
-                    )
-                    .opacity(0.72)
                 }
-                .frame(width: StageMetrics.poolCardWidth, height: StageMetrics.poolCardHeight)
             }
+            .opacity(item.isMinimized ? 0.62 : 1.0)
+            .saturation(item.isMinimized ? 0.65 : 1.0)
 
             // 底部护底渐变
             LinearGradient(
@@ -562,31 +661,6 @@ private struct StagePoolCardVisual: View, Equatable {
                 endPoint: .bottom
             )
             .frame(height: 42)
-
-            // 左上角状态微标（共心小圆角 r = 5）
-            VStack {
-                HStack {
-                    if let slotIndex = assignedSlotIndex {
-                        Text("槽 \(slotIndex + 1)")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(badgeShape.fill(Color.accentColor.opacity(0.94)))
-                    } else if item.isMinimized {
-                        Text("已最小化")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 2)
-                            .background(badgeShape.fill(Color.black.opacity(0.58)))
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(6)
-                Spacer(minLength: 0)
-            }
 
             // 底部图标 + 标题
             HStack(spacing: 5) {
@@ -638,14 +712,37 @@ private struct StagePoolCardView: View, Equatable {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: StageMetrics.poolCardRadius, style: .continuous)
+        let badgeShape = RoundedRectangle(cornerRadius: 5, style: .continuous)
 
         StagePoolCardVisual(
             item: item,
-            assignedSlotIndex: assignedSlotIndex,
             snapshotImage: snapshotImage,
             iconEpoch: iconEpoch
         )
         .equatable()
+        // 槽号/最小化微标放在 `.drawingGroup` 之外：切换模板或换槽时零离屏 Metal 纹理重烘
+        .overlay(alignment: .topLeading) {
+            if let slotIndex = assignedSlotIndex {
+                Text("槽 \(slotIndex + 1)")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(badgeShape.fill(Color.accentColor.opacity(0.94)))
+                    .padding(6)
+                    .allowsHitTesting(false)
+            } else if item.isMinimized {
+                Text("已最小化")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(badgeShape.fill(Color.black.opacity(0.58)))
+                    .padding(6)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(
             shape
                 .fill(Color.white.opacity(isHovered ? 0.08 : 0))
@@ -655,7 +752,7 @@ private struct StagePoolCardView: View, Equatable {
             shape
                 .strokeBorder(
                     borderColor,
-                    lineWidth: assignedSlotIndex != nil ? 1.5 : 0.75
+                    lineWidth: assignedSlotIndex != nil ? 1.5 : 0.65
                 )
                 .allowsHitTesting(false)
         )
@@ -674,23 +771,24 @@ private struct StagePoolCardView: View, Equatable {
 
     private var tooltipText: String {
         let base = item.title.isEmpty ? item.appName : "\(item.appName) — \(item.title)"
-        return item.isMinimized ? "\(base)（已最小化）" : base
+        return item.isMinimized ? "\(base)（已最小化）· 双击打开" : "\(base) · 双击打开"
     }
 
     private var borderColor: Color {
         if assignedSlotIndex != nil {
-            return Color.accentColor.opacity(0.88)
+            return Color.accentColor.opacity(0.90)
         }
         return isHovered ? StageColors.poolCardHoverBorder : StageColors.poolCardBorder
     }
 }
 
-// MARK: - 顶行统一控制条按钮组件（height: 28, r = controlRadius）
+// MARK: - 顶行统一控制条按钮组件（独立开关/主按钮 height: 28，收拢胶囊内按钮 height: 24）
 
 private struct StageRestoreAllButton: View {
     let count: Int
     let allMinimized: Bool
     let undoShortcut: String
+    var horizontalPadding: CGFloat = 9
     let action: () -> Void
 
     @State private var isHovered = false
@@ -707,10 +805,9 @@ private struct StageRestoreAllButton: View {
                     .monospacedDigit()
             }
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, 10)
-            .frame(height: 28)
+            .padding(.horizontal, horizontalPadding)
+            .frame(height: 24)
             .background(shape.fill(backgroundColor))
-            .overlay(shape.strokeBorder(borderColor, lineWidth: 0.75))
             .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -731,12 +828,7 @@ private struct StageRestoreAllButton: View {
         if allMinimized {
             return Color.accentColor.opacity(isHovered ? 0.18 : 0.12)
         }
-        return isHovered ? StageColors.pillHoverBg : StageColors.subtleTrack.opacity(0.55)
-    }
-
-    private var borderColor: Color {
-        if allMinimized { return Color.accentColor.opacity(0.38) }
-        return StageColors.hairline.opacity(isHovered ? 0.9 : 0.65)
+        return isHovered ? StageColors.pillHoverBg : Color.clear
     }
 }
 
@@ -753,32 +845,37 @@ private struct StageFocusClearToggleButton: View {
                 isOn.toggle()
             }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: isOn ? "eye.slash.fill" : "eye.slash")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isOn ? Color.accentColor : StageColors.textSecondary)
-
+            HStack(spacing: 7) {
                 Text("收起其他窗口")
                     .font(.system(size: 11.5, weight: isOn ? .semibold : .medium))
                     .foregroundStyle(isOn ? StageColors.textPrimary : StageColors.textSecondary)
 
-                Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(isOn ? Color.accentColor : StageColors.textSecondary.opacity(0.5))
+                ZStack(alignment: isOn ? .trailing : .leading) {
+                    Capsule()
+                        .fill(isOn ? Color.accentColor : StageColors.switchTrackOff)
+                        .frame(width: 24, height: 14)
+
+                    Circle()
+                        .fill(.white)
+                        .frame(width: 10, height: 10)
+                        .shadow(color: .black.opacity(0.24), radius: 1.2, y: 0.5)
+                        .padding(2)
+                }
+                .animation(StageMetrics.selectAnimation, value: isOn)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 9)
             .frame(height: 28)
             .background(
                 shape.fill(
                     isOn
-                        ? Color.accentColor.opacity(isHovered ? 0.18 : 0.13)
-                        : (isHovered ? StageColors.pillHoverBg : StageColors.subtleTrack.opacity(0.55))
+                        ? Color.accentColor.opacity(isHovered ? 0.16 : 0.11)
+                        : (isHovered ? StageColors.pillHoverBg : StageColors.subtleTrack.opacity(0.60))
                 )
             )
             .overlay(
                 shape.strokeBorder(
-                    isOn ? Color.accentColor.opacity(0.4) : StageColors.hairline.opacity(isHovered ? 0.9 : 0.6),
-                    lineWidth: 0.75
+                    isOn ? Color.accentColor.opacity(0.35) : StageColors.hairline.opacity(isHovered ? 0.9 : 0.65),
+                    lineWidth: 0.5
                 )
             )
             .contentShape(shape)
@@ -797,7 +894,7 @@ private struct StageTrayControlButton: View {
     let systemImage: String
     let title: String
     let help: String
-    var horizontalPadding: CGFloat = 10
+    var horizontalPadding: CGFloat = 9
     let action: () -> Void
 
     @State private var isHovered = false
@@ -814,9 +911,8 @@ private struct StageTrayControlButton: View {
             }
             .foregroundStyle(isHovered ? StageColors.textPrimary : StageColors.textSecondary)
             .padding(.horizontal, horizontalPadding)
-            .frame(height: 28)
-            .background(shape.fill(isHovered ? StageColors.pillHoverBg : StageColors.subtleTrack.opacity(0.55)))
-            .overlay(shape.strokeBorder(StageColors.hairline.opacity(isHovered ? 0.9 : 0.6), lineWidth: 0.75))
+            .frame(height: 24)
+            .background(shape.fill(isHovered ? StageColors.pillHoverBg : Color.clear))
             .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -862,11 +958,11 @@ private struct StageApplyPrimaryButton: View {
                     .overlay(
                         shape.strokeBorder(
                             LinearGradient(
-                                colors: [.white.opacity(0.32), .clear],
+                                colors: [.white.opacity(0.24), .clear],
                                 startPoint: .top,
                                 endPoint: .bottom
                             ),
-                            lineWidth: 0.75
+                            lineWidth: 0.5
                         )
                     )
             }
@@ -886,5 +982,115 @@ private struct StageApplyPrimaryButton: View {
             }
         }
         .help("将画布上的窗口按当前版式与间距应用到桌面（⌘↩）")
+    }
+}
+
+// MARK: - 首次底部窗口池「双击打开」引导气泡
+
+/// 一体式带向下指向箭头的气泡轮廓（单条闭合路径，描边与填充在箭头根部零接缝）。
+private struct StagePoolBubbleShape: Shape {
+    var cornerRadius: CGFloat = 15
+    var arrowOffsetX: CGFloat = 52
+    var arrowWidth: CGFloat = 12
+    var arrowHeight: CGFloat = 6
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let bodyH = max(0, h - arrowHeight)
+        let r = min(cornerRadius, bodyH * 0.5, w * 0.5)
+        let arrowHalf = arrowWidth * 0.5
+        let minArrowX = r + arrowHalf + 4
+        let maxArrowX = max(minArrowX, w - r - arrowHalf - 4)
+        let ax = min(max(arrowOffsetX, minArrowX), maxArrowX)
+
+        var p = Path()
+        p.move(to: CGPoint(x: r, y: 0))
+        p.addArc(
+            tangent1End: CGPoint(x: w, y: 0),
+            tangent2End: CGPoint(x: w, y: r),
+            radius: r
+        )
+        p.addArc(
+            tangent1End: CGPoint(x: w, y: bodyH),
+            tangent2End: CGPoint(x: w - r, y: bodyH),
+            radius: r
+        )
+        p.addLine(to: CGPoint(x: ax + arrowHalf, y: bodyH))
+        p.addQuadCurve(
+            to: CGPoint(x: ax + 1.2, y: h - 0.8),
+            control: CGPoint(x: ax + 3.2, y: bodyH + 0.4)
+        )
+        p.addQuadCurve(
+            to: CGPoint(x: ax - 1.2, y: h - 0.8),
+            control: CGPoint(x: ax, y: h + 0.4)
+        )
+        p.addQuadCurve(
+            to: CGPoint(x: ax - arrowHalf, y: bodyH),
+            control: CGPoint(x: ax - 3.2, y: bodyH + 0.4)
+        )
+        p.addArc(
+            tangent1End: CGPoint(x: 0, y: bodyH),
+            tangent2End: CGPoint(x: 0, y: bodyH - r),
+            radius: r
+        )
+        p.addArc(
+            tangent1End: CGPoint(x: 0, y: 0),
+            tangent2End: CGPoint(x: r, y: 0),
+            radius: r
+        )
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct StagePoolDoubleClickOnboardingBubble: View {
+    let onDismiss: () -> Void
+
+    private static let arrowHeight: CGFloat = 6
+
+    var body: some View {
+        let bubbleShape = StagePoolBubbleShape(
+            cornerRadius: 15,
+            arrowOffsetX: 52,
+            arrowWidth: 12,
+            arrowHeight: Self.arrowHeight
+        )
+
+        HStack(spacing: 8) {
+            Image(systemName: "cursorarrow.click.2")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+
+            Text("双击下方窗口，可直接打开并关闭工作台")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(StageColors.textPrimary)
+                .lineLimit(1)
+
+            Button(action: onDismiss) {
+                Text("知道了")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .frame(height: 20)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.accentColor.opacity(0.12))
+                    )
+                    .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 5)
+        .frame(height: 30)
+        .padding(.bottom, Self.arrowHeight)
+        .background(bubbleShape.fill(.regularMaterial))
+        .overlay(
+            bubbleShape
+                .stroke(StageColors.hairline, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
+        .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 3)
     }
 }

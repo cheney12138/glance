@@ -2420,6 +2420,7 @@ final class PanelController: ObservableObject {
         //   ② `glassEpoch &+= 1` 延后到退役窗 `close()` 之后执行，避免退役窗里的 `NSHostingView`
         //      在收场 `BeforeWaiting` 同步拆建 `.glassEffect(.clear)` 视图树 ✓
         let dismissStart = CFAbsoluteTimeGetCurrent()
+        Haptics.cancelPending()
         firstFrameRevealGate.cancel()
         awaitingFirstReveal = false
         isFadingInPreview = false

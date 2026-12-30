@@ -7,6 +7,7 @@
 | 文档 | 用途 |
 |---|---|
 | [../CHANGELOG.md](../CHANGELOG.md) | 版本演进与未发版开发分支改动 |
+| [design-tokens.md](design-tokens.md) · [JSON](design-tokens.json) · [CSS](design-tokens.css) · [1:1 仿真演示台](design-tokens-specimen.html) | 1:1 源码级视觉与动效设计 Token 规范（文档表 + JSON + CSS 变量 + 实景交互标本演示台，覆盖切换器、程序坞、废纸篓/气泡菜单、工作台与快捷设置） |
 | [architecture.md](architecture.md) | 模块职责划分、依赖方向与 `GlanceCore` 边界约定（由 `Tools/check-architecture.swift` 强校验） |
 | [开发手册-面板与窗口生命期.md](开发手册-面板与窗口生命期.md) | 面板生命期、异步代数门禁、`CATransaction.flush()` 与防残帧 Code Review 5 条红线 |
 | [预览托盘-铁律.md](预览托盘-铁律.md) | 预览托盘（卡片行 / 芯片 / `.clear` 玻璃 / 落位）11 条铁律 |

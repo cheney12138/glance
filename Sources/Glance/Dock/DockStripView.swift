@@ -121,6 +121,7 @@ struct DockStripView: View {
                     badgeLabel: bundleID.flatMap { controller.badgesByBundleID[$0] },
                     isDropTarget: isDropTarget
                 )
+                .equatable()
                 // 占位随 `progress` 伸缩：玻璃壳同时长缩，两边的总宽始终对得上 ✓
                 .frame(
                     width: isVertical ? m.icon : m.pitch * slot.progress,
@@ -169,6 +170,7 @@ struct DockStripView: View {
                     showLeadingSeparator: showLeadingSeparator,
                     isDropTarget: controller.appDropLaunchID == app.id
                 )
+                .equatable()
                 .contentShape(Rectangle())
                 .onTapGesture {
                     controller.launchApp(app)
@@ -229,6 +231,7 @@ struct DockStripView: View {
             metrics: m,
             targetOffsetAlongAxis: targetOffset
         )
+        .equatable()
         .allowsHitTesting(false)
     }
 
@@ -254,6 +257,7 @@ struct DockStripView: View {
             metrics: m,
             targetOffsetAlongAxis: targetOffset
         )
+        .equatable()
         .allowsHitTesting(false)
     }
 
@@ -332,6 +336,7 @@ struct DockStripView: View {
                 windowlessCount: windowlessCount,
                 isSpringLoadActive: controller.isDragHoveringTailToggle
             )
+            .equatable()
         }
         .buttonStyle(.plain)
         .focusEffectDisabled(true)
@@ -421,8 +426,11 @@ struct DockStripView: View {
 
 // MARK: - 图标单元格
 
-private struct DockRunningIconCell: View {
-    let group: AppGroup
+private struct DockRunningIconCell: View, Equatable {
+    let pid: pid_t
+    let bundleID: String?
+    let activeWindowCount: Int
+    let minimizedWindowCount: Int
     let position: DockPosition
     let metrics: DockMetrics
     let selected: Bool
@@ -431,11 +439,52 @@ private struct DockRunningIconCell: View {
     let iconRevision: Int
     let attention: DockAppAttention?
     let badgeLabel: String?
-    var isDropTarget: Bool = false
+    let isDropTarget: Bool
 
     /// 与启动环 `PanelView` 对齐的计数点脉冲（选中瞬间弹到 1.35 再回弹）与发牌动效（窗数变更逐个弹出）
     @State private var pop = false
     @State private var dealing = false
+
+    init(
+        group: AppGroup,
+        position: DockPosition,
+        metrics: DockMetrics,
+        selected: Bool,
+        iconRevision: Int,
+        attention: DockAppAttention?,
+        badgeLabel: String?,
+        isDropTarget: Bool = false
+    ) {
+        self.pid = group.pid
+        self.bundleID = group.bundleID
+        var active = 0
+        for window in group.windows where !window.isMinimized {
+            active += 1
+        }
+        self.activeWindowCount = active
+        self.minimizedWindowCount = group.windows.count - active
+        self.position = position
+        self.metrics = metrics
+        self.selected = selected
+        self.iconRevision = iconRevision
+        self.attention = attention
+        self.badgeLabel = badgeLabel
+        self.isDropTarget = isDropTarget
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.pid == rhs.pid
+            && lhs.bundleID == rhs.bundleID
+            && lhs.activeWindowCount == rhs.activeWindowCount
+            && lhs.minimizedWindowCount == rhs.minimizedWindowCount
+            && lhs.position == rhs.position
+            && lhs.metrics == rhs.metrics
+            && lhs.selected == rhs.selected
+            && lhs.iconRevision == rhs.iconRevision
+            && lhs.attention == rhs.attention
+            && lhs.badgeLabel == rhs.badgeLabel
+            && lhs.isDropTarget == rhs.isDropTarget
+    }
 
     private func popOnce() {
         pop = true
@@ -443,12 +492,12 @@ private struct DockRunningIconCell: View {
     }
 
     var body: some View {
-        let art = IconProvider.art(for: group.pid, bundleID: group.bundleID)
+        let art = IconProvider.art(for: pid, bundleID: bundleID)
         let isLaunching = (attention?.kind == .launching)
         let hasAttentionHold = (attention?.kind == .attention)
         let isAnimatingAttention = isLaunching || (attention?.kind == .attention && attention?.phase == .pulsing)
         let tintNS: NSColor? = (isAnimatingAttention || hasAttentionHold || isDropTarget)
-            ? IconTint.color(for: art.image, key: IconTint.key(bundleID: group.bundleID, pid: group.pid))
+            ? IconTint.color(for: art.image, key: IconTint.key(bundleID: bundleID, pid: pid))
             : nil
         let attentionColor = Color(nsColor: tintNS ?? NSColor(srgbRed: 0.50, green: 0.80, blue: 1.0, alpha: 1))
         let dropGlowColor = tintNS.map(Color.init(nsColor:)) ?? Color.white
@@ -603,9 +652,10 @@ private struct DockRunningIconCell: View {
 
     @ViewBuilder
     private func windowDots(accentColor: Color?) -> some View {
-        let activeCount = group.windows.filter { !$0.isMinimized }.count
-        let minimizedCount = group.windows.count - activeCount
-        if activeCount + minimizedCount > 0 || accentColor != nil {
+        let activeCount = activeWindowCount
+        let minimizedCount = minimizedWindowCount
+        let totalWindowCount = activeCount + minimizedCount
+        if totalWindowCount > 0 || accentColor != nil {
             let items = DockWindowDotsLayout.marks(
                 activeCount: max(activeCount, (activeCount + minimizedCount == 0 && accentColor != nil) ? 1 : 0),
                 minimizedCount: minimizedCount,
@@ -693,7 +743,7 @@ private struct DockRunningIconCell: View {
                     if selected { popOnce() }
                 }
             }
-            .onChange(of: group.windows.count) { _, _ in
+            .onChange(of: totalWindowCount) { _, _ in
                 dealing = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { dealing = false }
             }
@@ -704,13 +754,26 @@ private struct DockRunningIconCell: View {
 /// 未启动 / 第二段图标格：与 Cmd+Tab 未启动环（`PanelView.launchRingCell`）保持 100% 同款视觉语义 ——
 /// 后台无窗运行应用保持 100% 满彩并在外缘绘制空心运行微环；未启动应用呈休眠态（降饱和 0.38、压暗 -0.07），
 /// 悬停唤醒回满彩并上浮放大。紧跟无窗应用之后的首个未启动应用前绘制零布局尺寸发丝分隔线。
-private struct DockLaunchIconCell: View {
+private struct DockLaunchIconCell: View, Equatable {
     let app: DockAppsProvider.LaunchableApp
     let position: DockPosition
     let metrics: DockMetrics
     let hovered: Bool
     let showLeadingSeparator: Bool
     var isDropTarget: Bool = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.app.id == rhs.app.id
+            && lhs.app.runningPID == rhs.app.runningPID
+            && lhs.app.bundleID == rhs.app.bundleID
+            && lhs.app.fill == rhs.app.fill
+            && lhs.app.icon === rhs.app.icon
+            && lhs.position == rhs.position
+            && lhs.metrics == rhs.metrics
+            && lhs.hovered == rhs.hovered
+            && lhs.showLeadingSeparator == rhs.showLeadingSeparator
+            && lhs.isDropTarget == rhs.isDropTarget
+    }
 
     var body: some View {
         let isVertical = position.isVertical
@@ -1075,13 +1138,30 @@ private struct DockTrashTooltipPill: View {
 
 // MARK: - 环尾液态玻璃收纳文件夹图标（2×2 真实缩略图标网格 / 精致返回态）
 
-private struct DockLauncherFolderTile: View {
+private struct DockLauncherFolderTile: View, Equatable {
     let size: CGFloat
     let showingLaunchSegment: Bool
     let hovered: Bool
     let previewApps: [DockAppsProvider.LaunchableApp]
     let windowlessCount: Int
     var isSpringLoadActive: Bool = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.size == rhs.size,
+              lhs.showingLaunchSegment == rhs.showingLaunchSegment,
+              lhs.hovered == rhs.hovered,
+              lhs.windowlessCount == rhs.windowlessCount,
+              lhs.isSpringLoadActive == rhs.isSpringLoadActive,
+              lhs.previewApps.count == rhs.previewApps.count else {
+            return false
+        }
+        for (a, b) in zip(lhs.previewApps, rhs.previewApps) {
+            if a.id != b.id || a.runningPID != b.runningPID || a.fill != b.fill || a.icon !== b.icon {
+                return false
+            }
+        }
+        return true
+    }
 
     private var cornerRadius: CGFloat { size * 0.225 }
 
@@ -1248,10 +1328,10 @@ private struct DockSegmentFlipEffect: ViewModifier {
     }
 }
 
-// MARK: - Dock 滑动托底（支持横/纵双轴，首次选中贴屏边入场，不从首格飞来）
+// MARK: - Dock 滑动托底（纯 GPU Render-Server CALayer + CASpringAnimation，支持横/纵双轴，首次选中贴屏边入场）
 
-private struct DockPuck: View {
-    enum Style {
+private struct DockPuck: View, Equatable {
+    enum Style: Equatable {
         case running
         case launch
 
@@ -1269,118 +1349,569 @@ private struct DockPuck: View {
     /// 目标格沿条带主轴的偏移；`nil` 表示当前未选中任何格。
     let targetOffsetAlongAxis: CGFloat?
 
-    /// 主轴当前渲染偏移（首次出现时禁用动画瞬时落位，仅在相邻切换时平滑滑动）
-    @State private var renderedAxisOffset: CGFloat = 0
-    /// 贴屏边入场进度：`0` = 潜于屏边透明，`1` = 完整浮出归位（参数驱动，抗 system reduceMotion）
-    @State private var enterProgress: CGFloat = 0
-
-    private var isVertical: Bool { position.isVertical }
-    private var visible: Bool { targetOffsetAlongAxis != nil }
-
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: metrics.rPuck, style: .continuous)
-        let w = isVertical ? metrics.puckHeight : metrics.icon
-        let h = isVertical ? metrics.icon : metrics.puckHeight
-        let p = min(max(enterProgress, 0), 1)
-        let entryTravel = max(metrics.icon < 32 ? 7 : 12, metrics.iconLift * 2.2) * (1 - p)
+        // 外扩画布覆盖交叉轴溢出 + 贴边入场行程 + 双层外投影，避免任何系统版本下的宿主边界裁切
+        let bleed = max(metrics.puckHeight - metrics.icon, 0) * 0.5 + 28
+        DockPuckRepresentable(
+            style: style,
+            position: position,
+            metrics: metrics,
+            targetOffsetAlongAxis: targetOffsetAlongAxis,
+            bleed: bleed
+        )
+        .padding(-bleed)
+        .allowsHitTesting(false)
+    }
+}
 
-        // 按 Dock 停靠边定向入场：bottom 从下往上、left 从左往右、right 从右往左
-        let entryDX: CGFloat = {
-            switch position {
-            case .bottom: return 0
-            case .left: return -entryTravel
-            case .right: return entryTravel
-            }
-        }()
-        let entryDY: CGFloat = position == .bottom ? entryTravel : 0
+private struct DockPuckRepresentable: NSViewRepresentable {
+    let style: DockPuck.Style
+    let position: DockPosition
+    let metrics: DockMetrics
+    let targetOffsetAlongAxis: CGFloat?
+    let bleed: CGFloat
 
-        let baseDX = isVertical ? (metrics.icon - metrics.puckHeight) / 2 : renderedAxisOffset
-        let baseDY = isVertical ? renderedAxisOffset : (metrics.icon - metrics.puckHeight) / 2
-
-        puckSurface(shape: shape)
-            .frame(width: w, height: h)
-            .scaleEffect(0.92 + 0.08 * p)
-            .opacity(Double(p))
-            .offset(x: baseDX + entryDX, y: baseDY + entryDY)
-            .shadow(
-                color: PanelColors.puckContactShadow.opacity(Double(p)),
-                radius: 1.8 * p,
-                y: 1 * p
-            )
-            .elevation(.puck, active: p > 0.5)
-            .onAppear {
-                if let initial = targetOffsetAlongAxis {
-                    var snap = Transaction()
-                    snap.disablesAnimations = true
-                    withTransaction(snap) {
-                        renderedAxisOffset = initial
-                        enterProgress = 0
-                    }
-                    DispatchQueue.main.async {
-                        guard targetOffsetAlongAxis != nil else { return }
-                        withAnimation(MotionPolicy.animation(PanelMotion.select)) {
-                            enterProgress = 1
-                        }
-                    }
-                } else {
-                    enterProgress = 0
-                }
-            }
-            .onChange(of: targetOffsetAlongAxis) { oldValue, newValue in
-                switch (oldValue, newValue) {
-                case (nil, let target?):
-                    // 首次选中：先跨帧无动画瞬时落位到目标格主轴坐标，再下一拍从贴屏边方向浮出入场，
-                    // 避免 SwiftUI 合并同一 runloop 内的 transaction 导致滑块从旧格横穿飞来 ✓
-                    var snap = Transaction()
-                    snap.disablesAnimations = true
-                    withTransaction(snap) {
-                        renderedAxisOffset = target
-                        enterProgress = 0
-                    }
-                    DispatchQueue.main.async {
-                        guard targetOffsetAlongAxis != nil else { return }
-                        withAnimation(MotionPolicy.animation(PanelMotion.select)) {
-                            enterProgress = 1
-                        }
-                    }
-                case (_?, let target?):
-                    // 已在条带上连续滑动切换：保持浮出态，顺着主轴丝滑跟手滑过去 ✓
-                    withAnimation(MotionPolicy.animation(PanelMotion.slide)) {
-                        renderedAxisOffset = target
-                        enterProgress = 1
-                    }
-                case (_?, nil):
-                    // 移出无选中：原地向贴屏边轻沉淡出（不归零回第 0 格）✓
-                    withAnimation(MotionPolicy.animation(.easeOut(duration: 0.14))) {
-                        enterProgress = 0
-                    }
-                case (nil, nil):
-                    break
-                }
-            }
+    func makeNSView(context: Context) -> DockPuckHostView {
+        let view = DockPuckHostView(frame: .zero)
+        view.update(
+            style: style,
+            position: position,
+            metrics: metrics,
+            targetOffsetAlongAxis: targetOffsetAlongAxis,
+            bleed: bleed,
+            isInitial: true
+        )
+        return view
     }
 
-    @ViewBuilder
-    private func puckSurface(shape: RoundedRectangle) -> some View {
-        let p = style.palette
-        let bodyLayer = shape
-            .fill(LinearGradient(colors: [p.top, p.bottom], startPoint: .top, endPoint: .bottom))
-            .overlay(
-                shape
-                    .strokeBorder(p.lip, lineWidth: 1)
-                    .mask(LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .center))
-            )
-            .overlay(alignment: .bottom) {
-                LinearGradient(colors: [.clear, p.bellyShadow], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 8)
-            }
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(p.border, lineWidth: 0.75))
+    func updateNSView(_ nsView: DockPuckHostView, context: Context) {
+        nsView.update(
+            style: style,
+            position: position,
+            metrics: metrics,
+            targetOffsetAlongAxis: targetOffsetAlongAxis,
+            bleed: bleed,
+            isInitial: false
+        )
+    }
+}
 
-        if #available(macOS 26.0, *) {
-            bodyLayer.glassEffect(visible ? .clear : .identity, in: shape)
+/// 纯 GPU Render-Server 驱动的 Dock 舌头滑块宿主：
+/// - 撤掉在 `RingGlassSurface` 内部二次嵌套的动态 `.glassEffect(.clear)` 与 SwiftUI 逐帧 `.offset` + 双层离屏 `.shadow`，
+///   改由单组 `CALayer` + 显式矢量 `shadowPath` + 硬件 `CASpringAnimation` 直接交给 WindowServer 60/120Hz 推进（0.00ms/frame 主线程开销）；
+/// - 色彩 100% 源自 `PanelColors.PuckPalette` / `puckContactShadow` / `PanelElevation.puck`，随 `effectiveAppearance` 实时同步浅/深色；
+/// - 首次悬停第 0 帧直接按停靠边定向弹簧浮出（不再需要 `DispatchQueue.main.async` 跨帧黑魔法，省掉 16.7ms 起手延迟），
+///   连扫切换从 GPU `presentation()` 实时接力，移出原地向屏边轻沉淡出（绝不归零飞回首格）。
+private final class DockPuckHostView: NSView {
+    private static let shadowBleed: CGFloat = 28
+
+    private let rootLayer = CALayer()
+    private let puckGroupLayer = CALayer()
+    private let shadowContainerLayer = CALayer()
+    private let shadowKnockoutMask = CAShapeLayer()
+    private let liftShadowLayer = CALayer()
+    private let contactShadowLayer = CALayer()
+    private let surfaceLayer = CAGradientLayer()
+    private let lipLayer = CALayer()
+    private let lipMaskLayer = CAGradientLayer()
+    private let bellyLayer = CAGradientLayer()
+
+    private var currentStyle: DockPuck.Style = .running
+    private var lastAppliedStyle: DockPuck.Style? = nil
+    private var lastDark: Bool? = nil
+    private var lastAppliedGain: CGFloat = -1
+    private var lastScale: CGFloat = 0
+
+    private var lastPuckSize: CGSize = .zero
+    private var lastCornerRadius: CGFloat = -1
+    private var lastPosition: DockPosition? = nil
+    private var lastBleed: CGFloat = 0
+    private var lastOffsetAlongAxis: CGFloat? = nil
+    private var isVisible: Bool = false
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        rootLayer.masksToBounds = false
+        rootLayer.isGeometryFlipped = true
+        layer = rootLayer
+        wantsLayer = true
+        clipsToBounds = false
+
+        puckGroupLayer.masksToBounds = false
+        puckGroupLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        puckGroupLayer.allowsGroupOpacity = false
+        puckGroupLayer.opacity = 0
+
+        shadowContainerLayer.masksToBounds = false
+        shadowContainerLayer.backgroundColor = nil
+        shadowKnockoutMask.fillRule = .evenOdd
+        shadowKnockoutMask.fillColor = NSColor.black.cgColor
+        shadowContainerLayer.mask = shadowKnockoutMask
+
+        liftShadowLayer.masksToBounds = false
+        liftShadowLayer.backgroundColor = nil
+
+        contactShadowLayer.masksToBounds = false
+        contactShadowLayer.backgroundColor = nil
+
+        surfaceLayer.cornerCurve = .continuous
+        surfaceLayer.masksToBounds = true
+        surfaceLayer.borderWidth = 0.75
+        surfaceLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        surfaceLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+
+        bellyLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        bellyLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+
+        lipLayer.cornerCurve = .continuous
+        lipLayer.borderWidth = 1.0
+        lipLayer.backgroundColor = nil
+
+        lipMaskLayer.colors = [NSColor.black.cgColor, NSColor.clear.cgColor]
+        lipMaskLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        lipMaskLayer.endPoint = CGPoint(x: 0.5, y: 0.5)
+        lipLayer.mask = lipMaskLayer
+
+        surfaceLayer.addSublayer(bellyLayer)
+        surfaceLayer.addSublayer(lipLayer)
+
+        shadowContainerLayer.addSublayer(liftShadowLayer)
+        shadowContainerLayer.addSublayer(contactShadowLayer)
+        puckGroupLayer.addSublayer(shadowContainerLayer)
+        puckGroupLayer.addSublayer(surfaceLayer)
+        rootLayer.addSublayer(puckGroupLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncScaleIfNeeded()
+        applyColors(force: true)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncScaleIfNeeded()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors(force: true)
+    }
+
+    private func syncScaleIfNeeded() {
+        let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        guard abs(scale - lastScale) > 0.01 else { return }
+        lastScale = scale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rootLayer.contentsScale = scale
+        puckGroupLayer.contentsScale = scale
+        shadowContainerLayer.contentsScale = scale
+        shadowKnockoutMask.contentsScale = scale
+        liftShadowLayer.contentsScale = scale
+        contactShadowLayer.contentsScale = scale
+        surfaceLayer.contentsScale = scale
+        lipLayer.contentsScale = scale
+        lipMaskLayer.contentsScale = scale
+        bellyLayer.contentsScale = scale
+        CATransaction.commit()
+    }
+
+    private func applyColors(force: Bool = false) {
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let gain = CGFloat(DebugFlags.puckBrightness)
+        guard force
+            || lastDark != isDark
+            || lastAppliedStyle != currentStyle
+            || abs(lastAppliedGain - gain) > 0.001 else {
+            return
+        }
+        lastDark = isDark
+        lastAppliedStyle = currentStyle
+        lastAppliedGain = gain
+
+        let palette = currentStyle.palette
+        var topCG = NSColor.white.cgColor
+        var bottomCG = NSColor.white.cgColor
+        var lipCG = NSColor.white.cgColor
+        var borderCG = NSColor.white.cgColor
+        var bellyCG = NSColor.clear.cgColor
+        var contactShadowColor = NSColor.black.cgColor
+        var contactShadowAlpha: Float = isDark ? 0.30 : 0.16
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            topCG = NSColor(palette.top).cgColor
+            bottomCG = NSColor(palette.bottom).cgColor
+            lipCG = NSColor(palette.lip).cgColor
+            borderCG = NSColor(palette.border).cgColor
+            bellyCG = NSColor(palette.bellyShadow).cgColor
+            if let resolved = NSColor(PanelColors.puckContactShadow).usingColorSpace(.sRGB) {
+                contactShadowAlpha = Float(resolved.alphaComponent)
+                contactShadowColor = resolved.withAlphaComponent(1).cgColor
+            }
+        }
+
+        let liftSpec = PanelElevation.puck.shadow
+        // SwiftUI `.shadow` 会按半透明滑块自身 alpha 自然衰减，而 `CALayer.shadowPath` 按实心 α=1 投射；
+        // 补回对应衰减系数并配合 `shadowKnockoutMask` 镂空内部，保持与原版完全一致的亮白通透与外缘轻影。
+        let bodyShadowFactor: Float = {
+            let base: Float = isDark ? 0.72 : 0.65
+            return currentStyle == .launch ? base * 0.80 : base
+        }()
+        let liftAlpha = Float(isDark ? liftSpec.dark : liftSpec.light) * bodyShadowFactor
+        let attenuatedContactAlpha = contactShadowAlpha * bodyShadowFactor
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        surfaceLayer.colors = [topCG, bottomCG]
+        surfaceLayer.borderColor = borderCG
+        lipLayer.borderColor = lipCG
+        bellyLayer.colors = [NSColor.clear.cgColor, bellyCG]
+
+        contactShadowLayer.shadowColor = contactShadowColor
+        contactShadowLayer.shadowOpacity = attenuatedContactAlpha
+        contactShadowLayer.shadowRadius = 1.8
+        contactShadowLayer.shadowOffset = CGSize(width: 0, height: 1.0)
+
+        liftShadowLayer.shadowColor = NSColor.black.cgColor
+        liftShadowLayer.shadowOpacity = liftAlpha
+        liftShadowLayer.shadowRadius = liftSpec.radius
+        liftShadowLayer.shadowOffset = CGSize(width: 0, height: liftSpec.y)
+        CATransaction.commit()
+    }
+
+    private func syncGeometry(size: CGSize, cornerRadius: CGFloat) {
+        let clampedR = min(max(cornerRadius, 0), min(size.width, size.height) * 0.5)
+        let sizeChanged = abs(size.width - lastPuckSize.width) > 0.25
+            || abs(size.height - lastPuckSize.height) > 0.25
+        let radiusChanged = abs(clampedR - lastCornerRadius) > 0.25
+        guard sizeChanged || radiusChanged else { return }
+
+        lastPuckSize = size
+        lastCornerRadius = clampedR
+        let bounds = CGRect(origin: .zero, size: size)
+        let shadowPath = CGPath(roundedRect: bounds, cornerWidth: clampedR, cornerHeight: clampedR, transform: nil)
+        let bleed = Self.shadowBleed
+        let shadowContainerFrame = CGRect(
+            x: -bleed,
+            y: -bleed,
+            width: size.width + bleed * 2,
+            height: size.height + bleed * 2
+        )
+        let shadowContainerBounds = CGRect(origin: .zero, size: shadowContainerFrame.size)
+        let innerRect = CGRect(origin: CGPoint(x: bleed, y: bleed), size: size)
+        let knockoutPath = CGMutablePath()
+        knockoutPath.addRect(shadowContainerBounds)
+        knockoutPath.addRoundedRect(in: innerRect, cornerWidth: clampedR, cornerHeight: clampedR)
+        let bellyH = min(8.0, size.height)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        puckGroupLayer.bounds = bounds
+        shadowContainerLayer.frame = shadowContainerFrame
+        shadowKnockoutMask.frame = shadowContainerBounds
+        shadowKnockoutMask.path = knockoutPath
+        liftShadowLayer.frame = innerRect
+        liftShadowLayer.shadowPath = shadowPath
+        contactShadowLayer.frame = innerRect
+        contactShadowLayer.shadowPath = shadowPath
+        surfaceLayer.frame = bounds
+        surfaceLayer.cornerRadius = clampedR
+        lipLayer.frame = bounds
+        lipLayer.cornerRadius = clampedR
+        lipMaskLayer.frame = bounds
+        bellyLayer.frame = CGRect(x: 0, y: size.height - bellyH, width: size.width, height: bellyH)
+        CATransaction.commit()
+    }
+
+    private static func targetCenter(
+        offsetAlongAxis: CGFloat,
+        position: DockPosition,
+        metrics: DockMetrics,
+        bleed: CGFloat
+    ) -> CGPoint {
+        if position.isVertical {
+            return CGPoint(
+                x: bleed + metrics.icon * 0.5,
+                y: bleed + offsetAlongAxis + metrics.icon * 0.5
+            )
+        }
+        return CGPoint(
+            x: bleed + offsetAlongAxis + metrics.icon * 0.5,
+            y: bleed + metrics.icon * 0.5
+        )
+    }
+
+    private static func entryDelta(position: DockPosition, metrics: DockMetrics) -> CGPoint {
+        let travel = max(metrics.icon < 32 ? 7 : 12, metrics.iconLift * 2.2)
+        switch position {
+        case .bottom: return CGPoint(x: 0, y: travel)
+        case .left: return CGPoint(x: -travel, y: 0)
+        case .right: return CGPoint(x: travel, y: 0)
+        }
+    }
+
+    private static func makeSpring(
+        keyPath: String,
+        spec: (response: Double, dampingFraction: Double),
+        from: Any,
+        to: Any
+    ) -> CASpringAnimation {
+        let omega = 2.0 * Double.pi / max(spec.response, 0.01)
+        let anim = CASpringAnimation(keyPath: keyPath)
+        anim.mass = 1.0
+        anim.stiffness = CGFloat(omega * omega)
+        anim.damping = CGFloat(2.0 * spec.dampingFraction * omega)
+        anim.initialVelocity = 0
+        anim.fromValue = from
+        anim.toValue = to
+        anim.duration = anim.settlingDuration
+        anim.isRemovedOnCompletion = true
+        return anim
+    }
+
+    private static func makeEaseOut(
+        keyPath: String,
+        from: Any,
+        to: Any,
+        duration: CFTimeInterval
+    ) -> CABasicAnimation {
+        let anim = CABasicAnimation(keyPath: keyPath)
+        anim.fromValue = from
+        anim.toValue = to
+        anim.duration = duration
+        anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        anim.isRemovedOnCompletion = true
+        return anim
+    }
+
+    func update(
+        style: DockPuck.Style,
+        position: DockPosition,
+        metrics: DockMetrics,
+        targetOffsetAlongAxis: CGFloat?,
+        bleed: CGFloat,
+        isInitial: Bool
+    ) {
+        syncScaleIfNeeded()
+        currentStyle = style
+        applyColors(force: lastDark == nil)
+
+        let puckSize = position.isVertical
+            ? CGSize(width: metrics.puckHeight, height: metrics.icon)
+            : CGSize(width: metrics.icon, height: metrics.puckHeight)
+        syncGeometry(size: puckSize, cornerRadius: metrics.rPuck)
+
+        let positionChanged = (lastPosition != nil && lastPosition != position)
+        let bleedChanged = abs(bleed - lastBleed) > 0.25
+        lastPosition = position
+        lastBleed = bleed
+
+        guard let target = targetOffsetAlongAxis else {
+            guard isVisible else {
+                if isInitial {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    puckGroupLayer.removeAllAnimations()
+                    puckGroupLayer.opacity = 0
+                    CATransaction.commit()
+                }
+                return
+            }
+            isVisible = false
+            let pres = puckGroupLayer.presentation()
+            let fromPos = pres?.position ?? puckGroupLayer.position
+            let fromOpacity = pres?.opacity ?? puckGroupLayer.opacity
+            let fromScale = pres.map { CGFloat($0.transform.m11) } ?? CGFloat(puckGroupLayer.transform.m11)
+
+            let reduced = MotionPolicy.reduced
+            let delta = Self.entryDelta(position: position, metrics: metrics)
+            let exitPos = reduced
+                ? fromPos
+                : CGPoint(x: puckGroupLayer.position.x + delta.x, y: puckGroupLayer.position.y + delta.y)
+            let exitScale: CGFloat = reduced ? 1.0 : 0.92
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            puckGroupLayer.removeAllAnimations()
+            puckGroupLayer.position = exitPos
+            puckGroupLayer.transform = CATransform3DMakeScale(exitScale, exitScale, 1)
+            puckGroupLayer.opacity = 0
+            CATransaction.commit()
+
+            puckGroupLayer.add(
+                Self.makeEaseOut(keyPath: "opacity", from: fromOpacity, to: Float(0), duration: 0.14),
+                forKey: "puckOpacity"
+            )
+            if !reduced {
+                puckGroupLayer.add(
+                    Self.makeEaseOut(
+                        keyPath: "position",
+                        from: NSValue(point: fromPos),
+                        to: NSValue(point: exitPos),
+                        duration: 0.14
+                    ),
+                    forKey: "puckPos"
+                )
+                puckGroupLayer.add(
+                    Self.makeEaseOut(keyPath: "transform.scale", from: fromScale, to: exitScale, duration: 0.14),
+                    forKey: "puckScale"
+                )
+            }
+            return
+        }
+
+        let targetPos = Self.targetCenter(
+            offsetAlongAxis: target,
+            position: position,
+            metrics: metrics,
+            bleed: bleed
+        )
+
+        // 首次选中或停靠边切换：直接落到目标格主轴坐标并从屏边方向弹簧浮出（零跨格横穿飞入）
+        if !isVisible || positionChanged {
+            let pres = puckGroupLayer.presentation()
+            let reenteringSameSlot = !isInitial
+                && !positionChanged
+                && !bleedChanged
+                && lastOffsetAlongAxis.map { abs(target - $0) < 1.0 } == true
+                && (pres?.opacity ?? 0) > 0.02
+
+            let reduced = MotionPolicy.reduced
+            let delta = Self.entryDelta(position: position, metrics: metrics)
+            let startPos: CGPoint
+            let startScale: CGFloat
+            let startOpacity: Float
+            if reenteringSameSlot, let pres {
+                startPos = pres.position
+                startScale = CGFloat(pres.transform.m11)
+                startOpacity = pres.opacity
+            } else {
+                startPos = reduced ? targetPos : CGPoint(x: targetPos.x + delta.x, y: targetPos.y + delta.y)
+                startScale = reduced ? 1.0 : 0.92
+                startOpacity = 0
+            }
+
+            isVisible = true
+            lastOffsetAlongAxis = target
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            puckGroupLayer.removeAllAnimations()
+            puckGroupLayer.position = targetPos
+            puckGroupLayer.transform = CATransform3DIdentity
+            puckGroupLayer.opacity = 1
+            CATransaction.commit()
+
+            if reduced {
+                puckGroupLayer.add(
+                    Self.makeEaseOut(keyPath: "opacity", from: startOpacity, to: Float(1), duration: 0.16),
+                    forKey: "puckOpacity"
+                )
+            } else {
+                let spec = PanelMotion.selectSpring
+                puckGroupLayer.add(
+                    Self.makeSpring(
+                        keyPath: "position",
+                        spec: spec,
+                        from: NSValue(point: startPos),
+                        to: NSValue(point: targetPos)
+                    ),
+                    forKey: "puckPos"
+                )
+                puckGroupLayer.add(
+                    Self.makeSpring(keyPath: "transform.scale", spec: spec, from: startScale, to: CGFloat(1.0)),
+                    forKey: "puckScale"
+                )
+                puckGroupLayer.add(
+                    Self.makeSpring(keyPath: "opacity", spec: spec, from: startOpacity, to: Float(1.0)),
+                    forKey: "puckOpacity"
+                )
+            }
+            return
+        }
+
+        let offsetChanged = lastOffsetAlongAxis.map { abs(target - $0) > 0.25 } ?? true
+        let posDelta = hypot(targetPos.x - puckGroupLayer.position.x, targetPos.y - puckGroupLayer.position.y)
+        guard offsetChanged || posDelta > 0.25 else { return }
+        lastOffsetAlongAxis = target
+
+        if bleedChanged && !offsetChanged {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            puckGroupLayer.position = targetPos
+            CATransaction.commit()
+            return
+        }
+
+        let pres = puckGroupLayer.presentation()
+        let fromPos = pres?.position ?? puckGroupLayer.position
+        let fromScale = pres.map { CGFloat($0.transform.m11) } ?? CGFloat(puckGroupLayer.transform.m11)
+        let fromOpacity = pres?.opacity ?? puckGroupLayer.opacity
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        puckGroupLayer.position = targetPos
+        puckGroupLayer.transform = CATransform3DIdentity
+        puckGroupLayer.opacity = 1
+        CATransaction.commit()
+
+        if MotionPolicy.reduced {
+            puckGroupLayer.add(
+                Self.makeEaseOut(
+                    keyPath: "position",
+                    from: NSValue(point: fromPos),
+                    to: NSValue(point: targetPos),
+                    duration: 0.16
+                ),
+                forKey: "puckPos"
+            )
+            if fromOpacity < 0.998 {
+                puckGroupLayer.add(
+                    Self.makeEaseOut(keyPath: "opacity", from: fromOpacity, to: Float(1), duration: 0.16),
+                    forKey: "puckOpacity"
+                )
+            }
         } else {
-            bodyLayer
+            puckGroupLayer.add(
+                Self.makeSpring(
+                    keyPath: "position",
+                    spec: PanelMotion.slideSpring,
+                    from: NSValue(point: fromPos),
+                    to: NSValue(point: targetPos)
+                ),
+                forKey: "puckPos"
+            )
+            if abs(fromScale - 1.0) > 0.002 {
+                puckGroupLayer.add(
+                    Self.makeSpring(
+                        keyPath: "transform.scale",
+                        spec: PanelMotion.selectSpring,
+                        from: fromScale,
+                        to: CGFloat(1.0)
+                    ),
+                    forKey: "puckScale"
+                )
+            }
+            if fromOpacity < 0.998 {
+                puckGroupLayer.add(
+                    Self.makeSpring(
+                        keyPath: "opacity",
+                        spec: PanelMotion.selectSpring,
+                        from: fromOpacity,
+                        to: Float(1.0)
+                    ),
+                    forKey: "puckOpacity"
+                )
+            }
         }
     }
 }

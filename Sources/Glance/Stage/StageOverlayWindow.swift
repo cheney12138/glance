@@ -427,7 +427,11 @@ final class StageOverlayWindow: NSPanel {
         hostingView.layer?.masksToBounds = false
         applyVisualState(alpha: initialAlpha)
         if !wasReclaimed {
+            // 强制把 `prepareSession` 刚写入的叶子 `@ObservedObject`（如 `.preEnter` 蓄势态）
+            // 在 `orderFrontRegardless()` 之前同步刷进 CALayer 树，避免冷启动首帧露出预热旧帧。
+            hostingView.needsLayout = true
             hostingView.layoutSubtreeIfNeeded()
+            CATransaction.flush()
         }
         orderFrontRegardless()
         if makeKey {

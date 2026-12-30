@@ -50,23 +50,92 @@ final class StageEntranceAnimator: ObservableObject {
     }
 }
 
-/// 聚焦窗格临时高清快照存储：仅在 `StageExposeGridView` 局部订阅，
-/// 聚焦窗格退场即刻清空释放内存，不污染切换器小图缓存，也不触发顶栏/底栏重绘。
+/// 聚焦窗格高清快照存储：仅在 `StageExposeGridView` 局部订阅，
+/// 退场后短时保留（默认 30 秒空闲自动释放，内存压力/休眠即刻清空），
+/// 避免连续呼出聚焦窗格时每局回退到低清旧缓存并在 0.34s 景深放大中途硬切换图导致画面跳动。
 @MainActor
 final class StageExposeHiResStore: ObservableObject {
-    @Published private(set) var images: [CGWindowID: NSImage] = [:]
+    struct Entry {
+        let image: NSImage
+        let windowSize: CGSize
+        let capturedAt: CFAbsoluteTime
+    }
 
-    func set(_ image: NSImage, for wid: CGWindowID) {
-        images[wid] = image
+    private static let maxEntries = 12
+
+    @Published private(set) var entries: [CGWindowID: Entry] = [:]
+    private var lruOrder: [CGWindowID] = []
+    private var idleClearWork: DispatchWorkItem?
+
+    func image(for wid: CGWindowID, matchingWindowSize size: CGSize) -> NSImage? {
+        guard let entry = entries[wid] else { return nil }
+        guard abs(entry.windowSize.width - size.width) <= 2.0,
+              abs(entry.windowSize.height - size.height) <= 2.0 else {
+            return nil
+        }
+        return entry.image
+    }
+
+    func needsRefresh(for wid: CGWindowID, windowSize size: CGSize, maxAge: CFAbsoluteTime = 2.5) -> Bool {
+        guard let entry = entries[wid] else { return true }
+        guard abs(entry.windowSize.width - size.width) <= 2.0,
+              abs(entry.windowSize.height - size.height) <= 2.0 else {
+            return true
+        }
+        return (CFAbsoluteTimeGetCurrent() - entry.capturedAt) >= maxAge
+    }
+
+    func set(_ image: NSImage, for wid: CGWindowID, windowSize: CGSize) {
+        cancelIdleClear()
+        entries[wid] = Entry(
+            image: image,
+            windowSize: windowSize,
+            capturedAt: CFAbsoluteTimeGetCurrent()
+        )
+        if let idx = lruOrder.firstIndex(of: wid) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(wid)
+        while lruOrder.count > Self.maxEntries {
+            let evicted = lruOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
     }
 
     func remove(_ wid: CGWindowID) {
-        images.removeValue(forKey: wid)
+        entries.removeValue(forKey: wid)
+        if let idx = lruOrder.firstIndex(of: wid) {
+            lruOrder.remove(at: idx)
+        }
+    }
+
+    func scheduleIdleClear(after delay: TimeInterval = 30.0) {
+        idleClearWork?.cancel()
+        guard !entries.isEmpty else {
+            idleClearWork = nil
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.idleClearWork = nil
+                self?.clear()
+            }
+        }
+        idleClearWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func cancelIdleClear() {
+        idleClearWork?.cancel()
+        idleClearWork = nil
     }
 
     func clear() {
-        guard !images.isEmpty else { return }
-        images.removeAll(keepingCapacity: false)
+        idleClearWork?.cancel()
+        idleClearWork = nil
+        lruOrder.removeAll(keepingCapacity: false)
+        guard !entries.isEmpty else { return }
+        entries.removeAll(keepingCapacity: false)
     }
 }
 
@@ -127,6 +196,7 @@ final class StageController: ObservableObject {
     @Published private(set) var isApplying: Bool = false
     @Published private(set) var isCommittingFlyIn: Bool = false
     @Published private(set) var showOuterEdgeTip: Bool = !StagePolicy.hasSeenOuterEdgeTip()
+    @Published private(set) var showPoolDoubleClickTip: Bool = !StagePolicy.hasSeenPoolDoubleClickTip()
     @Published private(set) var undoClearShortcutDisplay: String = TriggerConfig.loadStageUndoClear().display
     // MARK: - 聚焦窗格（四指下滑）公开状态
 
@@ -351,6 +421,8 @@ final class StageController: ObservableObject {
 
     private var lastSnapHapticAt: CFAbsoluteTime = 0
     private var lastLimitHapticAt: CFAbsoluteTime = 0
+    private var lastPoolClickWID: CGWindowID?
+    private var lastPoolClickAt: CFAbsoluteTime = 0
     private var wasAtDividerLimit = false
     private var blockedSwipeMode: StageOverlayMode? = nil
     private var isDismissing = false
@@ -449,7 +521,7 @@ final class StageController: ObservableObject {
                 win.setFrame(tinyRect, display: false)
             }
         }
-        clearExposeState()
+        clearExposeState(clearHiResCache: true)
         if critical {
             cachedVisibleByDisplayKey.removeAll(keepingCapacity: false)
             cachedMinimizedByDisplayKey.removeAll(keepingCapacity: false)
@@ -532,7 +604,9 @@ final class StageController: ObservableObject {
                 self.recomputeGeometry()
                 self.autoAssignVisibleWindows()
                 self.clampSelection()
-                self.entranceAnimator.setSettled(true, animated: false)
+                // 预热帧直接停泊在 `.preEnter`（减动效模式除外），避免 WindowServer 显存里残留
+                // `scale = 1.0` 的终态徽标，导致冷启动首次上滑闪现 `1.0 → 0.86 → 1.0` 的回弹假象。
+                self.entranceAnimator.setSettled(MotionPolicy.reduced, animated: false)
 
                 let window = self.ensureOverlayWindow()
                 let count = items.count
@@ -619,7 +693,8 @@ final class StageController: ObservableObject {
         syncInteractiveOverlayVisibleFlag()
 
         if shouldAnimateOpen {
-            scheduleExposeSnapshots(for: displayedExposeWindows)
+            // 保护 0.34s 景深放大弹簧：不在开场第 0 帧抢跑抓图，待 `tryFlushPostEntranceWorkIfReady`
+            // 在入场落定后静默补拍缺失/过期高清图；30 秒内重开直接 0ms 复用热高清缓存。
             scheduleEntranceMorph(generation: openGen, on: window, waitFrames: wasReclaimed ? 2 : 1)
             window.animateFadeIn(duration: 0.22) { [weak self] in
                 self?.markFadeInCompleted(generation: openGen)
@@ -696,7 +771,9 @@ final class StageController: ObservableObject {
             self.contextProfileKey = nil
             self.overlayMode = .none
             self.clearExposeState()
-            self.entranceAnimator.setPhase(.presented, animated: false)
+            // 退场收尾统一回到 `.preEnter` 蓄势态（减动效模式回 `.presented`），
+            // 与 `prewarm` 及下次 `prepareEntranceMorphStartState()` 保持一致，避免隐藏态残留 `1.0`。
+            self.entranceAnimator.setPhase(MotionPolicy.reduced ? .presented : .preEnter, animated: false)
             self.syncInteractiveOverlayVisibleFlag()
             self.onDidDismiss?()
         }
@@ -899,7 +976,6 @@ final class StageController: ObservableObject {
                 if !entranceAnimator.settled && scheduledEntranceMorphGeneration != commitGen {
                     scheduleEntranceMorph(generation: commitGen, on: overlayWindow, waitFrames: wasReclaimed ? 2 : 1)
                 }
-                scheduleExposeSnapshots(for: displayedExposeWindows)
                 overlayWindow.animateFadeIn(duration: 0.20) { [weak self] in
                     self?.markFadeInCompleted(generation: commitGen)
                 }
@@ -1096,6 +1172,8 @@ final class StageController: ObservableObject {
 
     func selectSlot(_ slotID: UUID, extendSelection: Bool = false) {
         guard slots.contains(where: { $0.id == slotID }) else { return }
+        lastPoolClickWID = nil
+        lastPoolClickAt = 0
         if extendSelection {
             if multiSelectedSlotIDs.contains(slotID) {
                 if multiSelectedSlotIDs.count > 1 {
@@ -1131,6 +1209,12 @@ final class StageController: ObservableObject {
         guard showOuterEdgeTip else { return }
         showOuterEdgeTip = false
         UserDefaults.standard.set(true, forKey: StagePolicy.outerEdgeTipSeenKey)
+    }
+
+    func dismissPoolDoubleClickTip() {
+        guard showPoolDoubleClickTip else { return }
+        showPoolDoubleClickTip = false
+        UserDefaults.standard.set(true, forKey: StagePolicy.poolDoubleClickTipSeenKey)
     }
 
     @discardableResult
@@ -1210,6 +1294,42 @@ final class StageController: ObservableObject {
     func clickPoolWindow(_ wid: CGWindowID) {
         guard let targetSlot = selectedSlotID ?? slots.first?.id else { return }
         assignWindow(wid, to: targetSlot)
+    }
+
+    /// 底部窗口池卡片点击统一入口：单击零延迟填入当前选中槽，双击同一张卡片直接打开/还原该窗口并关闭工作台。
+    /// 在单次 `.onTapGesture` 内基于同卡双击窗 + AppKit `clickCount` 识别，避免额外 `.onTapGesture(count: 2)`
+    /// 与卡片 `.onDrag` 抢手势或拖慢单击响应。
+    func handlePoolWindowTap(_ wid: CGWindowID) {
+        guard poolWindows.contains(where: { $0.wid == wid }) else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let event = NSApp.currentEvent
+        let isEventDoubleClick = (event?.type == .leftMouseUp || event?.type == .leftMouseDown)
+            && (event?.clickCount ?? 0) >= 2
+        let doubleClickThreshold = max(0.25, min(NSEvent.doubleClickInterval, 0.55))
+        let isSameCardDoubleTap = lastPoolClickWID == wid
+            && (isEventDoubleClick || (now - lastPoolClickAt) <= doubleClickThreshold)
+
+        if isSameCardDoubleTap {
+            lastPoolClickWID = nil
+            lastPoolClickAt = 0
+            openPoolWindow(wid)
+            return
+        }
+
+        withAnimation(StageMetrics.selectAnimation) {
+            clickPoolWindow(wid)
+        }
+        lastPoolClickWID = wid
+        lastPoolClickAt = now
+    }
+
+    func openPoolWindow(_ wid: CGWindowID) {
+        guard !isApplying,
+              let item = poolWindows.first(where: { $0.wid == wid }) else {
+            return
+        }
+        dismissPoolDoubleClickTip()
+        focusWindowAndDismiss(item)
     }
 
     func assignWindow(_ wid: CGWindowID, to slotID: UUID) {
@@ -2151,7 +2271,6 @@ final class StageController: ObservableObject {
         isFadeInCompletedForSession = false
         isEntranceMorphCompletedForSession = false
         cancelExposeHiResTasks()
-        exposeHiResStore.clear()
         pendingEnrichedWindows = nil
         pendingExposeEnrichment = nil
     }
@@ -2376,6 +2495,8 @@ final class StageController: ObservableObject {
         if draggingDividerReadout != nil { draggingDividerReadout = nil }
         if draggingDividerHitLimit { draggingDividerHitLimit = false }
         wasAtDividerLimit = false
+        lastPoolClickWID = nil
+        lastPoolClickAt = 0
     }
 
     private func enumerateWindows(on screen: NSScreen) -> [StageWindowItem] {
@@ -2553,6 +2674,7 @@ final class StageController: ObservableObject {
         sessionGeneration &+= 1
         let gen = sessionGeneration
         cancelSessionEnrichment()
+        exposeHiResStore.cancelIdleClear()
         hasEntranceAnimationSettledForSnapshots = false
         sessionUsedExposeFallback = false
 
@@ -2780,10 +2902,11 @@ final class StageController: ObservableObject {
         let visibleRecords = items.filter { !$0.isMinimized }.map(\.record)
         guard !visibleRecords.isEmpty else { return }
 
-        // 先对尚无高清现图且不在拍摄途中的窗口发起 Retina 现拍（1–2 窗上限 1800px，3–4 窗 1400px，5+ 窗 1000px），
-        // 避免复用切换器 536×292px 低分辨率旧缓存导致大卡 3× 拉伸发糊，也不中断仍在进行的同批任务。
+        // 先对尚无有效高清现图（缺图 / 窗口尺寸变化 / 超过 2.5s）且不在拍摄途中的窗口发起 Retina 现拍
+        // （1–2 窗上限 1800px，3–4 窗 1400px，5+ 窗 1000px），避免复用切换器低分辨率旧缓存或中途重复抓图。
         let pendingHiRes = visibleRecords.filter {
-            exposeHiResStore.images[$0.wid] == nil && !exposeHiResInFlightWIDs.contains($0.wid)
+            exposeHiResStore.needsRefresh(for: $0.wid, windowSize: $0.bounds.size)
+                && !exposeHiResInFlightWIDs.contains($0.wid)
         }
         guard !pendingHiRes.isEmpty else { return }
 
@@ -2792,6 +2915,7 @@ final class StageController: ObservableObject {
         let totalCount = max(displayedExposeWindows.count, visibleRecords.count)
         let maxLongSide: CGFloat = totalCount <= 2 ? 1800 : (totalCount <= 4 ? 1400 : 1000)
 
+        let windowSizesByWID = Dictionary(uniqueKeysWithValues: pendingHiRes.map { ($0.wid, $0.bounds.size) })
         let pendingWIDs = Set(pendingHiRes.map(\.wid))
         exposeHiResInFlightWIDs.formUnion(pendingWIDs)
 
@@ -2804,7 +2928,8 @@ final class StageController: ObservableObject {
             self.exposeHiResInFlightWIDs.remove(wid)
             guard self.overlayMode == .appExpose,
                   !self.isDismissing else { return }
-            self.exposeHiResStore.set(image, for: wid)
+            let capturedSize = windowSizesByWID[wid] ?? image.size
+            self.exposeHiResStore.set(image, for: wid, windowSize: capturedSize)
         }
         let cleanupTask = Task { @MainActor [weak self] in
             await innerTask.value
@@ -2822,6 +2947,12 @@ final class StageController: ObservableObject {
 
     func focusExposeWindow(_ wid: CGWindowID) {
         guard let item = displayedExposeWindows.first(where: { $0.wid == wid }) else { return }
+        focusWindowAndDismiss(item)
+    }
+
+    private func focusWindowAndDismiss(_ item: StageWindowItem) {
+        guard isVisible else { return }
+        let wid = item.wid
         let targetScreen = contextScreen
         dismiss()
 
@@ -3412,9 +3543,13 @@ final class StageController: ObservableObject {
         }
     }
 
-    private func clearExposeState() {
+    private func clearExposeState(clearHiResCache: Bool = false) {
         cancelExposeHiResTasks()
-        exposeHiResStore.clear()
+        if clearHiResCache {
+            exposeHiResStore.clear()
+        } else {
+            exposeHiResStore.scheduleIdleClear(after: 30.0)
+        }
         if exposeAppPID != nil { exposeAppPID = nil }
         if !exposeAppName.isEmpty { exposeAppName = "" }
         if exposeAppBundleID != nil { exposeAppBundleID = nil }

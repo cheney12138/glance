@@ -111,6 +111,9 @@ public enum StagePolicy {
     public static let outerEdgeTipSeenKey = "stage.outerEdgeTipSeen"
     public static let outerEdgeTipSeenDefault = false
 
+    public static let poolDoubleClickTipSeenKey = "stage.poolDoubleClickTipSeen"
+    public static let poolDoubleClickTipSeenDefault = false
+
     public static let savedGestureSnapshotKey = "stage.nativeGestureSnapshot"
     public static let savedTemplatesKey = "stage.savedTemplates.v1"
 
@@ -172,6 +175,12 @@ public enum StagePolicy {
         d.object(forKey: outerEdgeTipSeenKey) != nil
             ? d.bool(forKey: outerEdgeTipSeenKey)
             : outerEdgeTipSeenDefault
+    }
+
+    public static func hasSeenPoolDoubleClickTip(from d: UserDefaults = .standard) -> Bool {
+        d.object(forKey: poolDoubleClickTipSeenKey) != nil
+            ? d.bool(forKey: poolDoubleClickTipSeenKey)
+            : poolDoubleClickTipSeenDefault
     }
 
     /// 判断窗口当前 Quartz 坐标框是否已贴合目标工作区（各边与尺寸误差均不超过 `tolerance` pt）。

@@ -268,9 +268,13 @@ struct SettingsView: View {
             scrollSpy.detach()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            systemReduced = MotionPolicy.systemReduced
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind
             refreshStageThreeFingerDragState()
             stageTakeoverAppExposeSwipe = StagePolicy.isAppExposeTakeoverEnabled()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)) { _ in
+            systemReduced = MotionPolicy.systemReduced
         }
         .onReceive(NotificationCenter.default.publisher(for: TrackpadProfileStore.activeKindDidChangeNotification)) { _ in
             activeTrackpadKind = TrackpadProfileStore.lastActiveKind
@@ -427,13 +431,18 @@ struct SettingsView: View {
             .onChange(of: appearance) { _, _ in AppearancePreference.apply() }
 
             SettingsGroup(label: "动效", anchor: Page.general.anchor("动效")) {
-                SettingsRow(title: "系统减弱动态效果") {
+                SettingsRow(title: "系统减弱动态效果", hairline: !systemReduced) {
                     RowValue(systemReduced ? "已开启" : "未开启")
                         .contentTransition(.opacity)
                         .animation(MotionPolicy.animation(SettingsMotion.status), value: systemReduced)
                 }
-                SettingsRow(title: "强制完整动效", desc: "关闭后遵循系统设置。") {
-                    BeamSwitch(isOn: $alwaysAnimate)
+                if systemReduced {
+                    SettingsSubRow(
+                        title: "强制完整动效",
+                        desc: "在系统减弱动态效果下仍保留 Glance 完整动效，关闭后遵循系统设置。"
+                    ) {
+                        BeamSwitch(isOn: $alwaysAnimate)
+                    }
                 }
                 SettingsRow(title: "唤起渐入", desc: "面板出现时从淡到实。", hairline: false) {
                     BeamSwitch(isOn: $summonPop)

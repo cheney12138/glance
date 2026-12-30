@@ -15,13 +15,15 @@ struct StageTopBarView: View {
             HStack(spacing: 8) {
                 templateStrip
 
-                Spacer(minLength: 10)
+                Rectangle()
+                    .fill(StageColors.hairline)
+                    .frame(width: 0.5, height: 16)
+
+                gapSegmentedControl
 
                 Rectangle()
                     .fill(StageColors.hairline)
-                    .frame(width: 1, height: 16)
-
-                gapSegmentedControl
+                    .frame(width: 0.5, height: 16)
 
                 escapeHatchButton
             }
@@ -34,7 +36,9 @@ struct StageTopBarView: View {
     // MARK: - 模板列表
 
     private var templateStrip: some View {
-        HStack(spacing: 4) {
+        let trackShape = RoundedRectangle(cornerRadius: StageMetrics.topBarItemRadius + 2, style: .continuous)
+
+        return HStack(spacing: 2) {
             ForEach(controller.builtInTemplates) { template in
                 templateButton(template, isCustom: false)
             }
@@ -42,7 +46,7 @@ struct StageTopBarView: View {
             if !controller.customTemplates.isEmpty {
                 Rectangle()
                     .fill(StageColors.hairline)
-                    .frame(width: 1, height: 16)
+                    .frame(width: 0.5, height: 14)
                     .padding(.horizontal, 4)
 
                 ForEach(controller.customTemplates) { template in
@@ -61,6 +65,16 @@ struct StageTopBarView: View {
                 snapToken: controller.sessionPresentationEpoch
             )
         }
+        .padding(2)
+        .background(
+            trackShape
+                .fill(StageColors.subtleTrack)
+        )
+        .overlay(
+            trackShape
+                .strokeBorder(StageColors.recessedTrackBorder, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
     }
 
     private func templateButton(_ template: StageLayoutTemplate, isCustom: Bool) -> some View {
@@ -151,7 +165,7 @@ struct StageTopBarView: View {
 
         return HStack(spacing: 6) {
             Text("缝隙")
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(StageColors.textSecondary)
 
             HStack(spacing: 2) {
@@ -165,9 +179,9 @@ struct StageTopBarView: View {
                         Text("\(preset.rawValue)")
                             .font(.system(size: 11, weight: isSelected ? .semibold : .medium, design: .rounded))
                             .monospacedDigit()
-                            .foregroundStyle(isSelected ? Color.accentColor : StageColors.textSecondary)
+                            .foregroundStyle(isSelected ? StageColors.textPrimary : StageColors.textSecondary)
                             .animation(StageMetrics.hoverAnimation, value: isSelected)
-                            .frame(minWidth: 24, minHeight: 22)
+                            .frame(minWidth: 26, minHeight: 24)
                             .contentShape(thumbShape)
                     }
                     .buttonStyle(.plain)
@@ -197,6 +211,11 @@ struct StageTopBarView: View {
             .background(
                 trackShape
                     .fill(StageColors.subtleTrack)
+            )
+            .overlay(
+                trackShape
+                    .strokeBorder(StageColors.recessedTrackBorder, lineWidth: 0.5)
+                    .allowsHitTesting(false)
             )
             .help("调整窗口之间的缝隙像素")
         }
@@ -234,8 +253,8 @@ private struct StageTemplatePillButton: View {
                     .lineLimit(1)
             }
             .animation(StageMetrics.hoverAnimation, value: isActive)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 10)
+            .frame(height: 28)
             .background {
                 if !isActive && isHovered {
                     itemShape
@@ -284,15 +303,15 @@ private struct StageEscapeHatchPill: View {
                     .font(.system(size: 11.5, weight: .medium))
             }
             .foregroundStyle(isHovered ? StageColors.textPrimary : StageColors.textSecondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 9)
+            .frame(height: 28)
             .background(
                 itemShape
-                    .fill(isHovered ? StageColors.pillHoverBg : StageColors.subtleTrack.opacity(0.75))
+                    .fill(isHovered ? StageColors.pillHoverBg : StageColors.subtleTrack.opacity(0.60))
             )
             .overlay(
                 itemShape
-                    .strokeBorder(StageColors.hairline.opacity(isHovered ? 0.9 : 0.45), lineWidth: 0.65)
+                    .strokeBorder(StageColors.hairline.opacity(isHovered ? 0.95 : 0.65), lineWidth: 0.5)
             )
             .contentShape(itemShape)
         }

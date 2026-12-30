@@ -146,12 +146,46 @@ public enum HapticPolicy {
         }
     }
 
-    /// 每个事件的最小间隔。hover 比点按**短**(扫过一排格子要跟手),但也不能太短 ——
-    /// 80ms 以下会连成一片嗡嗡响,读不出"过了几格"。
+    /// 触感发送节流决策（纯逻辑，由 App 侧 `Haptics` 执行）。
+    ///
+    /// - `fireNow`：距上一震已满物理最小间隔，立刻敲击；
+    /// - `deferTrailing(delay)`：悬停快扫撞进最小间隔内，不直接吞掉，改为延迟至冷却结束补发一记
+    ///   落位震（期间若继续划入新格则覆盖为最新格），避免「快切一格并停下时完全没震感」；
+    /// - `drop`：非悬停类事件（如三指与 ⌥Tab 撞车）在去重窗内直接丢弃，绝不补成双响。
+    public enum DispatchDecision: Equatable {
+        case fireNow
+        case deferTrailing(delay: TimeInterval)
+        case drop
+    }
+
+    /// 每个事件的最小间隔。
+    ///
+    /// 病例（2026-12-30）：原先 hover 窗为 `0.09s`（90ms）且命中即直接丢弃；
+    /// 程序坞与 `⌘Tab` 滑块下沉 GPU 消除卡顿后，正常手速跨过相邻 1 格仅需 50–85ms，
+    /// 频繁撞窗导致「偶尔没震感」。收紧至 `0.045s`（~2.7 帧 @ 60Hz），正常切格零延迟一格一震，
+    /// 极速连扫再交由 `dispatchDecision` 做尾随落位补震，既不漏震也不连成嗡嗡响。
     public static func minInterval(for event: HapticEvent) -> TimeInterval {
         switch event {
-        case .hoverAppRow, .hoverPreviewThumb: return 0.09
+        case .hoverAppRow, .hoverPreviewThumb: return 0.045
         default: return 0.25
+        }
+    }
+
+    public static func dispatchDecision(
+        now: TimeInterval,
+        lastFiredAt: TimeInterval?,
+        for event: HapticEvent
+    ) -> DispatchDecision {
+        guard let lastFiredAt else { return .fireNow }
+        let window = minInterval(for: event)
+        let elapsed = now - lastFiredAt
+        let remaining = elapsed >= 0 ? (window - elapsed) : window
+        guard remaining > 1e-9 else { return .fireNow }
+        switch event {
+        case .hoverAppRow, .hoverPreviewThumb:
+            return .deferTrailing(delay: max(0.001, remaining))
+        default:
+            return .drop
         }
     }
 

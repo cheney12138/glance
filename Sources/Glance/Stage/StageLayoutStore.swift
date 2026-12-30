@@ -9,6 +9,7 @@ final class StageLayoutStore {
 
     private let defaults: UserDefaults
     private var payload: StageTemplateStorePayload
+    private var pendingPersistWork: DispatchWorkItem?
     private static var profileKeyCache: [String: StageDisplayProfileKey] = [:]
 
     init(defaults: UserDefaults = .standard) {
@@ -65,12 +66,13 @@ final class StageLayoutStore {
     }
 
     func setLastSelected(_ id: UUID?, for key: StageDisplayProfileKey) {
+        guard payload.lastSelectedByDisplay[key.id] != id else { return }
         if let id {
             payload.lastSelectedByDisplay[key.id] = id
         } else {
             payload.lastSelectedByDisplay.removeValue(forKey: key.id)
         }
-        persist()
+        scheduleDeferredPersist()
     }
 
     @discardableResult
@@ -125,7 +127,21 @@ final class StageLayoutStore {
         StageBuiltInPresets.presets(forAspectRatio: aspectRatio) + customTemplates(for: key)
     }
 
+    private func scheduleDeferredPersist() {
+        pendingPersistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.pendingPersistWork = nil
+                self?.persist()
+            }
+        }
+        pendingPersistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
     private func persist() {
+        pendingPersistWork?.cancel()
+        pendingPersistWork = nil
         guard let data = StageLayoutStoreCodec.encode(payload) else { return }
         defaults.set(data, forKey: StagePolicy.savedTemplatesKey)
     }

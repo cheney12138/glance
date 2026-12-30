@@ -4,16 +4,17 @@ import GlanceCore
 
 // MARK: - 外观区实时交互预览条（响应颜色外观 / 高光效果 / App 间距）
 
-/// 嵌在「外观」组底部的微型切换器舞台：
-/// 鼠标滑过或点击小图标，玻璃托底实时跟随；拖动「App 间距」或拨动「高光效果」开关会当场反馈画面。
+/// 嵌在「外观」组底部的 1:1 比例微缩切换器舞台：
+/// 严格复用 `PanelTokens.swift`（`puckPaletteRunning`、`ringGlass*`、`PanelElevation`、`PanelMotion`）真实设计 Token，
+/// 鼠标划过小图标，1:1.25 竖向液态玻璃舌头实时滑行跟随；拖动「App 间距」、切「颜色外观」或拨动「高光效果」当场还原真环观感。
 struct AppearanceRingToy: View {
     let clearance: Double
     let sheen: Bool
     let appearance: String
 
+    @Environment(\.colorScheme) private var systemScheme
     @State private var selectedIndex = 2
     @State private var hoveredIndex: Int?
-    @Namespace private var puckNS
 
     private struct TileSpec: Identifiable {
         let id: Int
@@ -23,48 +24,153 @@ struct AppearanceRingToy: View {
         let glowColor: Color
     }
 
+    /// 严格按 `PanelTokens.swift` 在目标外观（浅 / 深）下解析出的实色快照，确保「颜色外观」强制切换时 100% 同步真实 Token。
+    private struct ResolvedTokens {
+        let isDark: Bool
+        let ringTop: Color
+        let ringBottom: Color
+        let ringLip: Color
+        let ringBorder: Color
+        let ringBelly: Color
+        let ringContactShadow: Color
+        let ringLiftShadow: Color
+        let puckTop: Color
+        let puckBottom: Color
+        let puckDome: Color
+        let puckLip: Color
+        let puckBorder: Color
+        let puckBelly: Color
+        let puckContactShadow: Color
+        let puckLiftShadow: Color
+        let iconShadow: Color
+
+        static func resolve(isDark: Bool) -> ResolvedTokens {
+            let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+            let palette = PanelColors.puckPaletteRunning
+            let puckLiftSpec = PanelElevation.puck.shadow
+            let iconSpec = PanelElevation.icon.shadow
+
+            var ringTop = Color.clear
+            var ringBottom = Color.clear
+            var ringLip = Color.clear
+            var ringBorder = Color.clear
+            var ringBelly = Color.clear
+            var ringContactShadow = Color.clear
+            var ringLiftShadow = Color.clear
+            var puckTop = Color.clear
+            var puckBottom = Color.clear
+            var puckDome = Color.clear
+            var puckLip = Color.clear
+            var puckBorder = Color.clear
+            var puckBelly = Color.clear
+            var puckContactShadow = Color.clear
+
+            let resolveColor: (Color) -> Color = { color in
+                if let resolved = NSColor(color).usingColorSpace(.sRGB) {
+                    return Color(nsColor: resolved)
+                }
+                return color
+            }
+
+            let work = {
+                ringTop = resolveColor(PanelColors.ringGlassTop)
+                ringBottom = resolveColor(PanelColors.ringGlassBottom)
+                ringLip = resolveColor(PanelColors.ringGlassLip)
+                ringBorder = resolveColor(PanelColors.ringGlassBorder)
+                ringBelly = resolveColor(PanelColors.ringGlassBellyShadow)
+                ringContactShadow = resolveColor(PanelColors.ringGlassContactShadow)
+                ringLiftShadow = resolveColor(PanelColors.ringGlassLiftShadowCompact)
+                puckTop = resolveColor(palette.top)
+                puckBottom = resolveColor(palette.bottom)
+                puckDome = resolveColor(PanelColors.puckLegacyDome)
+                puckLip = resolveColor(palette.lip)
+                puckBorder = resolveColor(palette.border)
+                puckBelly = resolveColor(palette.bellyShadow)
+                puckContactShadow = resolveColor(PanelColors.puckContactShadow)
+            }
+            if let appearance {
+                appearance.performAsCurrentDrawingAppearance(work)
+            } else {
+                work()
+            }
+
+            return ResolvedTokens(
+                isDark: isDark,
+                ringTop: ringTop,
+                ringBottom: ringBottom,
+                ringLip: ringLip,
+                ringBorder: ringBorder,
+                ringBelly: ringBelly,
+                ringContactShadow: ringContactShadow,
+                ringLiftShadow: ringLiftShadow,
+                puckTop: puckTop,
+                puckBottom: puckBottom,
+                puckDome: puckDome,
+                puckLip: puckLip,
+                puckBorder: puckBorder,
+                puckBelly: puckBelly,
+                puckContactShadow: puckContactShadow,
+                puckLiftShadow: Color.black.opacity(isDark ? puckLiftSpec.dark : puckLiftSpec.light),
+                iconShadow: Color.black.opacity(isDark ? iconSpec.dark : iconSpec.light)
+            )
+        }
+    }
+
     private let tiles: [TileSpec] = [
         .init(id: 0, symbol: "terminal.fill", topColor: Color(red: 0.24, green: 0.27, blue: 0.34), bottomColor: Color(red: 0.13, green: 0.15, blue: 0.20), glowColor: Color(red: 0.38, green: 0.72, blue: 0.98)),
         .init(id: 1, symbol: "safari.fill", topColor: Color(red: 0.20, green: 0.58, blue: 0.96), bottomColor: Color(red: 0.10, green: 0.36, blue: 0.84), glowColor: Color(red: 0.28, green: 0.66, blue: 1.0)),
-        .init(id: 2, symbol: "sparkles", topColor: Color(red: 0.45, green: 0.42, blue: 0.95), bottomColor: Color(red: 0.28, green: 0.24, blue: 0.78), glowColor: Color(red: 0.62, green: 0.52, blue: 1.0)),
+        .init(id: 2, symbol: "message.fill", topColor: Color(red: 0.24, green: 0.82, blue: 0.38), bottomColor: Color(red: 0.12, green: 0.64, blue: 0.24), glowColor: Color(red: 0.28, green: 0.84, blue: 0.44)),
         .init(id: 3, symbol: "doc.text.fill", topColor: Color(red: 0.96, green: 0.62, blue: 0.22), bottomColor: Color(red: 0.82, green: 0.41, blue: 0.12), glowColor: Color(red: 1.0, green: 0.68, blue: 0.28)),
         .init(id: 4, symbol: "music.note", topColor: Color(red: 0.95, green: 0.30, blue: 0.45), bottomColor: Color(red: 0.75, green: 0.16, blue: 0.32), glowColor: Color(red: 1.0, green: 0.38, blue: 0.54)),
     ]
 
+    // 与真实 `PanelMetrics` 同比例缩微（ratio = 36 / 88 ≈ 0.409）：
+    // · 图标 36pt，舌头宽 36pt × 高 46pt（竖向修长舌头，r = 9.8pt）
+    // · 选中放大 1.14×、上浮 -3.4pt，下方自然露出晶亮舌头下巴
+    private static let iconSize: CGFloat = 36
+    private static let puckHeight: CGFloat = 46
+    private static let puckRadius: CGFloat = 9.8
+    private static let iconRadius: CGFloat = 8.1
+    private static let iconLift: CGFloat = 3.4
+    private static let rowPadX: CGFloat = 13
+    private static let rowPadY: CGFloat = 11
+    private static let ringRadius: CGFloat = 16
+
     private var activeIndex: Int { hoveredIndex ?? selectedIndex }
 
-    /// 按比例压缩真实的 `4...28 pt` 间距，让滑块拖动时能一眼看到相邻图标让位。
-    private var scaledClearance: CGFloat {
-        CGFloat(clearance - 4) * 0.42
+    private var effectiveDark: Bool {
+        if appearance == AppearancePreference.dark { return true }
+        if appearance == AppearancePreference.light { return false }
+        return systemScheme == .dark
     }
 
-    private var isForcedDark: Bool {
-        appearance == AppearancePreference.dark
+    /// 真实 `iconGap = iconClearance + selectionOverflow` 按缩微比例等比映射，拖动滑杆整环均匀伸缩。
+    private var scaledGap: CGFloat {
+        let selectionOverflow = Self.iconSize * (PanelMetrics.iconScale - 1) * 0.5
+        return CGFloat(clearance) * 0.41 + selectionOverflow
     }
 
-    private var isForcedLight: Bool {
-        appearance == AppearancePreference.light
+    private var pitch: CGFloat { Self.iconSize + scaledGap }
+
+    private var ringWidth: CGFloat {
+        let count = CGFloat(tiles.count)
+        return Self.rowPadX * 2 + count * Self.iconSize + max(0, count - 1) * scaledGap
     }
 
-    private var stageBg: Color {
-        if isForcedDark { return Color(.sRGB, red: 0.13, green: 0.14, blue: 0.17) }
-        if isForcedLight { return Color(.sRGB, red: 0.94, green: 0.95, blue: 0.97) }
-        return SettingsTheme.tabRail
-    }
-
-    private var puckFill: Color {
-        if isForcedDark { return Color.white.opacity(0.14) }
-        if isForcedLight { return Color.white.opacity(0.86) }
-        return SettingsTheme.puck
+    private var ringHeight: CGFloat {
+        Self.rowPadY * 2 + Self.iconSize
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
+        let tokens = ResolvedTokens.resolve(isDark: effectiveDark)
+        let activeTile = tiles[min(max(activeIndex, 0), tiles.count - 1)]
+
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text("手感预览")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(SettingsTheme.ink)
-                Text(hoveredIndex != nil ? "指针跟随 · 间距 \(Int(clearance)) pt" : "划过图标试试效果")
+                Text(hoveredIndex != nil ? "指针跟随 · 间距 \(Int(clearance)) pt" : "划过图标 · 间距 \(Int(clearance)) pt")
                     .font(.system(size: 10.5))
                     .foregroundStyle(SettingsTheme.ink2)
                     .monospacedDigit()
@@ -72,96 +178,222 @@ struct AppearanceRingToy: View {
 
             Spacer(minLength: 8)
 
-            // 迷你玻璃环
-            HStack(spacing: 6) {
-                ForEach(tiles) { tile in
-                    let isSelected = tile.id == activeIndex
-                    let isNeighbor = abs(tile.id - activeIndex) == 1
-                    let sideOffset: CGFloat = isNeighbor
-                        ? (tile.id < activeIndex ? -scaledClearance * 0.45 : scaledClearance * 0.45)
-                        : 0
-
-                    ZStack {
-                        if isSelected {
-                            if sheen {
-                                Circle()
-                                    .fill(
-                                        RadialGradient(
-                                            colors: [tile.glowColor.opacity(0.45), .clear],
-                                            center: .center, startRadius: 2, endRadius: 22
-                                        )
-                                    )
-                                    .frame(width: 40, height: 40)
-                                    .allowsHitTesting(false)
-                            }
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(puckFill)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(SettingsTheme.puckLip, lineWidth: 0.75)
-                                )
-                                .shadow(color: .black.opacity(0.10), radius: 3, y: 1.5)
-                                .frame(width: 28, height: 28)
-                                .matchedGeometryEffect(id: "toyPuck", in: puckNS)
-                        }
-
-                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                            .fill(
-                                LinearGradient(colors: [tile.topColor, tile.bottomColor],
-                                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                            )
-                            .overlay(
-                                Image(systemName: tile.symbol)
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.95))
-                            )
-                            .frame(width: 22, height: 22)
-                            .scaleEffect(isSelected ? 1.12 : 1.0)
-                            .offset(y: isSelected ? -2.5 : 0)
-                            .saturation(sheen && !isSelected ? 0.65 : 1.0)
-                            .opacity(sheen && !isSelected ? 0.78 : 1.0)
-                            .shadow(color: .black.opacity(isSelected ? 0.18 : 0.08), radius: isSelected ? 4 : 1.5, y: 1.5)
-                    }
-                    .frame(width: 28, height: 32)
-                    .padding(.horizontal, isSelected ? scaledClearance * 0.35 : 0)
-                    .offset(x: sideOffset)
-                    .contentShape(Rectangle())
-                    .onHover { over in
-                        withAnimation(MotionPolicy.animation(SettingsMotion.puck)) {
-                            if over { hoveredIndex = tile.id } else if hoveredIndex == tile.id { hoveredIndex = nil }
-                        }
-                    }
-                    .onTapGesture {
-                        withAnimation(MotionPolicy.animation(SettingsMotion.puck)) {
-                            selectedIndex = tile.id
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(stageBg)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(SettingsTheme.hairline, lineWidth: SettingsMetrics.hairline)
-                    )
-            )
-            .animation(MotionPolicy.animation(SettingsMotion.puck), value: clearance)
-            .animation(MotionPolicy.animation(SettingsMotion.tint), value: sheen)
+            // 直接呈现真实比例的微缩液态玻璃环，不再套多余外框
+            miniRing(tokens: tokens, activeTile: activeTile)
+                .animation(MotionPolicy.animation(PanelMotion.slide), value: clearance)
+                .animation(MotionPolicy.animation(SettingsMotion.tint), value: sheen)
+                .animation(MotionPolicy.animation(SettingsMotion.tint), value: effectiveDark)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(SettingsTheme.tabRail)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(SettingsTheme.hairline, lineWidth: SettingsMetrics.hairline)
                 )
         )
         .padding(.bottom, 6)
+    }
+
+    /// 1:1 对齐 `RingGlassSurface` + `PuckView` + `PanelView.IconCell` 的微缩主环。
+    private func miniRing(tokens: ResolvedTokens, activeTile: TileSpec) -> some View {
+        let ringShape = RoundedRectangle(cornerRadius: Self.ringRadius, style: .continuous)
+        let activeCenterX = Self.rowPadX + CGFloat(activeIndex) * pitch + Self.iconSize * 0.5
+
+        return HStack(spacing: 0) {
+            ForEach(tiles) { tile in
+                miniIconCell(tile: tile, selected: tile.id == activeIndex, tokens: tokens)
+            }
+        }
+        .background(alignment: .leading) {
+            // 舌头固定与第 i 颗图标零误差同轴（x = scaledGap/2 + i * pitch），且不撑高 HStack 的 36pt 基准高
+            miniPuck(tokens: tokens)
+                .offset(x: scaledGap * 0.5 + CGFloat(activeIndex) * pitch)
+                .animation(MotionPolicy.animation(PanelMotion.slide), value: activeIndex)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, Self.rowPadX - scaledGap * 0.5)
+        .padding(.vertical, Self.rowPadY)
+        .background {
+            ZStack {
+                // 1) 环玻璃晶面渐变（`PanelColors.ringGlassTop` → `ringGlassBottom`）
+                ringShape
+                    .fill(
+                        LinearGradient(
+                            colors: [tokens.ringTop, tokens.ringBottom],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                // 2) 选中图标本色柔光晕染（与 `SheenOverlay` 同源，高光开关关闭时淡出）
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                activeTile.glowColor.opacity(tokens.isDark ? 0.36 : 0.28),
+                                activeTile.glowColor.opacity(0.0),
+                            ],
+                            center: .center,
+                            startRadius: 3,
+                            endRadius: 40
+                        )
+                    )
+                    .frame(width: 80, height: 80)
+                    .position(x: activeCenterX, y: ringHeight * 0.5)
+                    .opacity(sheen ? 1 : 0)
+                    .animation(MotionPolicy.animation(PanelMotion.slide), value: activeIndex)
+                    .allowsHitTesting(false)
+
+                // 3) 环底弧微内影（`ringGlassBellyShadow`）
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    LinearGradient(
+                        colors: [.clear, tokens.ringBelly],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 6)
+                }
+                .clipShape(ringShape)
+                .allowsHitTesting(false)
+
+                // 4) 环顶渐隐受光唇（`ringGlassLip`）+ 外折光发丝边（`ringGlassBorder`）
+                ringShape
+                    .strokeBorder(tokens.ringLip, lineWidth: 0.75)
+                    .mask(
+                        LinearGradient(
+                            colors: [.black, .clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
+                    .allowsHitTesting(false)
+
+                ringShape
+                    .strokeBorder(tokens.ringBorder, lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .clipShape(ringShape)
+            .shadow(color: tokens.ringContactShadow, radius: 1.5, y: 0.8)
+            .shadow(color: tokens.ringLiftShadow, radius: 6, y: 3)
+        }
+        .frame(width: ringWidth, height: ringHeight)
+    }
+
+    /// 5 层光学结构微缩舌头（完全对齐 `PuckView.swift` 与 `PanelColors.puckPaletteRunning`）：
+    /// 竖向修长胶囊体 + 晶面渐变 + 上半弧柔穹高光 + 底弧内影 + 0.75pt 折光边 + 上缘渐隐受光唇 + 双层紧贴/抬升投影。
+    private func miniPuck(tokens: ResolvedTokens) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Self.puckRadius, style: .continuous)
+
+        return ZStack {
+            // 1) 晶面渐变底（浅色纯净透白 / 深色高稳态烟熏黑曜）+ 双层外投影
+            shape
+                .fill(
+                    LinearGradient(
+                        colors: [tokens.puckTop, tokens.puckBottom],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .shadow(color: tokens.puckContactShadow, radius: 1.3, y: 0.7)
+                .shadow(color: tokens.puckLiftShadow, radius: 4.2, y: 2.8)
+
+            // 2) 上半弧柔光穹顶（无桌面透射时补足晶面立体透亮感）
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [tokens.puckDome, .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: Self.puckHeight * 0.44)
+                Spacer(minLength: 0)
+            }
+            .clipShape(shape)
+
+            // 3) 底弧厚度内影（`palette.bellyShadow`）
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                LinearGradient(
+                    colors: [.clear, tokens.puckBelly],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 5)
+            }
+            .clipShape(shape)
+
+            // 4) 0.75pt 全周折光细边（`palette.border`）
+            shape
+                .strokeBorder(tokens.puckBorder, lineWidth: 0.75)
+
+            // 5) 上半弧渐隐受光唇（`palette.lip` 仅亮在顶唇，非整圈硬白框）
+            shape
+                .strokeBorder(tokens.puckLip, lineWidth: 0.9)
+                .mask(
+                    LinearGradient(
+                        colors: [.black, .clear],
+                        startPoint: .top,
+                        endPoint: .center
+                    )
+                )
+        }
+        .frame(width: Self.iconSize, height: Self.puckHeight)
+    }
+
+    private func miniIconCell(tile: TileSpec, selected: Bool, tokens: ResolvedTokens) -> some View {
+        let iconShape = RoundedRectangle(cornerRadius: Self.iconRadius, style: .continuous)
+
+        return ZStack {
+            iconShape
+                .fill(
+                    LinearGradient(
+                        colors: [tile.topColor, tile.bottomColor],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .overlay(
+                    iconShape
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.32), .clear],
+                                startPoint: .top,
+                                endPoint: .center
+                            ),
+                            lineWidth: 0.5
+                        )
+                )
+                .overlay(
+                    Image(systemName: tile.symbol)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.95))
+                )
+                .frame(width: Self.iconSize, height: Self.iconSize)
+                .scaleEffect(selected ? PanelMetrics.iconScale : 1.0)
+                .offset(y: selected ? -Self.iconLift : 0)
+                .shadow(
+                    color: selected ? tokens.iconShadow : Color.black.opacity(tokens.isDark ? 0.24 : 0.10),
+                    radius: selected ? 3.5 : 1.4,
+                    y: selected ? 3.0 : 1.0
+                )
+                .animation(MotionPolicy.animation(PanelMotion.select), value: selected)
+        }
+        .frame(width: pitch, height: Self.iconSize)
+        .contentShape(Rectangle())
+        .onHover { over in
+            if over {
+                hoveredIndex = tile.id
+                selectedIndex = tile.id
+            } else if hoveredIndex == tile.id {
+                hoveredIndex = nil
+            }
+        }
+        .onTapGesture {
+            selectedIndex = tile.id
+        }
     }
 }
 

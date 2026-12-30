@@ -237,6 +237,7 @@ extension PanelController {
         guard launchIndex != i else { return }
         trace("[T6] 启动区 hover: [\(i + 1)/\(launchables.count)] \(launchables[i].name)")
         launchIndex = i
+        Haptics.fire(.hoverPreviewThumb)
     }
 
     func hoverWindow(_ i: Int) {

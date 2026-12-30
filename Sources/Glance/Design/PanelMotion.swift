@@ -163,6 +163,10 @@ enum PanelMotion {
     static var select: Animation { gears.select }
     static var slide: Animation { gears.slide }
     static var entrance: Animation { gears.entrance }
+    static var selectSpring: (response: Double, dampingFraction: Double) {
+        let g = gears
+        return (g.selectResponse, g.selectDamping)
+    }
     static var slideSpring: (response: Double, dampingFraction: Double) {
         let g = gears
         return (g.slideResponse, g.slideDamping)
@@ -175,6 +179,8 @@ enum PanelMotion {
         let select: Animation
         let slide: Animation
         let entrance: Animation
+        let selectResponse: Double
+        let selectDamping: Double
         let slideResponse: Double
         let slideDamping: Double
     }
@@ -187,12 +193,16 @@ enum PanelMotion {
             return Gear(select: .spring(response: 0.34, dampingFraction: 0.90),
                         slide: .spring(response: 0.38, dampingFraction: 0.92),
                         entrance: .spring(response: 0.28, dampingFraction: 0.90),
+                        selectResponse: 0.34,
+                        selectDamping: 0.90,
                         slideResponse: 0.38,
                         slideDamping: 0.92)
         case "slow":     // 试上限(明显慢,用来确认"慢一点是不是就顺了")
             return Gear(select: .spring(response: 0.48, dampingFraction: 0.92),
                         slide: .spring(response: 0.52, dampingFraction: 0.94),
                         entrance: .spring(response: 0.40, dampingFraction: 0.92),
+                        selectResponse: 0.48,
+                        selectDamping: 0.92,
                         slideResponse: 0.52,
                         slideDamping: 0.94)
         case "lab":      // 2026-10-16 用户 UX Lab(glance-ux-lab.html)带来的手感 ✓:
@@ -202,12 +212,16 @@ enum PanelMotion {
             return Gear(select: .timingCurve(0.3, 0.9, 0.35, 1.18, duration: 0.22),
                         slide: .timingCurve(0.32, 0.9, 0.34, 1.10, duration: 0.26),
                         entrance: .spring(response: 0.16, dampingFraction: 0.62),
+                        selectResponse: 0.22,
+                        selectDamping: 1.0,
                         slideResponse: 0.26,
                         slideDamping: 1.0)
         case "snappy":   // 试下限(更快更弹:用来确认"是不是快到看不清")
             return Gear(select: .spring(response: 0.14, dampingFraction: 0.50),
                         slide: .spring(response: 0.16, dampingFraction: 0.55),
                         entrance: .spring(response: 0.10, dampingFraction: 0.50),
+                        selectResponse: 0.14,
+                        selectDamping: 0.50,
                         slideResponse: 0.16,
                         slideDamping: 0.55)
         default:         // fast = **现状**(没设置过这个键的人,一个字都不变 ✓)
@@ -216,6 +230,8 @@ enum PanelMotion {
             return Gear(select: .spring(response: 0.22, dampingFraction: 1.0),
                         slide: .spring(response: 0.26, dampingFraction: 1.0),
                         entrance: .spring(response: 0.16, dampingFraction: 0.62),
+                        selectResponse: 0.22,
+                        selectDamping: 1.0,
                         slideResponse: 0.26,
                         slideDamping: 1.0)
         }
@@ -294,13 +310,17 @@ enum PanelMotion {
 /// 于是「震了但没出现预期效果」＝ 真有问题 ✓;「没震」＝ 这一下没被接受 ✓。
 /// 手感分档与全部手测用例见 `docs/触感用例.md`。
 enum Haptics {
-    private static var lastFiredAt: Date?
+    /// 上一次实际发震的单调时钟时刻（`ProcessInfo.processInfo.systemUptime`，不受系统校时回跳影响）。
+    private static var lastFiredUptime: TimeInterval?
+    /// 悬停极速切格命中 45ms 冷却窗时的尾随落位补震任务；新事件到来自动覆盖，退场/离区立即取消。
+    private static var pendingTrailingWork: DispatchWorkItem?
+    private static var pendingTrailingGeneration: UInt64 = 0
 
     static func fire(_ event: HapticEvent, deviceKind: TrackpadKind? = nil, trace: String = "") {
         // ⚠️ 2026-09-20 病例:日志里每一次都发了(63 行),但用户一次震感都没有。
         // 一个嫌疑:ThreeFingerTap 的回调跑在 **CGEvent tap 自己的线程**上,
         // 而 AppKit 的触感在主线程之外调用不可靠(可能被静默丢弃)。
-        // ⇒ 统一 hop 到主线程再发。去重也放在主线程里做,避免两处竞态各震一次。
+        // ⇒ 统一 hop 到主线程再发。去重与尾随补震也全放在主线程里做,避免竞态。
         if Thread.isMainThread {
             perform(event, deviceKind: deviceKind, trace: trace)
         } else {
@@ -308,14 +328,55 @@ enum Haptics {
         }
     }
 
+    /// 面板收起或悬停清空时调用，撤掉尚未触发的尾随补震，杜绝离区后的幽灵震动。
+    static func cancelPending() {
+        if Thread.isMainThread {
+            clearPendingOnMain()
+        } else {
+            DispatchQueue.main.async { clearPendingOnMain() }
+        }
+    }
+
+    private static func clearPendingOnMain() {
+        pendingTrailingWork?.cancel()
+        pendingTrailingWork = nil
+        pendingTrailingGeneration &+= 1
+    }
+
     private static func perform(_ event: HapticEvent, deviceKind: TrackpadKind?, trace: String) {
-        let pattern = HapticPolicy.pattern(for: event, deviceKind: deviceKind ?? TrackpadProfileStore.lastActiveKind)
+        let resolvedKind = deviceKind ?? TrackpadProfileStore.lastActiveKind
+        let pattern = HapticPolicy.pattern(for: event, deviceKind: resolvedKind)
         guard pattern != .none else { return }
-        let now = Date()
-        // 同一瞬间只震一次:三指与 ⌥Tab 撞车时"双响"读起来像故障
-        if HapticPolicy.isDuplicate(now: now, lastFiredAt: lastFiredAt,
-                                    window: HapticPolicy.minInterval(for: event)) { return }
-        lastFiredAt = now
+        let now = ProcessInfo.processInfo.systemUptime
+        switch HapticPolicy.dispatchDecision(now: now, lastFiredAt: lastFiredUptime, for: event) {
+        case .drop:
+            return
+        case .fireNow:
+            clearPendingOnMain()
+            deliver(event: event, pattern: pattern, now: now, trace: trace)
+        case .deferTrailing(let delay):
+            clearPendingOnMain()
+            let generation = pendingTrailingGeneration
+            let work = DispatchWorkItem {
+                guard pendingTrailingGeneration == generation else { return }
+                pendingTrailingWork = nil
+                let freshPattern = HapticPolicy.pattern(for: event, deviceKind: resolvedKind)
+                guard freshPattern != .none else { return }
+                let trailingTrace = trace.isEmpty ? "尾随补震" : "\(trace)·尾随"
+                deliver(
+                    event: event,
+                    pattern: freshPattern,
+                    now: ProcessInfo.processInfo.systemUptime,
+                    trace: trailingTrace
+                )
+            }
+            pendingTrailingWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private static func deliver(event: HapticEvent, pattern: HapticPattern, now: TimeInterval, trace: String) {
+        lastFiredUptime = now
         func strike(_ p: HapticPattern) {
             let performer = NSHapticFeedbackManager.defaultPerformer
             switch p {

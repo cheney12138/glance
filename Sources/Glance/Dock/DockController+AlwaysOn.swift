@@ -1585,12 +1585,20 @@ extension DockController {
             : [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
 
         if let stripPanel {
-            stripPanel.level = stripLevel
-            stripPanel.collectionBehavior = behavior
+            if stripPanel.level != stripLevel {
+                stripPanel.level = stripLevel
+            }
+            if stripPanel.collectionBehavior != behavior {
+                stripPanel.collectionBehavior = behavior
+            }
         }
         if let trayPanel {
-            trayPanel.level = trayLevel
-            trayPanel.collectionBehavior = behavior
+            if trayPanel.level != trayLevel {
+                trayPanel.level = trayLevel
+            }
+            if trayPanel.collectionBehavior != behavior {
+                trayPanel.collectionBehavior = behavior
+            }
         }
     }
 

@@ -102,34 +102,8 @@ struct StageAppExposeView: View {
                 }
                 .padding(.leading, 6)
 
-                HStack(spacing: 6) {
-                    if minimizedCount > 0 {
-                        StageExposeLightButton(
-                            title: "全部还原",
-                            icon: "arrow.uturn.up",
-                            tooltip: "还原当前列表中全部已最小化窗口",
-                            action: { controller.restoreAllExposeMinimizedWindows() }
-                        )
-                    }
-
-                    if controller.canFillExposeWindows {
-                        if controller.canAutoTileExposeWindows {
-                            StageExposeLightButton(
-                                title: controller.exposeFillLabel,
-                                icon: "arrow.up.left.and.arrow.down.right",
-                                keycap: "⌘F",
-                                tooltip: "将该应用当前列表可见窗口一键撑满工作区（⌘F，6 秒内可恢复原位）",
-                                action: { controller.fillAllExposeWindows() }
-                            )
-                        } else {
-                            StageExposePrimaryButton(
-                                icon: "arrow.up.left.and.arrow.down.right",
-                                title: controller.exposeFillLabel,
-                                keycap: "⌘F",
-                                action: { controller.fillAllExposeWindows() }
-                            )
-                        }
-                    }
+                HStack(spacing: 8) {
+                    secondaryActionCapsule(minimizedCount: minimizedCount)
 
                     if controller.canAutoTileExposeWindows {
                         StageExposePrimaryButton(
@@ -137,14 +111,14 @@ struct StageAppExposeView: View {
                             keycap: "⌘T",
                             action: { controller.autoTileExposeWindows() }
                         )
+                    } else if controller.canFillExposeWindows {
+                        StageExposePrimaryButton(
+                            icon: "arrow.up.left.and.arrow.down.right",
+                            title: controller.exposeFillLabel,
+                            keycap: "⌘F",
+                            action: { controller.fillAllExposeWindows() }
+                        )
                     }
-
-                    StageExposeLightButton(
-                        title: "自由排窗",
-                        icon: "square.grid.2x2",
-                        tooltip: "切入自由排窗工作台继续排布",
-                        action: { controller.switchExposeToWorkbench() }
-                    )
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }
@@ -155,31 +129,72 @@ struct StageAppExposeView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    private func secondaryActionCapsule(minimizedCount: Int) -> some View {
+        let capsuleShape = RoundedRectangle(cornerRadius: StageMetrics.topBarItemRadius + 2, style: .continuous)
+        let showSecondaryFill = controller.canFillExposeWindows && controller.canAutoTileExposeWindows
+
+        return HStack(spacing: 2) {
+            if minimizedCount > 0 {
+                StageExposeGhostButton(
+                    title: "全部还原",
+                    icon: "arrow.uturn.up",
+                    tooltip: "还原当前列表中全部已最小化窗口",
+                    action: { controller.restoreAllExposeMinimizedWindows() }
+                )
+                secondaryActionDivider
+            }
+
+            if showSecondaryFill {
+                StageExposeGhostButton(
+                    title: controller.exposeFillLabel,
+                    icon: "arrow.up.left.and.arrow.down.right",
+                    keycap: "⌘F",
+                    tooltip: "将该应用当前列表可见窗口一键撑满工作区（⌘F，6 秒内可恢复原位）",
+                    action: { controller.fillAllExposeWindows() }
+                )
+                secondaryActionDivider
+            }
+
+            StageExposeGhostButton(
+                title: "自由排窗",
+                icon: "square.grid.2x2",
+                tooltip: "切入自由排窗工作台继续排布",
+                action: { controller.switchExposeToWorkbench() }
+            )
+        }
+        .padding(2)
+        .background(
+            capsuleShape
+                .fill(StageColors.subtleTrack)
+        )
+        .overlay(
+            capsuleShape
+                .strokeBorder(StageColors.recessedTrackBorder, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
+    }
+
+    private var secondaryActionDivider: some View {
+        Rectangle()
+            .fill(StageColors.hairline)
+            .frame(width: 0.5, height: 12)
+    }
+
     private func countBadge(windowCount: Int, minimizedCount: Int) -> some View {
         let text: String = minimizedCount > 0
             ? "\(windowCount) 扇窗口 · \(minimizedCount) 已最小化"
             : "\(windowCount) 扇窗口"
 
         return Text(text)
-            .font(.system(size: 11, weight: .medium, design: .rounded))
+            .font(.system(size: 11.5, weight: .medium, design: .rounded))
             .monospacedDigit()
             .foregroundStyle(StageColors.textSecondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(StageColors.microBadgeBg)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(StageColors.microBadgeBorder, lineWidth: 0.7)
-            )
     }
 
     private var dividerLine: some View {
         Rectangle()
             .fill(StageColors.hairline)
-            .frame(width: 1, height: 16)
+            .frame(width: 0.5, height: 16)
     }
 
     private func screenScopeControl(totalCount: Int) -> some View {
@@ -211,6 +226,11 @@ struct StageAppExposeView: View {
         .background(
             RoundedRectangle(cornerRadius: StageMetrics.topBarItemRadius + 2, style: .continuous)
                 .fill(StageColors.subtleTrack)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: StageMetrics.topBarItemRadius + 2, style: .continuous)
+                .strokeBorder(StageColors.recessedTrackBorder, lineWidth: 0.5)
+                .allowsHitTesting(false)
         )
         .coordinateSpace(name: "stage.exposeScopeTrack")
         .backgroundPreferenceValue(StageLiquidItemFrameKey<StageExposeScope>.self) { frames in
@@ -290,38 +310,51 @@ struct StageAppExposeView: View {
     // MARK: - 底部快捷键提示胶囊
 
     private var shortcutHintBar: some View {
-        StageGlassSurface(
+        let showAutoTile = controller.canAutoTileExposeWindows
+        let showFill = controller.canFillExposeWindows
+        let showFillSingle = containerSize.width >= 1000 && !controller.displayedExposeWindows.isEmpty
+        let hasLayoutHints = showAutoTile || showFill || showFillSingle
+
+        return StageGlassSurface(
             cornerRadius: StageMetrics.pillRadius,
             epoch: controller.glassEpoch,
             compactShadow: true
         ) {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 hintItem(key: "1–9 / ↩", label: "聚焦")
-                hintDot
-                hintItem(key: "⌘W", label: "关窗")
-                hintDot
-                hintItem(key: "⌘M", label: "最小化")
-                if controller.hasMultipleScreens {
-                    hintDot
-                    hintItem(key: "⌘⇧M", label: "移屏")
+
+                hintSeparator
+
+                HStack(spacing: 8) {
+                    hintItem(key: "⌘W", label: "关窗")
+                    hintItem(key: "⌘M", label: "最小化")
+                    if controller.hasMultipleScreens {
+                        hintItem(key: "⌘⇧M", label: "移屏")
+                    }
                 }
-                if controller.canAutoTileExposeWindows {
-                    hintDot
-                    hintItem(key: "⌘T", label: controller.exposeAutoTileLabel)
+
+                if hasLayoutHints {
+                    hintSeparator
+
+                    HStack(spacing: 8) {
+                        if showAutoTile {
+                            hintItem(key: "⌘T", label: controller.exposeAutoTileLabel)
+                        }
+                        if showFill {
+                            hintItem(key: "⌘F", label: controller.exposeFillLabel)
+                        }
+                        if showFillSingle {
+                            hintItem(key: "⌘⇧F", label: "撑满此窗")
+                        }
+                    }
                 }
-                if controller.canFillExposeWindows {
-                    hintDot
-                    hintItem(key: "⌘F", label: controller.exposeFillLabel)
-                }
-                if containerSize.width >= 1000 && !controller.displayedExposeWindows.isEmpty {
-                    hintDot
-                    hintItem(key: "⌘⇧F", label: "撑满此窗")
-                }
-                hintDot
+
+                hintSeparator
+
                 hintItem(key: "Esc / 上滑", label: "退出")
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 7)
+            .padding(.vertical, 6)
         }
         .fixedSize(horizontal: true, vertical: true)
         .allowsHitTesting(false)
@@ -336,10 +369,10 @@ struct StageAppExposeView: View {
         }
     }
 
-    private var hintDot: some View {
-        Circle()
-            .fill(StageColors.hairline.opacity(0.95))
-            .frame(width: 3, height: 3)
+    private var hintSeparator: some View {
+        Rectangle()
+            .fill(StageColors.hairline)
+            .frame(width: 0.5, height: 11)
     }
 }
 
@@ -392,13 +425,15 @@ private struct StageExposeGridView: View {
 
                     StageExposeDepthCardWrapper(
                         entranceAnimator: entranceAnimator,
-                        index: index
+                        index: index,
+                        cardSize: cardSize,
+                        isSelected: isSelected
                     ) {
                         StageExposeCardView(
                             item: item,
                             index: index,
                             cardSize: cardSize,
-                            snapshotImage: hiResStore.images[item.wid] ?? snapshotter.cache[item.wid],
+                            snapshotImage: resolvedSnapshotImage(for: item),
                             isSelected: isSelected,
                             isOtherScreen: isOtherScreen,
                             hasMultipleScreens: hasMultipleScreens,
@@ -465,6 +500,26 @@ private struct StageExposeGridView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func resolvedSnapshotImage(for item: StageWindowItem) -> NSImage? {
+        if let hiRes = hiResStore.image(for: item.wid, matchingWindowSize: item.record.bounds.size) {
+            return hiRes
+        }
+        guard let fallback = snapshotter.cache[item.wid] else { return nil }
+        let fw = fallback.size.width
+        let fh = fallback.size.height
+        let rw = item.record.bounds.width
+        let rh = item.record.bounds.height
+        guard fw > 1, fh > 1, rw > 1, rh > 1 else { return fallback }
+        // 若旧低清缩略图宽高比与当前窗口偏离超过 6%（例如窗口刚被最大化/拖宽），
+        // 放弃展示失配旧图，避免 `.scaledToFill()` 放大裁切顶栏后再被高清图替换时画面剧烈跳变。
+        let fallbackAspect = fw / fh
+        let liveAspect = rw / rh
+        guard abs(fallbackAspect - liveAspect) / max(liveAspect, 0.01) <= 0.06 else {
+            return nil
+        }
+        return fallback
+    }
+
     private func computeCardSize(
         count: Int,
         columns: Int,
@@ -501,42 +556,362 @@ private struct StageExposeGridView: View {
     }
 }
 
-// MARK: - 中间窗口独立 Z 轴景深壳（仅包裹单卡，顶栏/底栏与背景零重绘零位移）
+// MARK: - 中间窗口独立 GPU Z 轴景深壳（纯 CALayer + CASpringAnimation + 显式矢量 shadowPath）
+
+private enum StageExposeDepthSpec {
+    static let preEnterScale: CGFloat = 0.90
+    static let preEnterOpacity: Float = 0.68
+    static let exitingScale: CGFloat = 0.93
+    static let cardCornerRadius: CGFloat = 14
+    static let haloBleed: CGFloat = 4
+    static let animTransformKey = "stage.expose.depthTransform"
+    static let animOpacityKey = "stage.expose.depthOpacity"
+    /// 对应 SwiftUI `.spring(response: 0.34, dampingFraction: 0.88)`:
+    /// `ωn = 2π / 0.34 ≈ 18.48`, `stiffness = ωn² ≈ 341.5`, `damping = 2ζωn ≈ 32.52`。
+    static let springStiffness: CGFloat = 341.5
+    static let springDamping: CGFloat = 32.52
+}
 
 private struct StageExposeDepthCardWrapper<Content: View>: View {
     @ObservedObject var entranceAnimator: StageEntranceAnimator
     let index: Int
+    let cardSize: CGSize
+    let isSelected: Bool
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let phase = entranceAnimator.phase
-        let depthScale: CGFloat = {
-            switch phase {
-            case .preEnter: return 0.90
-            case .presented: return 1.0
-            case .exiting: return 0.93
-            }
-        }()
-        let depthOpacity: Double = {
-            switch phase {
-            case .preEnter: return 0.68
-            case .presented: return 1.0
-            case .exiting: return 0.0
-            }
-        }()
-        let anim: Animation? = {
-            switch phase {
-            case .preEnter: return nil
-            case .presented: return StageMetrics.entranceMorphAnimation(index: index)
-            case .exiting: return StageMetrics.depthExitAnimation
-            }
-        }()
+        let t = entranceAnimator.transition
+        StageExposeDepthHostRepresentable(
+            transition: t,
+            index: index,
+            cardSize: cardSize,
+            isSelected: isSelected,
+            content: content().padding(StageExposeDepthSpec.haloBleed)
+        )
+        .frame(width: cardSize.width, height: cardSize.height)
+    }
+}
 
-        content()
-            .compositingGroup()
-            .scaleEffect(depthScale, anchor: .center)
-            .opacity(depthOpacity)
-            .animation(anim, value: phase)
+private struct StageExposeDepthHostRepresentable<Content: View>: NSViewRepresentable {
+    let transition: StageDepthTransition
+    let index: Int
+    let cardSize: CGSize
+    let isSelected: Bool
+    let content: Content
+
+    func makeNSView(context: Context) -> StageExposeDepthHostView<Content> {
+        let view = StageExposeDepthHostView(rootView: content)
+        view.apply(
+            rootView: content,
+            transition: transition,
+            index: index,
+            cardSize: cardSize,
+            isSelected: isSelected
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: StageExposeDepthHostView<Content>, context: Context) {
+        nsView.apply(
+            rootView: content,
+            transition: transition,
+            index: index,
+            cardSize: cardSize,
+            isSelected: isSelected
+        )
+    }
+}
+
+/// 纯 GPU Render-Server 驱动的聚焦窗口大卡容器：
+/// - 景深进退场（`0.90 → 1.0 → 0.93`、`opacity 0.68 → 1.0 → 0.0`）直接向 `animatedContainer.layer`
+///   提交 `CASpringAnimation` / `CABasicAnimation`，零主线程帧推进、零 SwiftUI `.compositingGroup()`
+///   落位像素回弹，手势提交或后台枚举期间绝不中途冻结；
+/// - 卡片外投影改由独立 `shadowView.layer` 的显式矢量 `shadowPath` 绘制，消除 SwiftUI 18pt
+///   离屏模糊重绘；内嵌 `NSHostingView` 保留完整的悬停、点击、工具按钮与 tooltip 交互。
+private final class StageExposeDepthHostView<Content: View>: NSView {
+    private final class PassThroughNSView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    private let animatedContainer = NSView(frame: .zero)
+    private let shadowView = PassThroughNSView(frame: .zero)
+    private let hostingView: NSHostingView<Content>
+
+    private var lastCardSize: CGSize = .zero
+    private var lastIsSelected: Bool? = nil
+    private var lastScale: CGFloat = 0
+    private var lastTransitionToken: UInt64? = nil
+    private var currentPhase: StageDepthPhase = .presented
+
+    override var isFlipped: Bool { false }
+
+    init(rootView: Content) {
+        self.hostingView = NSHostingView(rootView: rootView)
+        super.init(frame: .zero)
+
+        wantsLayer = true
+        clipsToBounds = false
+        layer?.masksToBounds = false
+
+        animatedContainer.wantsLayer = true
+        animatedContainer.clipsToBounds = false
+        animatedContainer.layer?.masksToBounds = false
+
+        shadowView.wantsLayer = true
+        shadowView.clipsToBounds = false
+        shadowView.layer?.masksToBounds = false
+        shadowView.layer?.backgroundColor = nil
+        shadowView.layer?.shadowColor = NSColor.black.cgColor
+
+        hostingView.wantsLayer = true
+        hostingView.clipsToBounds = false
+        hostingView.layer?.masksToBounds = false
+        hostingView.sizingOptions = []
+
+        animatedContainer.addSubview(shadowView)
+        animatedContainer.addSubview(hostingView)
+        addSubview(animatedContainer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncBackingScaleIfNeeded()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingScaleIfNeeded()
+    }
+
+    private func syncBackingScaleIfNeeded() {
+        let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        guard abs(scale - lastScale) > 0.01 else { return }
+        lastScale = scale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.contentsScale = scale
+        animatedContainer.layer?.contentsScale = scale
+        shadowView.layer?.contentsScale = scale
+        CATransaction.commit()
+    }
+
+    func apply(
+        rootView: Content,
+        transition: StageDepthTransition,
+        index: Int,
+        cardSize: CGSize,
+        isSelected: Bool
+    ) {
+        syncBackingScaleIfNeeded()
+        hostingView.rootView = rootView
+
+        let sizeChanged = abs(cardSize.width - lastCardSize.width) > 0.25
+            || abs(cardSize.height - lastCardSize.height) > 0.25
+        if sizeChanged {
+            lastCardSize = cardSize
+            layoutCardContainer(in: cardSize)
+        }
+        if lastIsSelected != isSelected || sizeChanged {
+            lastIsSelected = isSelected
+            applyShadow(isSelected: isSelected, size: cardSize)
+        }
+
+        let previousPhase = currentPhase
+        currentPhase = transition.phase
+        if lastTransitionToken == nil {
+            lastTransitionToken = transition.token
+            applyPhaseTransition(from: transition.phase, to: transition.phase, animated: false, index: index, size: cardSize)
+        } else if lastTransitionToken != transition.token {
+            lastTransitionToken = transition.token
+            applyPhaseTransition(from: previousPhase, to: transition.phase, animated: transition.animated, index: index, size: cardSize)
+        }
+    }
+
+    private func layoutCardContainer(in size: CGSize) {
+        guard size.width > 1, size.height > 1 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let containerLayer = animatedContainer.layer
+        let hasActiveAnim = (containerLayer?.animation(forKey: StageExposeDepthSpec.animTransformKey) != nil)
+        if hasActiveAnim && currentPhase == .presented {
+            containerLayer?.removeAnimation(forKey: StageExposeDepthSpec.animTransformKey)
+            containerLayer?.removeAnimation(forKey: StageExposeDepthSpec.animOpacityKey)
+            containerLayer?.transform = CATransform3DIdentity
+            containerLayer?.opacity = 1.0
+        } else if !hasActiveAnim {
+            containerLayer?.transform = CATransform3DIdentity
+        }
+        animatedContainer.frame = CGRect(origin: .zero, size: size)
+        shadowView.frame = CGRect(origin: .zero, size: size)
+        hostingView.frame = CGRect(
+            x: -StageExposeDepthSpec.haloBleed,
+            y: -StageExposeDepthSpec.haloBleed,
+            width: size.width + StageExposeDepthSpec.haloBleed * 2,
+            height: size.height + StageExposeDepthSpec.haloBleed * 2
+        )
+        if !hasActiveAnim {
+            let anchor = containerLayer?.anchorPoint ?? .zero
+            switch currentPhase {
+            case .preEnter:
+                containerLayer?.transform = Self.centeredScale(StageExposeDepthSpec.preEnterScale, in: size, anchorPoint: anchor)
+                containerLayer?.opacity = StageExposeDepthSpec.preEnterOpacity
+            case .presented:
+                containerLayer?.transform = CATransform3DIdentity
+                containerLayer?.opacity = 1.0
+            case .exiting:
+                containerLayer?.transform = Self.centeredScale(StageExposeDepthSpec.exitingScale, in: size, anchorPoint: anchor)
+                containerLayer?.opacity = 0.0
+            }
+        }
+        CATransaction.commit()
+    }
+
+    private func applyShadow(isSelected: Bool, size: CGSize) {
+        guard let shadowLayer = shadowView.layer, size.width > 1, size.height > 1 else { return }
+        let bounds = CGRect(origin: .zero, size: size)
+        let r = min(StageExposeDepthSpec.cardCornerRadius, min(size.width, size.height) * 0.5)
+        let path = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shadowLayer.shadowPath = path
+        shadowLayer.shadowColor = NSColor.black.cgColor
+        shadowLayer.shadowOpacity = isSelected ? 0.34 : 0.20
+        shadowLayer.shadowRadius = isSelected ? 18 : 10
+        shadowLayer.shadowOffset = CGSize(width: 0, height: isSelected ? -10 : -5)
+        CATransaction.commit()
+    }
+
+    private func applyPhaseTransition(
+        from previous: StageDepthPhase,
+        to next: StageDepthPhase,
+        animated: Bool,
+        index: Int,
+        size: CGSize
+    ) {
+        guard let layer = animatedContainer.layer else { return }
+        switch next {
+        case .preEnter:
+            snapLayerState(scale: StageExposeDepthSpec.preEnterScale, opacity: StageExposeDepthSpec.preEnterOpacity, in: size)
+
+        case .presented:
+            guard animated else {
+                snapLayerState(scale: 1.0, opacity: 1.0, in: size)
+                return
+            }
+            let fromTransform: CATransform3D = {
+                if previous == .preEnter {
+                    return Self.centeredScale(StageExposeDepthSpec.preEnterScale, in: size, anchorPoint: layer.anchorPoint)
+                }
+                return layer.presentation()?.transform ?? layer.transform
+            }()
+            let fromOpacity: Float = {
+                if previous == .preEnter {
+                    return StageExposeDepthSpec.preEnterOpacity
+                }
+                return layer.presentation()?.opacity ?? layer.opacity
+            }()
+            let toTransform = CATransform3DIdentity
+            let toOpacity: Float = 1.0
+            let delay = Double(max(0, min(index, 5))) * 0.012
+            let beginTime = delay > 0 ? (layer.convertTime(CACurrentMediaTime(), from: nil) + delay) : 0
+
+            let transformAnim = CASpringAnimation(keyPath: "transform")
+            transformAnim.mass = 1.0
+            transformAnim.stiffness = StageExposeDepthSpec.springStiffness
+            transformAnim.damping = StageExposeDepthSpec.springDamping
+            transformAnim.initialVelocity = 0
+            transformAnim.fromValue = NSValue(caTransform3D: fromTransform)
+            transformAnim.toValue = NSValue(caTransform3D: toTransform)
+            transformAnim.duration = transformAnim.settlingDuration
+            if beginTime > 0 {
+                transformAnim.beginTime = beginTime
+                transformAnim.fillMode = .backwards
+            }
+            transformAnim.isRemovedOnCompletion = true
+
+            let opacityAnim = CASpringAnimation(keyPath: "opacity")
+            opacityAnim.mass = 1.0
+            opacityAnim.stiffness = StageExposeDepthSpec.springStiffness
+            opacityAnim.damping = StageExposeDepthSpec.springDamping
+            opacityAnim.initialVelocity = 0
+            opacityAnim.fromValue = fromOpacity
+            opacityAnim.toValue = toOpacity
+            opacityAnim.duration = opacityAnim.settlingDuration
+            if beginTime > 0 {
+                opacityAnim.beginTime = beginTime
+                opacityAnim.fillMode = .backwards
+            }
+            opacityAnim.isRemovedOnCompletion = true
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: StageExposeDepthSpec.animTransformKey)
+            layer.removeAnimation(forKey: StageExposeDepthSpec.animOpacityKey)
+            layer.transform = toTransform
+            layer.opacity = toOpacity
+            CATransaction.commit()
+
+            layer.add(transformAnim, forKey: StageExposeDepthSpec.animTransformKey)
+            layer.add(opacityAnim, forKey: StageExposeDepthSpec.animOpacityKey)
+
+        case .exiting:
+            guard animated else {
+                snapLayerState(scale: StageExposeDepthSpec.exitingScale, opacity: 0.0, in: size)
+                return
+            }
+            let fromTransform = layer.presentation()?.transform ?? layer.transform
+            let fromOpacity = layer.presentation()?.opacity ?? layer.opacity
+            let toTransform = Self.centeredScale(StageExposeDepthSpec.exitingScale, in: size, anchorPoint: layer.anchorPoint)
+            let toOpacity: Float = 0.0
+
+            let transformAnim = CABasicAnimation(keyPath: "transform")
+            transformAnim.fromValue = NSValue(caTransform3D: fromTransform)
+            transformAnim.toValue = NSValue(caTransform3D: toTransform)
+            transformAnim.duration = 0.14
+            transformAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            transformAnim.isRemovedOnCompletion = true
+
+            let opacityAnim = CABasicAnimation(keyPath: "opacity")
+            opacityAnim.fromValue = fromOpacity
+            opacityAnim.toValue = toOpacity
+            opacityAnim.duration = 0.14
+            opacityAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            opacityAnim.isRemovedOnCompletion = true
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: StageExposeDepthSpec.animTransformKey)
+            layer.removeAnimation(forKey: StageExposeDepthSpec.animOpacityKey)
+            layer.transform = toTransform
+            layer.opacity = toOpacity
+            CATransaction.commit()
+
+            layer.add(transformAnim, forKey: StageExposeDepthSpec.animTransformKey)
+            layer.add(opacityAnim, forKey: StageExposeDepthSpec.animOpacityKey)
+        }
+    }
+
+    private func snapLayerState(scale: CGFloat, opacity: Float, in size: CGSize) {
+        guard let layer = animatedContainer.layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeAnimation(forKey: StageExposeDepthSpec.animTransformKey)
+        layer.removeAnimation(forKey: StageExposeDepthSpec.animOpacityKey)
+        layer.transform = scale == 1.0 ? CATransform3DIdentity : Self.centeredScale(scale, in: size, anchorPoint: layer.anchorPoint)
+        layer.opacity = opacity
+        CATransaction.commit()
+    }
+
+    private static func centeredScale(_ s: CGFloat, in size: CGSize, anchorPoint: CGPoint) -> CATransform3D {
+        var t = CATransform3DMakeScale(s, s, 1.0)
+        t.m41 = (0.5 - anchorPoint.x) * size.width * (1.0 - s)
+        t.m42 = (0.5 - anchorPoint.y) * size.height * (1.0 - s)
+        return t
     }
 }
 
@@ -564,11 +939,12 @@ private struct StageExposeCardView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
         let showActions = isHovered || isSelected
-        let liftScale: CGFloat = isSelected ? 1.012 : (isHovered ? 1.006 : 1.0)
+        let liftScale: CGFloat = isSelected ? 1.0 : (isHovered ? 1.004 : 1.0)
 
         ZStack(alignment: .bottomLeading) {
             previewContent
-                .opacity(item.isMinimized ? 0.72 : 1.0)
+                .opacity(item.isMinimized ? 0.58 : 1.0)
+                .saturation(item.isMinimized ? 0.65 : 1.0)
 
             // 底部护底渐变
             LinearGradient(
@@ -639,21 +1015,16 @@ private struct StageExposeCardView: View {
         )
         .overlay(
             shape
-                .strokeBorder(borderColor, lineWidth: isSelected ? 2.0 : 0.9)
+                .strokeBorder(borderColor, lineWidth: isSelected ? 2.0 : 0.65)
                 .allowsHitTesting(false)
         )
-        .shadow(
-            color: Color.black.opacity(isSelected ? 0.28 : 0.16),
-            radius: isSelected ? 18 : 10,
-            x: 0,
-            y: isSelected ? 10 : 5
-        )
-        .shadow(
-            color: isSelected ? Color.accentColor.opacity(0.24) : .clear,
-            radius: 10,
-            x: 0,
-            y: 2
-        )
+        .overlay {
+            if isSelected {
+                shape
+                    .stroke(Color.accentColor.opacity(0.18), lineWidth: 3.0)
+                    .allowsHitTesting(false)
+            }
+        }
         .scaleEffect(liftScale)
         .animation(StageMetrics.hoverAnimation, value: isHovered)
         .animation(StageMetrics.selectAnimation, value: isSelected)
@@ -712,11 +1083,11 @@ private struct StageExposeCardView: View {
                     .padding(.vertical, 2.5)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(isSelected ? Color.accentColor.opacity(0.96) : Color.black.opacity(0.56))
+                            .fill(isSelected ? Color.accentColor : StageColors.exposeCapsuleBg)
                     )
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(Color.white.opacity(isSelected ? 0.28 : 0.14), lineWidth: 0.65)
+                            .strokeBorder(isSelected ? Color.clear : StageColors.exposeCapsuleBorder, lineWidth: 0.5)
                     )
             }
 
@@ -728,11 +1099,11 @@ private struct StageExposeCardView: View {
                     .padding(.vertical, 2.5)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(Color.black.opacity(0.58))
+                            .fill(StageColors.exposeCapsuleBg)
                     )
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.65)
+                            .strokeBorder(StageColors.exposeCapsuleBorder, lineWidth: 0.5)
                     )
             }
         }
@@ -773,12 +1144,13 @@ private struct StageExposeCardView: View {
         .padding(3)
         .background(
             Capsule(style: .continuous)
-                .fill(Color.black.opacity(0.56))
+                .fill(StageColors.exposeCapsuleBg)
         )
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7)
+                .strokeBorder(StageColors.exposeCapsuleBorder, lineWidth: 0.5)
         )
+        .shadow(color: Color.black.opacity(0.24), radius: 6, x: 0, y: 2)
     }
 
     private var displayTitle: String {
@@ -795,7 +1167,7 @@ private struct StageExposeCardView: View {
 
     private var borderColor: Color {
         if isSelected {
-            return Color.accentColor.opacity(0.95)
+            return Color.accentColor
         }
         return isHovered ? StageColors.poolCardHoverBorder : StageColors.poolCardBorder
     }
@@ -807,6 +1179,44 @@ private struct StageExposeCardView: View {
 }
 
 // MARK: - 轻按钮与主强调按钮（对齐 StageMetrics.controlRadius）
+
+private struct StageExposeGhostButton: View {
+    let title: String
+    let icon: String
+    var keycap: String? = nil
+    let tooltip: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: StageMetrics.topBarItemRadius, style: .continuous)
+
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                if let keycap {
+                    StageKeycap(text: keycap)
+                }
+            }
+            .foregroundStyle(isHovered ? StageColors.textPrimary : StageColors.textSecondary)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(shape.fill(isHovered ? StageColors.pillHoverBg : .clear))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(StageMetrics.hoverAnimation) {
+                isHovered = hovering
+            }
+        }
+        .help(tooltip)
+    }
+}
 
 private struct StageExposeLightButton: View {
     let title: String
@@ -873,8 +1283,17 @@ private struct StageExposePrimaryButton: View {
                 shape.fill(Color.accentColor.opacity(isHovered ? 1.0 : 0.92))
             )
             .overlay(
-                shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7)
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.20), .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.5
+                )
+                .allowsHitTesting(false)
             )
+            .shadow(color: Color.black.opacity(0.18), radius: 4, x: 0, y: 1.5)
             .contentShape(shape)
         }
         .buttonStyle(.plain)

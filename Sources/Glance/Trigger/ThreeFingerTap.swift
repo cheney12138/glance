@@ -124,8 +124,10 @@ final class ThreeFingerTap {
     // 全天候在线)⇒ 零新框架 ✓。窗口 1.5s 的取舍记账见规格文档表二 ✓。
     private let dragEvidenceLock = NSLock()
     private var lastDragEvidenceAt: CFAbsoluteTime = 0
+    private var lastMagnifyGestureAt: CFAbsoluteTime = 0
     static let dragEvidenceWindow: CFAbsoluteTime = 1.5
     static let stageSwipePostMouseUpCooldown: CFAbsoluteTime = 0.18
+    static let stageSwipePostMagnifyCooldown: CFAbsoluteTime = 0.45
 
     /// HotkeyTapCenter 的 mouseTap(主线程)调:**≥2 指在板时**看到鼠标按下 ⇒ 记一笔证据。
     /// 物理点按(拇指按键)时若 ≥2 指搭在板上也会记 —— 那种时刻本就不该唤起面板,方向一致 ✓
@@ -140,6 +142,42 @@ final class ThreeFingerTap {
         dragEvidenceLock.lock(); defer { dragEvidenceLock.unlock() }
         guard lastDragEvidenceAt > 0 else { return false }
         return CFAbsoluteTimeGetCurrent() - lastDragEvidenceAt < Self.dragEvidenceWindow
+    }
+
+    /// 收到物理触控板系统 `.magnify` 缩放手势时置短冷却窗；若 Stage 跟手开启恰好已抢跑，立刻撤回取消。
+    private func noteSystemMagnifyGesture() {
+        let now = CFAbsoluteTimeGetCurrent()
+        dragEvidenceLock.lock()
+        lastMagnifyGestureAt = now
+        dragEvidenceLock.unlock()
+
+        let cancelIfOpen: () -> Void = { [weak self] in
+            guard let self, self.stageOpenRoundActive else { return }
+            self.feedLock.lock()
+            let openKind = self.activeStageSwipeOpenKind ?? self.stageOpenKindOnMain
+            let handler = self.onStageSwipeEvent
+            self.feedLock.unlock()
+            guard let openKind else { return }
+            self.stageOpenBlockedThisRound = true
+            self.stageOpenBlockedAt = now
+            self.stageOpenRoundActive = false
+            self.stageOpenKindOnMain = nil
+            let cancelEvent: StageSwipeEvent = (openKind == .workbench) ? .cancelOpen : .cancelOpenExpose
+            glog("[Stage手势] 检测到系统缩放手势(.magnify) ⇒ 立刻撤回本次开启(\(Self.stageSwipeEventLabel(cancelEvent)))")
+            handler?(cancelEvent)
+        }
+        if Thread.isMainThread {
+            cancelIfOpen()
+        } else {
+            DispatchQueue.main.async(execute: cancelIfOpen)
+        }
+    }
+
+    private func activeMagnifyEvidenceForStageSwipe() -> Bool {
+        dragEvidenceLock.lock(); defer { dragEvidenceLock.unlock() }
+        guard lastMagnifyGestureAt > 0 else { return false }
+        let dt = CFAbsoluteTimeGetCurrent() - lastMagnifyGestureAt
+        return dt >= 0 && dt <= Self.stageSwipePostMagnifyCooldown
     }
 
     /// Stage 上滑/下滑开启专用的拖拽检测：仅在拖拽仍在进行（鼠标未抬起且未超安全 TTL）
@@ -576,6 +614,7 @@ final class ThreeFingerTap {
     private var stageOpenBlockedThisRound = false
     private var stageOpenBlockedAt: CFAbsoluteTime = 0
     private var stageOpenRoundActive = false
+    private var stageOpenKindOnMain: StageOpenKind?
     private var lastDrainedStageEpoch: UInt64 = 0
     /// 把 `MTDeviceRef` 指针映射到稳定硬件 `Multitouch ID`,避免 120Hz 热路径每帧跨 C 查 ID
     private var devIDByPtr: [UInt: UInt64] = [:]
@@ -961,6 +1000,7 @@ final class ThreeFingerTap {
             self.stageOpenBlockedThisRound = false
             self.stageOpenBlockedAt = 0
             self.stageOpenRoundActive = false
+            self.stageOpenKindOnMain = nil
             guard wasActive else { return }
             self.feedLock.lock()
             let handler = self.onStageSwipeEvent
@@ -1344,6 +1384,9 @@ final class ThreeFingerTap {
             ]
             self.trackpadActivityMonitor = NSEvent.addGlobalMonitorForEvents(matching: trackpadMask) { [weak self] event in
                 guard let self, Self.isPhysicalTrackpadActivity(event) else { return }
+                if event.type == .magnify {
+                    self.noteSystemMagnifyGesture()
+                }
                 self.reviveIfFramesDead()
             }
         }
@@ -2014,6 +2057,9 @@ final class ThreeFingerTap {
     }
 
     private func stageSwipeOpenBlockReason(externalCheck: (() -> String?)?) -> String? {
+        if activeMagnifyEvidenceForStageSwipe() {
+            return "系统缩放手势中"
+        }
         if activeDragEvidenceForStageSwipe() {
             return "拖拽进行中"
         }
@@ -2048,6 +2094,7 @@ final class ThreeFingerTap {
                 self.stageOpenBlockedThisRound = false
                 self.stageOpenBlockedAt = 0
                 self.stageOpenRoundActive = false
+                self.stageOpenKindOnMain = nil
             }
             guard active, !batch.isEmpty else { return }
 
@@ -2061,6 +2108,7 @@ final class ThreeFingerTap {
                     self.stageOpenBlockedThisRound = false
                     self.stageOpenBlockedAt = 0
                     self.stageOpenRoundActive = false
+                    self.stageOpenKindOnMain = nil
                     handler?(ev)
                 case .interactiveProgress, .interactiveExposeProgress:
                     let now = CFAbsoluteTimeGetCurrent()
@@ -2069,6 +2117,7 @@ final class ThreeFingerTap {
                             self.stageOpenBlockedThisRound = false
                             self.stageOpenBlockedAt = 0
                             self.stageOpenRoundActive = false
+                            self.stageOpenKindOnMain = nil
                         } else {
                             continue
                         }
@@ -2080,10 +2129,16 @@ final class ThreeFingerTap {
                             self.stageOpenBlockedThisRound = true
                             self.stageOpenBlockedAt = now
                             self.stageOpenRoundActive = false
+                            self.stageOpenKindOnMain = nil
                             glog("[Stage手势] 拦截开启: \(reason)")
                             continue
                         }
                         self.stageOpenRoundActive = true
+                    }
+                    if case .interactiveProgress = ev {
+                        self.stageOpenKindOnMain = .workbench
+                    } else {
+                        self.stageOpenKindOnMain = .expose
                     }
                     handler?(ev)
                 case .commitOpen, .cancelOpen, .commitOpenExpose, .cancelOpenExpose:
@@ -2091,8 +2146,23 @@ final class ThreeFingerTap {
                     self.stageOpenBlockedThisRound = false
                     self.stageOpenBlockedAt = 0
                     self.stageOpenRoundActive = false
+                    self.stageOpenKindOnMain = nil
                     if !wasBlocked {
-                        handler?(ev)
+                        // 若系统 `.magnify` 恰好晚到并撞在提交排队瞬间，强转为取消而非锁死打开。
+                        if self.activeMagnifyEvidenceForStageSwipe() {
+                            switch ev {
+                            case .commitOpen:
+                                glog("[Stage手势] 提交瞬间命中系统缩放手势(.magnify) ⇒ 转为 cancelOpen")
+                                handler?(.cancelOpen)
+                            case .commitOpenExpose:
+                                glog("[Stage手势] 提交瞬间命中系统缩放手势(.magnify) ⇒ 转为 cancelOpenExpose")
+                                handler?(.cancelOpenExpose)
+                            default:
+                                handler?(ev)
+                            }
+                        } else {
+                            handler?(ev)
+                        }
                     }
                 }
             }

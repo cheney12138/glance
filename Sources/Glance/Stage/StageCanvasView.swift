@@ -196,7 +196,6 @@ private struct StageSlotCardView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: StageMetrics.slotRadius, style: .continuous)
         let slotW = max(20, slot.pixelRect.width)
-        let slotH = max(20, slot.pixelRect.height)
         let stackHeaderVertically = slotW < 255
 
         ZStack {
@@ -241,9 +240,9 @@ private struct StageSlotCardView: View {
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(8)
+            .padding(10)
         }
-        .frame(width: slotW, height: slotH)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipShape(shape)
         .scaleEffect(isDropTargeted ? 1.012 : 1.0)
         .contentShape(shape)
@@ -271,10 +270,9 @@ private struct StageSlotCardView: View {
         let art = IconProvider.art(for: item.pid, bundleID: item.bundleID)
         let slotW = max(20, slot.pixelRect.width)
         let slotH = max(20, slot.pixelRect.height)
-        let iconSize = min(max(min(slotW, slotH) * 0.26, 36), 74)
-        let showTitle = slotH >= 112 && slotW >= 120
+        let targetSlotSize = CGSize(width: slotW, height: slotH)
+        let targetIconSize = StageCALayerEmblemHostView.iconSize(for: targetSlotSize)
         let hasDistinctTitle = !item.title.isEmpty && item.title != item.appName
-        let maxTextWidth = max(40, min(slotW - 24, slotW * 0.82))
 
         return ZStack {
             shape
@@ -286,12 +284,12 @@ private struct StageSlotCardView: View {
                 let tintColor = tintNS.map(Color.init(nsColor:)) ?? Color.accentColor
                 RadialGradient(
                     colors: [
-                        tintColor.opacity(0.09),
+                        tintColor.opacity(0.08),
                         tintColor.opacity(0.0),
                     ],
                     center: .center,
                     startRadius: 4,
-                    endRadius: max(iconSize * 1.9, 96)
+                    endRadius: max(targetIconSize * 1.9, 96)
                 )
                 .allowsHitTesting(false)
             }
@@ -301,18 +299,16 @@ private struct StageSlotCardView: View {
                 slotIndex: slot.index,
                 isDraggingDivider: isDraggingDivider,
                 artImage: art.image,
-                iconSize: iconSize,
+                targetIconSize: targetIconSize,
                 appName: item.appName,
-                windowTitle: showTitle && hasDistinctTitle ? item.title : nil,
+                windowTitle: hasDistinctTitle ? item.title : nil,
                 isMinimized: item.isMinimized,
-                slotW: slotW,
-                slotH: slotH,
-                maxTextWidth: maxTextWidth
+                fallbackSlotSize: targetSlotSize
             )
-            .frame(width: slotW, height: slotH)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .overlay(
-            shape.strokeBorder(StageColors.slotCardBorder, lineWidth: 0.75)
+            shape.strokeBorder(StageColors.slotCardBorder, lineWidth: 0.65)
                 .allowsHitTesting(false)
         )
     }
@@ -356,9 +352,14 @@ private struct StageSlotCardView: View {
                 .strokeBorder(Color.accentColor, lineWidth: 2.2)
                 .allowsHitTesting(false)
         } else if isSelected {
-            shape
-                .strokeBorder(Color.accentColor, lineWidth: 1.75)
-                .allowsHitTesting(false)
+            ZStack {
+                shape
+                    .strokeBorder(Color.accentColor.opacity(0.92), lineWidth: 1.5)
+                shape
+                    .inset(by: 1.5)
+                    .strokeBorder(Color.accentColor.opacity(0.14), lineWidth: 1.0)
+            }
+            .allowsHitTesting(false)
         } else if isMultiSelected {
             shape
                 .strokeBorder(
@@ -378,8 +379,8 @@ private struct StageSlotCardView: View {
             .font(.system(size: 10.5, weight: .semibold, design: .rounded))
             .monospacedDigit()
             .foregroundStyle(isSelected ? .white : StageColors.textSecondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
             .background(
                 badgeShape
                     .fill(isSelected ? Color.accentColor : StageColors.microBadgeBg)
@@ -387,7 +388,7 @@ private struct StageSlotCardView: View {
             .overlay(
                 badgeShape
                     .strokeBorder(
-                        isSelected ? Color.clear : StageColors.microBadgeBorder,
+                        isSelected ? Color.clear : StageColors.slotCardBorder,
                         lineWidth: 0.65
                     )
             )
@@ -443,7 +444,7 @@ private struct StageSlotCardView: View {
             if item != nil {
                 Rectangle()
                     .fill(StageColors.hairline)
-                    .frame(width: 1, height: 12)
+                    .frame(width: 0.5, height: 12)
                     .padding(.horizontal, 2)
 
                 SlotToolIconButton(
@@ -460,13 +461,13 @@ private struct StageSlotCardView: View {
         .padding(.vertical, 3)
         .background(
             RoundedRectangle(cornerRadius: StageMetrics.controlRadius, style: .continuous)
-                .fill(StageColors.microBadgeBg)
+                .fill(StageColors.slotMicroToolbarBg)
         )
         .overlay(
             RoundedRectangle(cornerRadius: StageMetrics.controlRadius, style: .continuous)
-                .strokeBorder(StageColors.microBadgeBorder, lineWidth: 0.75)
+                .strokeBorder(StageColors.slotMicroToolbarBorder, lineWidth: 0.5)
         )
-        .shadow(color: Color.black.opacity(0.12), radius: 4, y: 2)
+        .shadow(color: Color.black.opacity(0.10), radius: 3, y: 1)
     }
 
     // MARK: - 拖拽处理
@@ -498,13 +499,11 @@ private struct StageSlotAppEmblemView: View {
     let slotIndex: Int
     let isDraggingDivider: Bool
     let artImage: NSImage
-    let iconSize: CGFloat
+    let targetIconSize: CGFloat
     let appName: String
     let windowTitle: String?
     let isMinimized: Bool
-    let slotW: CGFloat
-    let slotH: CGFloat
-    let maxTextWidth: CGFloat
+    let fallbackSlotSize: CGSize
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -514,13 +513,11 @@ private struct StageSlotAppEmblemView: View {
             slotIndex: slotIndex,
             isDraggingDivider: isDraggingDivider,
             artImage: artImage,
-            iconSize: iconSize,
+            targetIconSize: targetIconSize,
             appName: appName,
             windowTitle: windowTitle,
             isMinimized: isMinimized,
-            slotW: slotW,
-            slotH: slotH,
-            maxTextWidth: maxTextWidth,
+            fallbackSlotSize: fallbackSlotSize,
             isDark: colorScheme == .dark
         )
         .allowsHitTesting(false)
@@ -532,29 +529,25 @@ private struct StageCALayerEmblemRepresentable: NSViewRepresentable {
     let slotIndex: Int
     let isDraggingDivider: Bool
     let artImage: NSImage
-    let iconSize: CGFloat
+    let targetIconSize: CGFloat
     let appName: String
     let windowTitle: String?
     let isMinimized: Bool
-    let slotW: CGFloat
-    let slotH: CGFloat
-    let maxTextWidth: CGFloat
+    let fallbackSlotSize: CGSize
     let isDark: Bool
 
     func makeNSView(context: Context) -> StageCALayerEmblemHostView {
-        let view = StageCALayerEmblemHostView(frame: NSRect(x: 0, y: 0, width: slotW, height: slotH))
+        let view = StageCALayerEmblemHostView(frame: NSRect(origin: .zero, size: fallbackSlotSize))
         view.apply(
             transition: transition,
             slotIndex: slotIndex,
             isDraggingDivider: isDraggingDivider,
             artImage: artImage,
-            iconSize: iconSize,
+            targetIconSize: targetIconSize,
             appName: appName,
             windowTitle: windowTitle,
             isMinimized: isMinimized,
-            slotSize: CGSize(width: slotW, height: slotH),
-            slotH: slotH,
-            maxTextWidth: maxTextWidth,
+            fallbackSlotSize: fallbackSlotSize,
             isDark: isDark,
             isInitialMount: true
         )
@@ -567,13 +560,11 @@ private struct StageCALayerEmblemRepresentable: NSViewRepresentable {
             slotIndex: slotIndex,
             isDraggingDivider: isDraggingDivider,
             artImage: artImage,
-            iconSize: iconSize,
+            targetIconSize: targetIconSize,
             appName: appName,
             windowTitle: windowTitle,
             isMinimized: isMinimized,
-            slotSize: CGSize(width: slotW, height: slotH),
-            slotH: slotH,
-            maxTextWidth: maxTextWidth,
+            fallbackSlotSize: fallbackSlotSize,
             isDark: isDark,
             isInitialMount: false
         )
@@ -607,19 +598,49 @@ private final class StageCALayerEmblemHostView: NSView {
     private let minimizedPill = PassThroughNSView(frame: .zero)
     private let minimizedLabel = NSTextField(labelWithString: "已最小化")
 
+    private struct ResampledIconKey: Hashable {
+        let imageID: ObjectIdentifier
+        let pixelSize: Int
+    }
+    /// 图标高质量重采样内存缓存（上限 64 条）：切换内置模板时各槽位尺寸在固定几档间来回切，
+    /// 命中 O(1) 缓存可彻底消除点击当帧 2–4 次同步 CPU `CGContext` 缩放尖峰。
+    private static var resampledIconCache: [ResampledIconKey: CGImage] = [:]
+    private static var resampledIconOrder: [ResampledIconKey] = []
+    private static let resampledIconCacheLimit = 64
+
+    private struct TextMeasureKey: Equatable {
+        let appName: String
+        let nameFontSize: CGFloat
+        let windowTitle: String?
+        let titleMaxLines: Int
+        let isMinimized: Bool
+        let widthBucket: Int
+    }
+
+    static func iconSize(for size: CGSize) -> CGFloat {
+        min(max(min(size.width, size.height) * 0.26, 36), 74)
+    }
+
+    private var isViewConfigured: Bool = false
     private var lastArtImage: NSImage?
     private weak var lastRenderedArtImage: NSImage?
     private var lastRenderedIconPixelSize: Int = 0
-    private var lastIconSize: CGFloat = 0
+    private var lastTargetIconSize: CGFloat = 0
     private var lastAppName: String = ""
-    private var lastWindowTitle: String? = nil
+    private var lastRawWindowTitle: String? = nil
+    private var lastAppliedNameFontSize: CGFloat = 0
+    private var lastAppliedWindowTitle: String? = nil
+    private var lastAppliedTitleMaxLines: Int = 0
+    private var lastAppliedTitleVisible: Bool? = nil
     private var lastIsMinimized: Bool = false
-    private var lastSlotH: CGFloat = 0
-    private var lastMaxTextWidth: CGFloat = 0
     private var lastIsDark: Bool? = nil
     private var lastLayoutSize: CGSize = .zero
     private var lastTransitionToken: UInt64? = nil
     private var currentPhase: StageDepthPhase = .presented
+    private var lastTextMeasureKey: TextMeasureKey? = nil
+    private var cachedNameH: CGFloat = 18
+    private var cachedTitleH: CGFloat = 0
+    private var cachedPillSize: CGSize = .zero
 
     override var isFlipped: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -672,6 +693,7 @@ private final class StageCALayerEmblemHostView: NSView {
         minimizedLabel.drawsBackground = false
         minimizedPill.addSubview(minimizedLabel)
         animatedContainer.addSubview(minimizedPill)
+        isViewConfigured = true
     }
 
     @available(*, unavailable)
@@ -695,6 +717,16 @@ private final class StageCALayerEmblemHostView: NSView {
         updateAppearanceColors()
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        guard isViewConfigured else { return }
+        let size = bounds.size
+        guard size.width > 1, size.height > 1 else { return }
+        if lastLayoutSize != size {
+            layoutAnimatedContent(in: size)
+        }
+    }
+
     override func layout() {
         super.layout()
         let size = bounds.size
@@ -709,13 +741,11 @@ private final class StageCALayerEmblemHostView: NSView {
         slotIndex: Int,
         isDraggingDivider: Bool,
         artImage: NSImage,
-        iconSize: CGFloat,
+        targetIconSize: CGFloat,
         appName: String,
         windowTitle: String?,
         isMinimized: Bool,
-        slotSize: CGSize,
-        slotH: CGFloat,
-        maxTextWidth: CGFloat,
+        fallbackSlotSize: CGSize,
         isDark: Bool,
         isInitialMount: Bool
     ) {
@@ -727,48 +757,25 @@ private final class StageCALayerEmblemHostView: NSView {
             needsIconRefresh = true
         }
 
-        if abs(iconSize - lastIconSize) >= 0.25 {
-            lastIconSize = iconSize
-            needsContentLayout = true
+        if abs(targetIconSize - lastTargetIconSize) >= 0.25 {
+            lastTargetIconSize = targetIconSize
             needsIconRefresh = true
         }
 
-        let nameFontSize: CGFloat = slotH >= 150 ? 14 : 12.5
-        let prevNameFontSize: CGFloat = lastSlotH >= 150 ? 14 : 12.5
-        if appName != lastAppName || isInitialMount || nameFontSize != prevNameFontSize {
+        if appName != lastAppName || isInitialMount {
             lastAppName = appName
-            appNameLabel.font = .systemFont(ofSize: nameFontSize, weight: .semibold)
             appNameLabel.stringValue = appName
             needsContentLayout = true
         }
 
-        let titleMaxLines = slotH >= 180 ? 2 : 1
-        let prevTitleMaxLines = lastSlotH >= 180 ? 2 : 1
-        if windowTitle != lastWindowTitle || isInitialMount || titleMaxLines != prevTitleMaxLines {
-            lastWindowTitle = windowTitle
-            if let windowTitle {
-                windowTitleLabel.isHidden = false
-                windowTitleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
-                windowTitleLabel.maximumNumberOfLines = titleMaxLines
-                windowTitleLabel.usesSingleLineMode = (titleMaxLines == 1)
-                windowTitleLabel.lineBreakMode = titleMaxLines == 1 ? .byTruncatingMiddle : .byWordWrapping
-                windowTitleLabel.stringValue = windowTitle
-            } else {
-                windowTitleLabel.isHidden = true
-                windowTitleLabel.stringValue = ""
-            }
+        if windowTitle != lastRawWindowTitle || isInitialMount {
+            lastRawWindowTitle = windowTitle
             needsContentLayout = true
         }
 
         if isMinimized != lastIsMinimized || isInitialMount {
             lastIsMinimized = isMinimized
             minimizedPill.isHidden = !isMinimized
-            needsContentLayout = true
-        }
-
-        if abs(slotH - lastSlotH) >= 0.5 || abs(maxTextWidth - lastMaxTextWidth) >= 0.5 {
-            lastSlotH = slotH
-            lastMaxTextWidth = maxTextWidth
             needsContentLayout = true
         }
 
@@ -782,11 +789,15 @@ private final class StageCALayerEmblemHostView: NSView {
             refreshIconContentsIfNeeded()
         }
 
+        // 切模板 / 分栏等 SwiftUI `withAnimation` 首帧（t=0）会立刻把终态 `fallbackSlotSize`
+        // 传入 `updateNSView`，而此时 `bounds.size` 仍处于上一状态的动画起点；
+        // 必须始终优先按实时插值的 `bounds.size` 排版，避免 t=0 先按终态尺寸在旧 bounds 内
+        // 跳到角落/顶边、下一帧 `layout()` 再拉回中心的抖动。
         let effectiveSize: CGSize
-        if slotSize.width > 1 && slotSize.height > 1 {
-            effectiveSize = slotSize
-        } else if bounds.size.width > 1 && bounds.size.height > 1 {
+        if bounds.size.width > 1 && bounds.size.height > 1 {
             effectiveSize = bounds.size
+        } else if fallbackSlotSize.width > 1 && fallbackSlotSize.height > 1 {
+            effectiveSize = fallbackSlotSize
         } else {
             effectiveSize = CGSize(width: max(20, frame.width), height: max(20, frame.height))
         }
@@ -831,7 +842,7 @@ private final class StageCALayerEmblemHostView: NSView {
     private func refreshIconContentsIfNeeded() {
         guard let artImage = lastArtImage else { return }
         let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
-        let targetPx = max(32, Int((max(24, lastIconSize) * scale).rounded()))
+        let targetPx = max(32, Int((max(24, lastTargetIconSize) * scale).rounded()))
         if lastRenderedArtImage === artImage,
            lastRenderedIconPixelSize == targetPx,
            iconLayer.contents != nil {
@@ -845,7 +856,20 @@ private final class StageCALayerEmblemHostView: NSView {
             if src.width == targetPx && src.height == targetPx {
                 resolvedContents = src
             } else {
-                resolvedContents = Self.resampleIcon(src, targetPixelSize: targetPx) ?? src
+                let cacheKey = ResampledIconKey(imageID: ObjectIdentifier(artImage), pixelSize: targetPx)
+                if let cached = Self.resampledIconCache[cacheKey] {
+                    resolvedContents = cached
+                } else if let resampled = Self.resampleIcon(src, targetPixelSize: targetPx) {
+                    if Self.resampledIconOrder.count >= Self.resampledIconCacheLimit {
+                        let evicted = Self.resampledIconOrder.removeFirst()
+                        Self.resampledIconCache.removeValue(forKey: evicted)
+                    }
+                    Self.resampledIconCache[cacheKey] = resampled
+                    Self.resampledIconOrder.append(cacheKey)
+                    resolvedContents = resampled
+                } else {
+                    resolvedContents = src
+                }
             }
         } else {
             resolvedContents = artImage
@@ -904,36 +928,96 @@ private final class StageCALayerEmblemHostView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let layer = animatedContainer.layer
-        let hasActiveAnim = (layer?.animation(forKey: Self.animTransformKey) != nil)
+        var hasActiveAnim = (layer?.animation(forKey: Self.animTransformKey) != nil)
+        let sizeChanged = animatedContainer.frame.size != size
+        if hasActiveAnim && sizeChanged && currentPhase == .presented {
+            // 开场 0.34s 景深弹簧尚未落定时若立刻切布局/分栏改变槽位尺寸，
+            // 直接收口景深变换，避免基于旧尺寸计算的 `centeredScale` 与新尺寸打架。
+            layer?.removeAnimation(forKey: Self.animTransformKey)
+            layer?.removeAnimation(forKey: Self.animOpacityKey)
+            layer?.transform = CATransform3DIdentity
+            layer?.opacity = 1.0
+            hasActiveAnim = false
+        }
         if !hasActiveAnim {
             layer?.transform = CATransform3DIdentity
         }
-        if animatedContainer.frame.size != size || animatedContainer.frame.origin != .zero {
+        if sizeChanged || animatedContainer.frame.origin != .zero {
             animatedContainer.frame = CGRect(origin: .zero, size: size)
         }
 
         let topPad: CGFloat = 20
         let bottomPad: CGFloat = 10
-        let textW = max(40, min(lastMaxTextWidth, size.width - 24))
-        let iconSz = max(24, lastIconSize)
-
-        let nameSize = appNameLabel.sizeThatFits(NSSize(width: textW, height: 24))
-        let nameH = ceil(max(15, min(22, nameSize.height)))
-
-        var titleH: CGFloat = 0
-        if !windowTitleLabel.isHidden {
-            let maxLines = lastSlotH >= 180 ? 2 : 1
-            let measured = windowTitleLabel.sizeThatFits(NSSize(width: textW, height: maxLines == 2 ? 36 : 18))
-            titleH = ceil(min(maxLines == 2 ? 32 : 16, max(13, measured.height)))
+        let textW = max(40, min(size.width - 24, size.width * 0.82))
+        let iconSz = Self.iconSize(for: size)
+        let pxScale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        @inline(__always) func snap(_ value: CGFloat) -> CGFloat {
+            (value * pxScale).rounded() / pxScale
         }
 
-        var pillSize = CGSize.zero
-        if !minimizedPill.isHidden {
-            let labelSize = minimizedLabel.sizeThatFits(NSSize(width: textW, height: 18))
-            pillSize = CGSize(width: ceil(labelSize.width) + 14, height: ceil(labelSize.height) + 4)
+        let nameFontSize: CGFloat = size.height >= 150 ? 14 : 12.5
+        if abs(nameFontSize - lastAppliedNameFontSize) >= 0.1 {
+            lastAppliedNameFontSize = nameFontSize
+            appNameLabel.font = .systemFont(ofSize: nameFontSize, weight: .semibold)
         }
 
-        var totalH = iconSz + 8 + nameH
+        let showTitle = size.height >= 112 && size.width >= 120
+        let effectiveTitle: String? = showTitle ? lastRawWindowTitle : nil
+        let titleMaxLines = size.height >= 180 ? 2 : 1
+        let titleVisible = (effectiveTitle != nil)
+        if lastAppliedTitleVisible != titleVisible
+            || lastAppliedWindowTitle != effectiveTitle
+            || (titleVisible && lastAppliedTitleMaxLines != titleMaxLines) {
+            lastAppliedTitleVisible = titleVisible
+            lastAppliedWindowTitle = effectiveTitle
+            if let effectiveTitle {
+                lastAppliedTitleMaxLines = titleMaxLines
+                windowTitleLabel.isHidden = false
+                windowTitleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+                windowTitleLabel.maximumNumberOfLines = titleMaxLines
+                windowTitleLabel.usesSingleLineMode = (titleMaxLines == 1)
+                windowTitleLabel.lineBreakMode = titleMaxLines == 1 ? .byTruncatingMiddle : .byWordWrapping
+                windowTitleLabel.stringValue = effectiveTitle
+            } else {
+                windowTitleLabel.isHidden = true
+                windowTitleLabel.stringValue = ""
+            }
+        }
+
+        let measureKey = TextMeasureKey(
+            appName: lastAppName,
+            nameFontSize: nameFontSize,
+            windowTitle: effectiveTitle,
+            titleMaxLines: titleMaxLines,
+            isMinimized: minimizedPill.isHidden ? false : lastIsMinimized,
+            widthBucket: Int((textW / 12.0).rounded())
+        )
+        if lastTextMeasureKey != measureKey {
+            lastTextMeasureKey = measureKey
+            let nameSize = appNameLabel.sizeThatFits(NSSize(width: textW, height: 24))
+            cachedNameH = ceil(max(15, min(22, nameSize.height)))
+
+            if !windowTitleLabel.isHidden {
+                let measured = windowTitleLabel.sizeThatFits(NSSize(width: textW, height: titleMaxLines == 2 ? 36 : 18))
+                cachedTitleH = ceil(min(titleMaxLines == 2 ? 32 : 16, max(13, measured.height)))
+            } else {
+                cachedTitleH = 0
+            }
+
+            if !minimizedPill.isHidden {
+                let labelSize = minimizedLabel.sizeThatFits(NSSize(width: textW, height: 18))
+                cachedPillSize = CGSize(width: ceil(labelSize.width) + 14, height: ceil(labelSize.height) + 4)
+            } else {
+                cachedPillSize = .zero
+            }
+        }
+        let nameH = cachedNameH
+        let titleH = cachedTitleH
+        let pillSize = cachedPillSize
+        let snappedIconSz = snap(iconSz)
+        let snappedTextW = snap(textW)
+
+        var totalH = snappedIconSz + 8 + nameH
         if titleH > 0 { totalH += 3 + titleH }
         if pillSize.height > 0 { totalH += 8 + pillSize.height }
 
@@ -945,31 +1029,31 @@ private final class StageCALayerEmblemHostView: NSView {
         // 非翻转坐标：从上往下依次摆放 图标 → 应用名 → 窗口标题 → 已最小化胶囊
         var cursorTop = stackTopY
 
-        let iconBottom = (cursorTop - iconSz).rounded()
+        let iconBottom = snap(cursorTop - snappedIconSz)
         iconView.frame = CGRect(
-            x: (midX - iconSz * 0.5).rounded(),
+            x: snap(midX - snappedIconSz * 0.5),
             y: iconBottom,
-            width: iconSz,
-            height: iconSz
+            width: snappedIconSz,
+            height: snappedIconSz
         )
         cursorTop = iconBottom - 8
 
-        let nameBottom = (cursorTop - nameH).rounded()
+        let nameBottom = snap(cursorTop - nameH)
         appNameLabel.frame = CGRect(
-            x: (midX - textW * 0.5).rounded(),
+            x: snap(midX - snappedTextW * 0.5),
             y: nameBottom,
-            width: textW.rounded(),
+            width: snappedTextW,
             height: nameH
         )
         cursorTop = nameBottom
 
         if titleH > 0 {
             cursorTop -= 3
-            let titleBottom = (cursorTop - titleH).rounded()
+            let titleBottom = snap(cursorTop - titleH)
             windowTitleLabel.frame = CGRect(
-                x: (midX - textW * 0.5).rounded(),
+                x: snap(midX - snappedTextW * 0.5),
                 y: titleBottom,
-                width: textW.rounded(),
+                width: snappedTextW,
                 height: titleH
             )
             cursorTop = titleBottom
@@ -977,9 +1061,9 @@ private final class StageCALayerEmblemHostView: NSView {
 
         if pillSize.height > 0 {
             cursorTop -= 8
-            let pillBottom = (cursorTop - pillSize.height).rounded()
+            let pillBottom = snap(cursorTop - pillSize.height)
             minimizedPill.frame = CGRect(
-                x: (midX - pillSize.width * 0.5).rounded(),
+                x: snap(midX - pillSize.width * 0.5),
                 y: pillBottom,
                 width: pillSize.width,
                 height: pillSize.height
@@ -1171,7 +1255,7 @@ private struct SlotToolIconButton: View {
             Image(systemName: systemImage)
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(foregroundColor)
-                .frame(width: 22, height: 20)
+                .frame(width: 24, height: 22)
                 .background(
                     buttonShape
                         .fill(backgroundColor)
@@ -1791,7 +1875,7 @@ private struct StageOuterEdgeOnboardingTip: View {
         .padding(.trailing, 5)
         .frame(height: 30)
         .background(shape.fill(.regularMaterial))
-        .overlay(shape.strokeBorder(StageColors.hairline, lineWidth: 0.75))
+        .overlay(shape.strokeBorder(StageColors.hairline, lineWidth: 0.5))
         .shadow(color: Color.black.opacity(0.16), radius: 6, x: 0, y: 2)
     }
 }
@@ -1828,7 +1912,7 @@ private struct StageOuterEdgeActionPill: View {
             .overlay(
                 shape.strokeBorder(
                     isHighlighted ? Color.accentColor.opacity(0.62) : StageColors.hairline,
-                    lineWidth: 0.75
+                    lineWidth: 0.5
                 )
             )
             .shadow(color: Color.black.opacity(0.16), radius: 5, x: 0, y: 2)
@@ -1861,7 +1945,7 @@ private struct StageOuterEdgeDropLabelPill: View {
                 .overlay(shape.fill(Color.accentColor.opacity(0.10)))
         }
         .overlay(
-            shape.strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 0.75)
+            shape.strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 0.5)
         )
         .shadow(color: Color.black.opacity(0.14), radius: 4, x: 0, y: 1.5)
     }

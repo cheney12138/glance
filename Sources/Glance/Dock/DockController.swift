@@ -2531,6 +2531,7 @@ final class DockController: ObservableObject {
             return
         }
         if isTraceEnabled { glog("[Dock] 收起: \(reason)") }
+        Haptics.cancelPending()
         cancelPendingPeekSlotResolve()
         pendingHandoffBundleID = nil
         handoffHiddenBundleID = nil

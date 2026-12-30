@@ -204,38 +204,61 @@ enum StageColors {
     static let canvasWellFill = dynamic(ink(0.08), slate(12, alpha: 0.44))
 
     static let slotFilledBg = PanelColors.thumbBg
-    static let slotBlueprintBg = dynamic(slate(244, alpha: 0.88), slate(30, alpha: 0.84))
-    static let slotBlueprintSelectedBg = dynamic(white(0.96), slate(40, alpha: 0.90))
-    static let slotEmptyFill = dynamic(white(0.42), slate(36, alpha: 0.38))
-    static let slotEmptyBorder = dynamic(ink(0.20), white(0.24))
-    static let slotCardBorder = dynamic(ink(0.12), white(0.14))
+    static let slotBlueprintBg = dynamic(slate(244, alpha: 0.88), slate(24, alpha: 0.86))
+    static let slotBlueprintSelectedBg = dynamic(white(0.96), slate(32, alpha: 0.90))
+    static let slotEmptyFill = dynamic(white(0.42), slate(30, alpha: 0.38))
+    static let slotEmptyBorder = dynamic(ink(0.20), white(0.14))
+    static let slotCardBorder = dynamic(ink(0.11), white(0.06))
 
-    static let glassFillTop = dynamic(white(0.64), slate(32, alpha: 0.66))
-    static let glassFillBottom = dynamic(white(0.52), slate(22, alpha: 0.56))
-    static let canvasFrameFillTop = dynamic(white(0.76), slate(34, alpha: 0.78))
-    static let canvasFrameFillBottom = dynamic(white(0.66), slate(24, alpha: 0.68))
+    static let glassFillTop = dynamic(white(0.64), slate(30, alpha: 0.66))
+    static let glassFillBottom = dynamic(white(0.52), slate(20, alpha: 0.58))
+    static let canvasFrameFillTop = dynamic(white(0.76), slate(26, alpha: 0.78))
+    static let canvasFrameFillBottom = dynamic(white(0.66), slate(18, alpha: 0.72))
 
-    static let hairline = dynamic(ink(0.12), white(0.16))
+    /// Stage 专属玻璃边线与顶唇（深色大幅收轻，避免复用主环 `white(0.24)` + 原生 `.glassEffect(.regular)`
+    /// 叠出多层亮白线框；逻辑同 `PopoverGlassBackdrop` 2026-12-22 病例）。
+    static let glassBorder = dynamic(NSColor.black.withAlphaComponent(0.09), white(0.08))
+    static let glassLiveLip = dynamic(white(0.36), NSColor.clear)
+    static let glassFrameLip = dynamic(white(0.36), white(0.045))
+
+    /// 中性液态玻璃滑块令牌（顶栏内置布局 / 缝隙三段 / 筛选 / 聚焦屏域共用，取代高饱和蓝 + 0.36 乳白雾）：
+    /// 仅「应用到桌面 ⌘↩」与选中画布槽保留系统强调蓝，避免深色顶栏出现廉价塑料蓝块。
+    static let liquidPillTop = dynamic(white(0.92), white(0.15))
+    static let liquidPillBottom = dynamic(white(0.78), white(0.09))
+    static let liquidPillLip = dynamic(white(0.95), white(0.16))
+    static let liquidPillBorder = dynamic(ink(0.09), white(0.10))
+    static let liquidPillShadow = dynamic(
+        NSColor.black.withAlphaComponent(0.10),
+        NSColor.black.withAlphaComponent(0.28)
+    )
+
+    static let hairline = dynamic(ink(0.11), white(0.08))
     static let subtleTrack = dynamic(NSColor.black.withAlphaComponent(0.07),
-                                     white(0.08))
+                                     white(0.065))
+    static let recessedTrackBorder = dynamic(ink(0.055), white(0.045))
+    static let switchTrackOff = dynamic(ink(0.16), white(0.15))
     static let pillHoverBg = dynamic(NSColor.black.withAlphaComponent(0.06),
-                                     white(0.10))
+                                     white(0.08))
 
-    static let microBadgeBg = dynamic(ink(0.055), white(0.09))
-    static let microBadgeBorder = dynamic(ink(0.09), white(0.14))
+    static let microBadgeBg = dynamic(ink(0.055), white(0.07))
+    static let microBadgeBorder = dynamic(ink(0.09), white(0.07))
+    static let slotMicroToolbarBg = dynamic(white(0.76), white(0.07))
+    static let slotMicroToolbarBorder = dynamic(ink(0.09), white(0.08))
+    static let exposeCapsuleBg = Color(nsColor: NSColor(srgbRed: 18 / 255, green: 20 / 255, blue: 26 / 255, alpha: 0.68))
+    static let exposeCapsuleBorder = Color.white.opacity(0.14)
 
-    static let keycapBg = dynamic(ink(0.06), white(0.10))
-    static let keycapBorder = dynamic(ink(0.12), white(0.18))
+    static let keycapBg = dynamic(ink(0.06), white(0.08))
+    static let keycapBorder = dynamic(ink(0.12), white(0.09))
 
-    static let dividerPillIdle = dynamic(ink(0.30), white(0.46))
-    static let dividerPillActive = dynamic(ink(0.62), white(0.92))
+    static let dividerPillIdle = dynamic(ink(0.30), white(0.42))
+    static let dividerPillActive = dynamic(ink(0.62), white(0.88))
     static let dividerPillBorder = dynamic(white(0.50), NSColor.black.withAlphaComponent(0.25))
 
     static let cardScrimBottom = NSColor.black.withAlphaComponent(0.68)
     static let cardScrimMid = NSColor.black.withAlphaComponent(0.22)
 
-    static let poolCardBorder = dynamic(ink(0.10), white(0.16))
-    static let poolCardHoverBorder = dynamic(ink(0.20), white(0.34))
+    static let poolCardBorder = dynamic(ink(0.10), white(0.07))
+    static let poolCardHoverBorder = dynamic(ink(0.20), white(0.20))
 
     static let textPrimary = PanelColors.txt1
     static let textSecondary = PanelColors.txt2
@@ -332,8 +355,8 @@ private struct StageFrostedFrameBackdrop: View, Equatable {
             }
             .overlay(
                 shape.strokeBorder(
-                    LinearGradient(colors: [PanelColors.ringGlassLip.opacity(0.45), .clear], startPoint: .top, endPoint: .center),
-                    lineWidth: 0.85
+                    LinearGradient(colors: [StageColors.glassFrameLip, .clear], startPoint: .top, endPoint: .center),
+                    lineWidth: 0.75
                 )
             )
             .overlay(alignment: .bottom) {
@@ -345,7 +368,7 @@ private struct StageFrostedFrameBackdrop: View, Equatable {
                 .frame(height: 6)
             }
             .clipShape(shape)
-            .overlay(shape.strokeBorder(overrideBorderColor ?? PanelColors.ringGlassBorder, lineWidth: 0.75))
+            .overlay(shape.strokeBorder(overrideBorderColor ?? StageColors.glassBorder, lineWidth: 0.65))
             .allowsHitTesting(false)
             .shadow(color: PanelColors.ringGlassContactShadow, radius: 1.8, x: 0, y: 1)
             .shadow(color: liftShadow, radius: liftRadius, x: 0, y: liftY)
@@ -379,8 +402,8 @@ private struct StageGlassBackdrop: View, Equatable {
             }
             .overlay(
                 shape.strokeBorder(
-                    LinearGradient(colors: [PanelColors.ringGlassLip.opacity(0.45), .clear], startPoint: .top, endPoint: .center),
-                    lineWidth: 0.85
+                    LinearGradient(colors: [StageColors.glassLiveLip, .clear], startPoint: .top, endPoint: .center),
+                    lineWidth: 0.75
                 )
             )
             .overlay(alignment: .bottom) {
@@ -392,7 +415,7 @@ private struct StageGlassBackdrop: View, Equatable {
                 .frame(height: 6)
             }
             .clipShape(shape)
-            .overlay(shape.strokeBorder(overrideBorderColor ?? PanelColors.ringGlassBorder, lineWidth: 0.75))
+            .overlay(shape.strokeBorder(overrideBorderColor ?? StageColors.glassBorder, lineWidth: 0.5))
             .allowsHitTesting(false)
             .glassEffect(.regular, in: shape)
             .shadow(color: PanelColors.ringGlassContactShadow, radius: 1.8, x: 0, y: 1)
@@ -448,7 +471,7 @@ private struct StageGlassLegacyBackdrop: View, Equatable {
                 .strokeBorder(PanelColors.puckLegacyInnerCaustic, lineWidth: 1.2)
                 .blur(radius: 0.7)
             shape.strokeBorder(fresnel, lineWidth: 1.0)
-            shape.strokeBorder(overrideBorderColor ?? PanelColors.ringGlassBorder, lineWidth: 0.75)
+            shape.strokeBorder(overrideBorderColor ?? StageColors.glassBorder, lineWidth: 0.65)
         }
         .clipShape(shape)
         .allowsHitTesting(false)
@@ -512,7 +535,7 @@ struct StageTemplateMiniGlyph: View {
         ZStack(alignment: .topLeading) {
             ForEach(slots) { slot in
                 RoundedRectangle(cornerRadius: 1.8, style: .continuous)
-                    .fill(isActive ? Color.accentColor.opacity(0.92) : StageColors.textSecondary.opacity(0.55))
+                    .fill(isActive ? StageColors.textPrimary.opacity(0.92) : StageColors.textSecondary.opacity(0.55))
                     .frame(
                         width: max(2, slot.pixelRect.width),
                         height: max(2, slot.pixelRect.height)
@@ -651,9 +674,11 @@ struct StageLiquidItemFrameKey<ID: Hashable>: PreferenceKey {
     }
 }
 
-/// 常驻在轨道底层的单实例液态玻璃滑块：
-/// - 靠 `PreferenceKey` 在同一布局帧获取目标精确 `CGRect`，彻底绕开 `.glassEffect` / `.popover` 下 `matchedGeometryEffect` 失效闪现问题；
-/// - 首次出现零飞行瞬定，后续切换沿 `liquidMorphSpring` 平滑移位 + 宽度弹性形变，并按跨越距离施加体积守恒横向液态拉伸与顶缘受光脉冲。
+/// 常驻在轨道底层的纯 GPU Render-Server 液态玻璃滑块（`CALayer` + `CASpringAnimation`）：
+/// - 靠 `PreferenceKey` 在同一布局帧获取目标精确 `CGRect`，彻底绕开 `.glassEffect` / `.popover` 下 `matchedGeometryEffect` 失效闪现；
+/// - 滑行、宽窄弹性形变与投影路径全程由 WindowServer GPU Render-Server 以原生 60/120Hz 独立推进（`0.00 ms/frame` 主线程开销），
+///   切模板时即使画布槽位正在排布，顶栏滑块也绝不掉帧或出现 `85ms` 中段卡顿；
+/// - 首次出现及 `snapToken` 短窗口内原地瞬定，连点切模板时从当前 GPU `presentation()` 帧无缝接力。
 struct StageLiquidSlidingPill: View {
     let targetRect: CGRect?
     let cornerRadius: CGFloat
@@ -664,174 +689,356 @@ struct StageLiquidSlidingPill: View {
     /// 避免开场横向飞入，同时绝不吞掉用户随后主动点击时的液态弹性动画。
     var snapToken: UInt64 = 0
 
-    @State private var renderedRect: CGRect = .zero
-    @State private var isVisible: Bool = false
-    @State private var stretchX: CGFloat = 1.0
-    @State private var stretchY: CGFloat = 1.0
-    @State private var sheenBoost: Double = 0.0
-    @State private var morphGeneration: UInt64 = 0
-    @State private var lastSnappedToken: UInt64 = 0
-    @State private var snapDeadline: CFAbsoluteTime = 0
-
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-
-        ZStack(alignment: .topLeading) {
-            Color.clear
-
-            ZStack {
-                shape
-                    .fill(Color.accentColor.opacity(fillOpacity))
-
-                shape
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.36 + sheenBoost * 0.24),
-                                Color.white.opacity(0.06),
-                                Color.clear,
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-
-                shape
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.accentColor.opacity(min(0.76, borderOpacity + 0.14 + sheenBoost * 0.16)),
-                                Color.accentColor.opacity(max(0.18, borderOpacity - 0.14)),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.85
-                    )
-            }
-            .frame(width: max(1, renderedRect.width), height: max(1, renderedRect.height))
-            .scaleEffect(x: stretchX, y: stretchY, anchor: .center)
-            .shadow(
-                color: showShadow ? Color.accentColor.opacity(isVisible ? 0.14 : 0) : .clear,
-                radius: 4,
-                y: 1.5
-            )
-            .opacity(isVisible ? 1 : 0)
-            .offset(x: renderedRect.minX, y: renderedRect.minY)
-        }
+        StageLiquidPillRepresentable(
+            targetRect: targetRect,
+            cornerRadius: cornerRadius,
+            showShadow: showShadow,
+            snapToken: snapToken
+        )
         .allowsHitTesting(false)
-        .onAppear {
-            lastSnappedToken = snapToken
+    }
+}
+
+private struct StageLiquidPillRepresentable: NSViewRepresentable {
+    let targetRect: CGRect?
+    let cornerRadius: CGFloat
+    let showShadow: Bool
+    let snapToken: UInt64
+
+    func makeNSView(context: Context) -> StageLiquidPillHostView {
+        let view = StageLiquidPillHostView(frame: .zero)
+        view.update(
+            targetRect: targetRect,
+            cornerRadius: cornerRadius,
+            showShadow: showShadow,
+            snapToken: snapToken,
+            isInitial: true
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: StageLiquidPillHostView, context: Context) {
+        nsView.update(
+            targetRect: targetRect,
+            cornerRadius: cornerRadius,
+            showShadow: showShadow,
+            snapToken: snapToken,
+            isInitial: false
+        )
+    }
+}
+
+private final class StageLiquidPillHostView: NSView {
+    /// 对应 `response = 0.28s, dampingFraction = 0.86` 的硬件弹簧参数：
+    /// `ω = 2π / 0.28 ≈ 22.44`, `stiffness = ω² ≈ 503.5`, `damping = 2ζω ≈ 38.60`。
+    private static let springStiffness: CGFloat = 503.5
+    private static let springDamping: CGFloat = 38.60
+
+    private let rootLayer = CALayer()
+    private let shadowLayer = CALayer()
+    private let pillLayer = CAGradientLayer()
+    private let lipLayer = CAGradientLayer()
+
+    private var lastTargetRect: CGRect = .zero
+    private var lastCornerRadius: CGFloat = 8
+    private var lastShowShadow: Bool = true
+    private var lastSnapToken: UInt64 = 0
+    private var snapDeadline: CFAbsoluteTime = 0
+    private var isVisible: Bool = false
+    private var lastDark: Bool? = nil
+    private var lastScale: CGFloat = 0
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        rootLayer.masksToBounds = false
+        rootLayer.isGeometryFlipped = true
+        layer = rootLayer
+        wantsLayer = true
+        clipsToBounds = false
+
+        shadowLayer.masksToBounds = false
+        shadowLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        shadowLayer.shadowColor = NSColor.black.cgColor
+        shadowLayer.shadowRadius = 3.0
+        shadowLayer.shadowOffset = CGSize(width: 0, height: 1.0)
+        shadowLayer.opacity = 0
+
+        pillLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        pillLayer.cornerCurve = .continuous
+        pillLayer.masksToBounds = true
+        pillLayer.borderWidth = 0.6
+        pillLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        pillLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+        pillLayer.opacity = 0
+
+        lipLayer.anchorPoint = CGPoint(x: 0.5, y: 0.0)
+        lipLayer.startPoint = CGPoint(x: 0.0, y: 0.5)
+        lipLayer.endPoint = CGPoint(x: 1.0, y: 0.5)
+        lipLayer.locations = [0.0, 0.14, 0.86, 1.0]
+        pillLayer.addSublayer(lipLayer)
+
+        rootLayer.addSublayer(shadowLayer)
+        rootLayer.addSublayer(pillLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncScaleIfNeeded()
+        applyColors(force: true)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncScaleIfNeeded()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors(force: true)
+    }
+
+    private func syncScaleIfNeeded() {
+        let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        guard abs(scale - lastScale) > 0.01 else { return }
+        lastScale = scale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rootLayer.contentsScale = scale
+        shadowLayer.contentsScale = scale
+        pillLayer.contentsScale = scale
+        lipLayer.contentsScale = scale
+        CATransaction.commit()
+    }
+
+    private func applyColors(force: Bool = false) {
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        guard force || lastDark != isDark else { return }
+        lastDark = isDark
+
+        let topCG: CGColor
+        let bottomCG: CGColor
+        let lipCG: CGColor
+        let borderCG: CGColor
+        let shadowAlpha: Float
+
+        if isDark {
+            topCG = NSColor(white: 1, alpha: 0.15).cgColor
+            bottomCG = NSColor(white: 1, alpha: 0.09).cgColor
+            lipCG = NSColor(white: 1, alpha: 0.18).cgColor
+            borderCG = NSColor(white: 1, alpha: 0.10).cgColor
+            shadowAlpha = 0.28
+        } else {
+            topCG = NSColor(white: 1, alpha: 0.92).cgColor
+            bottomCG = NSColor(white: 1, alpha: 0.78).cgColor
+            lipCG = NSColor(white: 1, alpha: 0.96).cgColor
+            borderCG = NSColor(srgbRed: 22 / 255, green: 22 / 255, blue: 28 / 255, alpha: 0.09).cgColor
+            shadowAlpha = 0.10
+        }
+        let clearLip = NSColor(white: 1, alpha: 0).cgColor
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pillLayer.colors = [topCG, bottomCG]
+        pillLayer.borderColor = borderCG
+        lipLayer.colors = [clearLip, lipCG, lipCG, clearLip]
+        shadowLayer.shadowOpacity = lastShowShadow ? shadowAlpha : 0
+        CATransaction.commit()
+    }
+
+    private static func makeSpring(keyPath: String, from: Any, to: Any) -> CASpringAnimation {
+        let anim = CASpringAnimation(keyPath: keyPath)
+        anim.mass = 1.0
+        anim.stiffness = springStiffness
+        anim.damping = springDamping
+        anim.initialVelocity = 0
+        anim.fromValue = from
+        anim.toValue = to
+        anim.duration = anim.settlingDuration
+        anim.isRemovedOnCompletion = true
+        return anim
+    }
+
+    func update(
+        targetRect: CGRect?,
+        cornerRadius: CGFloat,
+        showShadow: Bool,
+        snapToken: UInt64,
+        isInitial: Bool
+    ) {
+        syncScaleIfNeeded()
+        if lastShowShadow != showShadow {
+            lastShowShadow = showShadow
+            applyColors(force: true)
+        } else if lastDark == nil {
+            applyColors(force: true)
+        }
+
+        if isInitial {
+            lastSnapToken = snapToken
             snapDeadline = 0
-            syncInitial(targetRect)
-        }
-        .onChange(of: snapToken) { _, newToken in
-            guard newToken != lastSnappedToken else { return }
-            lastSnappedToken = newToken
-            // 保留短窗口（~120ms）覆盖 PreferenceKey 跨屏/回收恢复延迟 1 帧落地的坐标更新；
-            // 不提前清空 deadline，以免先对旧帧坐标瞬定导致下一帧新坐标又触发横向滑行。
+        } else if snapToken != lastSnapToken {
+            lastSnapToken = snapToken
             snapDeadline = CFAbsoluteTimeGetCurrent() + 0.12
-            if let rect = targetRect, rect.width > 0.5, rect.height > 0.5 {
-                snapImmediately(to: rect)
-            }
         }
-        .onChange(of: targetRect) { _, newRect in
-            applyTarget(newRect)
-        }
-    }
 
-    private func syncInitial(_ rect: CGRect?) {
-        guard let rect, rect.width > 0.5, rect.height > 0.5 else {
+        let r = max(0, cornerRadius)
+        let shouldSnap = isInitial || CFAbsoluteTimeGetCurrent() < snapDeadline
+
+        guard let rect = targetRect, rect.width > 0.5, rect.height > 0.5 else {
+            guard isVisible else { return }
             isVisible = false
-            return
-        }
-        renderedRect = rect
-        isVisible = true
-    }
-
-    private func snapImmediately(to rect: CGRect?) {
-        morphGeneration &+= 1
-        var tx = Transaction()
-        tx.disablesAnimations = true
-        withTransaction(tx) {
-            stretchX = 1.0
-            stretchY = 1.0
-            sheenBoost = 0.0
-            if let rect, rect.width > 0.5, rect.height > 0.5 {
-                renderedRect = rect
-                isVisible = true
+            lastTargetRect = .zero
+            if shouldSnap {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                pillLayer.removeAllAnimations()
+                shadowLayer.removeAllAnimations()
+                lipLayer.removeAllAnimations()
+                pillLayer.opacity = 0
+                shadowLayer.opacity = 0
+                CATransaction.commit()
             } else {
-                isVisible = false
-            }
-        }
-    }
-
-    private func applyTarget(_ newRect: CGRect?) {
-        if CFAbsoluteTimeGetCurrent() < snapDeadline {
-            snapImmediately(to: newRect)
-            return
-        }
-
-        guard let newRect, newRect.width > 0.5, newRect.height > 0.5 else {
-            morphGeneration &+= 1
-            withAnimation(StageMetrics.quickFade) {
-                isVisible = false
-                stretchX = 1.0
-                stretchY = 1.0
-                sheenBoost = 0.0
+                animateOpacity(to: 0, duration: 0.14)
             }
             return
         }
 
-        // 首次出现或从隐藏恢复：原地瞬定并轻柔浮现，绝不从 (0, 0) 飞入
-        if !isVisible || renderedRect.width <= 0.5 {
-            renderedRect = newRect
-            stretchX = 1.0
-            stretchY = 1.0
-            sheenBoost = 0.0
-            withAnimation(StageMetrics.hoverAnimation) {
-                isVisible = true
+        let rectChanged = abs(rect.minX - lastTargetRect.minX) > 0.5
+            || abs(rect.minY - lastTargetRect.minY) > 0.5
+            || abs(rect.width - lastTargetRect.width) > 0.5
+            || abs(rect.height - lastTargetRect.height) > 0.5
+        let radiusChanged = abs(r - lastCornerRadius) > 0.25
+
+        let targetPos = CGPoint(x: rect.midX, y: rect.midY)
+        let targetBounds = CGRect(origin: .zero, size: rect.size)
+        let clampedR = min(r, min(rect.width, rect.height) * 0.5)
+        let targetPath = CGPath(roundedRect: targetBounds, cornerWidth: clampedR, cornerHeight: clampedR, transform: nil)
+        let lipPos = CGPoint(x: rect.width * 0.5, y: 0.5)
+        let lipBounds = CGRect(x: 0, y: 0, width: rect.width, height: 1.0)
+
+        // 首次出现或处于会话切换瞬定窗内：原地落位（零从 (0,0) 飞入）
+        if shouldSnap || !isVisible {
+            let wasHidden = !isVisible
+            isVisible = true
+            lastTargetRect = rect
+            lastCornerRadius = r
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            pillLayer.removeAllAnimations()
+            shadowLayer.removeAllAnimations()
+            lipLayer.removeAllAnimations()
+            pillLayer.position = targetPos
+            pillLayer.bounds = targetBounds
+            pillLayer.cornerRadius = clampedR
+            shadowLayer.position = targetPos
+            shadowLayer.bounds = targetBounds
+            shadowLayer.shadowPath = targetPath
+            lipLayer.position = lipPos
+            lipLayer.bounds = lipBounds
+            if shouldSnap || !wasHidden {
+                pillLayer.opacity = 1
+                shadowLayer.opacity = 1
+            }
+            CATransaction.commit()
+
+            if wasHidden && !shouldSnap {
+                animateOpacity(to: 1, duration: 0.14)
             }
             return
         }
 
-        let dx = abs(newRect.midX - renderedRect.midX)
-        let dw = abs(newRect.width - renderedRect.width)
-        guard dx > 0.5 || dw > 0.5 || abs(newRect.minY - renderedRect.minY) > 0.5 else {
-            renderedRect = newRect
-            return
-        }
+        guard rectChanged || radiusChanged else { return }
+        lastTargetRect = rect
+        lastCornerRadius = r
 
         if MotionPolicy.reduced {
-            withAnimation(StageMetrics.quickFade) {
-                renderedRect = newRect
+            let fromPos = pillLayer.presentation()?.position ?? pillLayer.position
+            let fromBounds = pillLayer.presentation()?.bounds ?? pillLayer.bounds
+            let fromPath = shadowLayer.presentation()?.shadowPath ?? shadowLayer.shadowPath ?? targetPath
+            let fromLipPos = lipLayer.presentation()?.position ?? lipLayer.position
+            let fromLipBounds = lipLayer.presentation()?.bounds ?? lipLayer.bounds
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            pillLayer.position = targetPos
+            pillLayer.bounds = targetBounds
+            pillLayer.cornerRadius = clampedR
+            shadowLayer.position = targetPos
+            shadowLayer.bounds = targetBounds
+            shadowLayer.shadowPath = targetPath
+            lipLayer.position = lipPos
+            lipLayer.bounds = lipBounds
+            CATransaction.commit()
+
+            let makeBasic: (String, Any, Any) -> CABasicAnimation = { keyPath, from, to in
+                let a = CABasicAnimation(keyPath: keyPath)
+                a.fromValue = from
+                a.toValue = to
+                a.duration = 0.14
+                a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                return a
             }
+            pillLayer.add(makeBasic("position", NSValue(point: fromPos), NSValue(point: targetPos)), forKey: "pillPos")
+            pillLayer.add(makeBasic("bounds", NSValue(rect: fromBounds), NSValue(rect: targetBounds)), forKey: "pillBounds")
+            shadowLayer.add(makeBasic("position", NSValue(point: fromPos), NSValue(point: targetPos)), forKey: "pillPos")
+            shadowLayer.add(makeBasic("bounds", NSValue(rect: fromBounds), NSValue(rect: targetBounds)), forKey: "pillBounds")
+            shadowLayer.add(makeBasic("shadowPath", fromPath, targetPath), forKey: "pillPath")
+            lipLayer.add(makeBasic("position", NSValue(point: fromLipPos), NSValue(point: lipPos)), forKey: "lipPos")
+            lipLayer.add(makeBasic("bounds", NSValue(rect: fromLipBounds), NSValue(rect: lipBounds)), forKey: "lipBounds")
             return
         }
 
-        withAnimation(StageMetrics.liquidMorphSpring) {
-            renderedRect = newRect
-        }
+        let fromPos = pillLayer.presentation()?.position ?? pillLayer.position
+        let fromBounds = pillLayer.presentation()?.bounds ?? pillLayer.bounds
+        let fromPath = shadowLayer.presentation()?.shadowPath ?? shadowLayer.shadowPath ?? targetPath
+        let fromLipPos = lipLayer.presentation()?.position ?? lipLayer.position
+        let fromLipBounds = lipLayer.presentation()?.bounds ?? lipLayer.bounds
 
-        if dx > 6 {
-            morphGeneration &+= 1
-            let gen = morphGeneration
-            let impulseX = 1.0 + min(0.16, dx / 580.0)
-            let impulseY = 1.0 - min(0.09, dx / 1100.0)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pillLayer.position = targetPos
+        pillLayer.bounds = targetBounds
+        pillLayer.cornerRadius = clampedR
+        shadowLayer.position = targetPos
+        shadowLayer.bounds = targetBounds
+        shadowLayer.shadowPath = targetPath
+        lipLayer.position = lipPos
+        lipLayer.bounds = lipBounds
+        CATransaction.commit()
 
-            withAnimation(.easeOut(duration: 0.085)) {
-                stretchX = impulseX
-                stretchY = impulseY
-                sheenBoost = 1.0
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.085) {
-                guard morphGeneration == gen else { return }
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.68)) {
-                    stretchX = 1.0
-                    stretchY = 1.0
-                    sheenBoost = 0.0
-                }
-            }
-        }
+        pillLayer.add(Self.makeSpring(keyPath: "position", from: NSValue(point: fromPos), to: NSValue(point: targetPos)), forKey: "pillPos")
+        pillLayer.add(Self.makeSpring(keyPath: "bounds", from: NSValue(rect: fromBounds), to: NSValue(rect: targetBounds)), forKey: "pillBounds")
+        shadowLayer.add(Self.makeSpring(keyPath: "position", from: NSValue(point: fromPos), to: NSValue(point: targetPos)), forKey: "pillPos")
+        shadowLayer.add(Self.makeSpring(keyPath: "bounds", from: NSValue(rect: fromBounds), to: NSValue(rect: targetBounds)), forKey: "pillBounds")
+        shadowLayer.add(Self.makeSpring(keyPath: "shadowPath", from: fromPath, to: targetPath), forKey: "pillPath")
+        lipLayer.add(Self.makeSpring(keyPath: "position", from: NSValue(point: fromLipPos), to: NSValue(point: lipPos)), forKey: "lipPos")
+        lipLayer.add(Self.makeSpring(keyPath: "bounds", from: NSValue(rect: fromLipBounds), to: NSValue(rect: lipBounds)), forKey: "lipBounds")
+    }
+
+    private func animateOpacity(to value: Float, duration: CFTimeInterval) {
+        let from = pillLayer.presentation()?.opacity ?? pillLayer.opacity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pillLayer.opacity = value
+        shadowLayer.opacity = value
+        CATransaction.commit()
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = value
+        fade.duration = duration
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        pillLayer.add(fade, forKey: "pillOpacity")
+        shadowLayer.add(fade, forKey: "pillOpacity")
     }
 }

@@ -286,6 +286,8 @@ enum Keys {
     static let stageQuickApplyEnabled = StagePolicy.quickApplyEnabledKey
     /// `stage.outerEdgeTipSeen` —— 是否已看过画布外框增通栏的首次轻引导提示
     static let stageOuterEdgeTipSeen = StagePolicy.outerEdgeTipSeenKey
+    /// `stage.poolDoubleClickTipSeen` —— 是否已看过底部窗口池双击直开的首次气泡引导
+    static let stagePoolDoubleClickTipSeen = StagePolicy.poolDoubleClickTipSeenKey
     /// `stage.nativeGestureSnapshot` —— 接管前备份的系统上滑手势偏好快照
     static let stageSavedGestureSnapshot = StagePolicy.savedGestureSnapshotKey
 }
@@ -589,4 +591,5 @@ enum KeyDefaults {
     static let stageUndoClearModifier = StagePolicy.undoClearModifierDefault
     static let stageQuickApplyEnabled = StagePolicy.quickApplyEnabledDefault
     static let stageOuterEdgeTipSeen = StagePolicy.outerEdgeTipSeenDefault
+    static let stagePoolDoubleClickTipSeen = StagePolicy.poolDoubleClickTipSeenDefault
 }
