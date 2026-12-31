@@ -9,9 +9,8 @@
 |---|---|
 | `check-architecture.swift` | 校验 `GlanceCore` 纯核边界、模块禁引表与设置键名规范（`swift -module-cache-path /tmp/glance-mc Tools/check-architecture.swift`） |
 | `regress.sh` | 三道自动回归门：`GlanceCore` 单测（存在时） + 架构检查 + `xcodebuild` |
-| `make-dmg.sh` | Release 构建并生成标准 `Glance-<ver>.dmg` 包 |
-| `make-cask.sh` | 生成 Homebrew Cask 更新清单 |
-| `release.sh` | 发版主流程（版本号、tag、`gh release` 与 Homebrew Cask 更新） |
+
+> 发版（构建签名 DMG、EdDSA 签名、生成 `appcast.xml` 与同步 Homebrew Tap）已统一收口至 `mcak`（`mcak release <版本>` / `mcak cask push <版本>` / `mcak update status`），不再在仓库内重复维护发版脚本。
 
 ## 二、启动与日志 / 界面取证
 

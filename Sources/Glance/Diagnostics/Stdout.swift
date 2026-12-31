@@ -113,7 +113,7 @@ func mirrorStdoutToLogFileIfTracing() {
 /// 病例（2026-12-22）：本地工作区在 `v1.3.1.3` 发版后继续开发并跑 `Tools/run.sh`（Debug 配置），
 /// `CFBundleShortVersionString` 仍停留在 `1.3.1.3`，导致本机界面与用户线上正式版撞号却界面不同。
 /// 约定：凡 Debug 配置或直接从 `DerivedData` 启动的本地构建一律自动附加 `-dev` 后缀；
-/// 正式发版（`Tools/release.sh` → Release DMG 安装包）不带 `-dev`。
+/// 正式发版（`mcak release` → Release DMG 安装包）不带 `-dev`。
 enum AppBuildIdentity {
     static let isLocalDevBuild: Bool = {
         #if DEBUG
