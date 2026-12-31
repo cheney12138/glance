@@ -26,13 +26,13 @@
 With Homebrew:
 
 ```sh
-brew trust cheney12138/tap
 brew install --cask cheney12138/tap/glance
 ```
 
 Without Homebrew: download the DMG from
-[Releases](https://github.com/cheney12138/glance/releases), drag it into Applications,
-then trust it once:
+[Releases](https://github.com/cheney12138/glance/releases) and drag it into Applications.
+
+Then trust it once before launching (applies to both Homebrew and DMG installs):
 
 ```sh
 xattr -dr com.apple.quarantine "/Applications/Glance.app"
@@ -43,7 +43,7 @@ xattr -dr com.apple.quarantine "/Applications/Glance.app"
 > **System Settings ▸ Privacy & Security ▸ Open Anyway**.
 > After that Glance updates itself and never asks again.
 
-Requires **macOS 14** or later · Apple Silicon and Intel · 100% local, native Swift.
+Requires **macOS 14** or later · Apple Silicon · 100% local, native Swift.
 
 ## Highlights
 
